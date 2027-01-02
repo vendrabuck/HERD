@@ -122,7 +122,8 @@ WRITERS: dict[tuple[str, str], list[str]] = {
     ("services/nats_consumer.py", "_apply_l2_memberships"): ["RunInitiator.WIRING"] * 2,
     ("services/nats_consumer.py", "_drive_vlan_call"): ["RunInitiator.WIRING"],
     ("services/nats_consumer.py", "_drive_l3_route"): ["RunInitiator.WIRING"],
-    ("services/nats_consumer.py", "_apply_l3_adjacency"): ["RunInitiator.WIRING"] * 2,
+    ("services/nats_consumer.py", "_log_in_to_l3_switch"): ["RunInitiator.WIRING"],
+    ("services/nats_consumer.py", "_log_out_of_l3_switch"): ["RunInitiator.WIRING"],
 }
 # The three dynamic-instance paths, each calling the recipe step for login, the
 # instance method, and logout.

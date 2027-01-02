@@ -1279,18 +1279,19 @@ async def test_a_raced_l1_key_holds_one_row_and_its_teardown_reaches_every_layer
     commits between this connect's reads and its insert. Before #2029 both inserts
     landed (the active-pair index covers ACTIVE rows only), the key held an ACTIVE row
     and a FAILED build, and on main before #2031 the terminal teardown raised
-    MultipleResultsFound before L2 and L3. Now the connect's insert is refused by the
-    one-live-row index and its lost round flips the other replica's FAILED row ACTIVE,
-    its attempts kept; the key holds that one row. A terminal event's teardown then
+    MultipleResultsFound before L2 and L3. Now the insert of the connect's start is refused
+    by the one-live-row index, its lost round starts the connect on the other replica's
+    FAILED row, and the record flips that row ACTIVE, its attempts kept;
+    the key holds that one row. A terminal event's teardown then
     disconnects it once, releases it, and goes on to L2 and L3, whose removals are
     driven and whose rows end RELEASED."""
-    from app.services import l1_assignment_service as l1svc
+    from app.services import wiring_step
     from app.services.l1_assignment_service import record_l1_failed
     from app.services.nats_consumer import _apply_wiring_pairs
 
     await _seed_l2()
     await _seed_l3()
-    real_insert = l1svc.insert_live_row
+    real_insert = wiring_step.insert_live_row
     raced = []
 
     async def insert_after_the_other_replica(db, row, what):
@@ -1307,7 +1308,7 @@ async def test_a_raced_l1_key_holds_one_row_and_its_teardown_reaches_every_layer
         for p in _driver_patches(execute_fn):
             stack.enter_context(p)
         stack.enter_context(
-            patch.object(l1svc, "insert_live_row", new=insert_after_the_other_replica)
+            patch.object(wiring_step, "insert_live_row", new=insert_after_the_other_replica)
         )
         await _apply_wiring_pairs(
             RES_ID,
@@ -1317,7 +1318,7 @@ async def test_a_raced_l1_key_holds_one_row_and_its_teardown_reaches_every_layer
             _inventory(),
             _db_session_factory(),
         )
-    assert raced == ["ACTIVE"], "the connect reached its insert"
+    assert raced == ["FAILED"], "the start of the connect reached its insert"
     assert calls.count("connect_ports") == 1
     async with TestSessionLocal() as s:
         rows = (await s.execute(select(L1ConnectionAssignment))).scalars().all()

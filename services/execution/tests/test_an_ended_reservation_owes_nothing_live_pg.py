@@ -39,7 +39,7 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.schemas.wiring_settle import WiringRowSettleRequest
-from app.services import execution_service, l1_assignment_service, owes_nothing, vlan_service
+from app.services import owes_nothing, vlan_service
 from app.services.nats_consumer import (
     WIRING_PASS_LOCK_PREFIX,
     WIRING_UNRESOLVABLE_REASON,
@@ -62,15 +62,9 @@ from tests._held_allocation_stage import P1
 from tests._save_at_the_end_stage import ORDERS, STEPS, SaveAtTheEndStage, a_save_beside_the_end
 from tests._settle_stage import REASON
 from tests._unpaired_hops_stage import (
-    BEFORE_THE_CONNECT,
     CUT_SCENES,
-    PAIR,
-    SAME_KEY,
-    SAME_KEY_TAGGED,
-    WITH_NO_LIVE_ROW,
-    CutLines,
-    a_connect_whose_save_outlives_its_reservation,
-    a_pair_with_no_live_row_when_its_reservation_ends,
+    EARLIER,
+    a_connect_at_the_end_of_its_reservation,
     a_save_cut_at_every_step,
     a_save_that_lost_its_slot,
     a_save_that_outlives_its_reservation,
@@ -348,49 +342,19 @@ async def test_a_save_cut_at_every_step_writes_off_no_call_and_keeps_no_undriven
     stage, scene, then
 ):
     ends = await a_save_cut_at_every_step(stage, scene, then)
-    assert ends["settled"] and ends["left"]
+    assert ends["settled"] and ends["neither"] and not ends["left"]
 
 
-@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
-async def test_a_save_connects_no_pair_once_its_reservation_has_ended(stage, step):
-    await a_save_that_outlives_its_reservation(stage, step)
+async def test_a_save_connects_no_pair_once_its_reservation_has_ended(stage):
+    await a_save_that_outlives_its_reservation(stage)
 
 
-@pytest.mark.parametrize("earlier", ["failed", "cut_off"])
-@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
-async def test_a_connect_a_save_holds_at_the_end_is_disconnected(stage, step, earlier):
-    await a_connect_whose_save_outlives_its_reservation(stage, step, earlier)
-
-
-@pytest.mark.parametrize("before", WITH_NO_LIVE_ROW)
-@pytest.mark.parametrize("step", BEFORE_THE_CONNECT)
-async def test_a_pair_with_no_live_row_is_driven_on_only_where_a_connect_was_cut_off(
-    stage, step, before
+@pytest.mark.parametrize("started", [True, False])
+@pytest.mark.parametrize("earlier", EARLIER)
+async def test_a_connect_at_the_end_of_its_reservation_is_not_made_or_is_taken_apart(
+    stage, earlier, started
 ):
-    await a_pair_with_no_live_row_when_its_reservation_ends(stage, step, before)
-
-
-async def test_the_end_waits_for_the_run_of_a_connect_the_save_has_begun(stage):
-    """A save that read its reservation as live stores the connect's run before the freeze
-    commits, so no settle of the ended reservation can miss the run."""
-    lines, real, ends = CutLines(stage), execution_service.create_execution_run, []
-    await lines.save(SAME_KEY)
-
-    async def _freeze() -> None:
-        async with stage.sessions() as s:
-            await l1_assignment_service.freeze_reservation_wiring(s, l1.RES_ID)
-
-    async def _the_end_comes_now(db, device, driver, sha, action, *args, **kwargs):
-        if action == "connect_ports" and PAIR == set(args[3:5]) and not ends:
-            ends.append(asyncio.create_task(_freeze()))
-            done, _ = await asyncio.wait(ends, timeout=0.5)
-            assert not done, "the freeze passed a save that had begun a connect"
-        return await real(db, device, driver, sha, action, *args, **kwargs)
-
-    with patch.object(execution_service, "create_execution_run", _the_end_comes_now):
-        await lines.save(SAME_KEY_TAGGED)
-    assert ends and PAIR in lines.on_switch
-    await ends[0]
+    await a_connect_at_the_end_of_its_reservation(stage, earlier, started)
 
 
 async def _settled(stage) -> int | None:

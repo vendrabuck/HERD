@@ -77,6 +77,30 @@ from sqlalchemy.sql.elements import ColumnElement
 
 from app.models.reservation_wiring_state import ReservationWiringState
 
+# The reason of a row whose change a pass has started and whose outcome it has not recorded
+# (`wiring_step`, WIRE-STEP-1), one for each layer and direction. Outside the pinned prefixes,
+# so the retry drives the row once the pass's claim has ended, and the terminal teardown takes
+# it up.
+_NOT_RECORDED_YET = "started; its result is not recorded yet"
+CONNECT_STARTED = f"connect {_NOT_RECORDED_YET}"
+DISCONNECT_STARTED = f"disconnect {_NOT_RECORDED_YET}"
+JOIN_STARTED = f"join {_NOT_RECORDED_YET}"
+VLAN_REMOVAL_STARTED = f"removal from the VLAN {_NOT_RECORDED_YET}"
+PROVISION_STARTED = f"route change {_NOT_RECORDED_YET}"
+# A route change that removes routes too: until it is recorded the pin names them as well, so its
+# routes do not say what the switch will hold.
+ROUTE_REPLACEMENT_STARTED = f"route replacement {_NOT_RECORDED_YET}"
+ROUTE_REMOVAL_STARTED = f"route removal {_NOT_RECORDED_YET}"
+STARTED_REASONS = (
+    CONNECT_STARTED,
+    DISCONNECT_STARTED,
+    JOIN_STARTED,
+    VLAN_REMOVAL_STARTED,
+    PROVISION_STARTED,
+    ROUTE_REPLACEMENT_STARTED,
+    ROUTE_REMOVAL_STARTED,
+)
+
 
 def _non_retryable_prefixes() -> tuple[str, ...]:
     """The pinned reason prefixes, read at call time from their one definition."""
@@ -167,6 +191,14 @@ def frozen_build_failure_values(
             else_=literal(last_error, type_=model.last_error.type),
         )
     return values
+
+
+def due_again(model, max_attempts: int):
+    """SQL for the attempts half of the tick's selection: the row is under the cap, or a pass
+    started its change and recorded nothing. A save starts a change whatever the row's attempts,
+    so such a row is a candidate at the cap too, once the claim has ended. The drive records an
+    outcome, which replaces the reason, and the cap holds again from there."""
+    return or_(model.attempts < max_attempts, model.last_error.in_(STARTED_REASONS))
 
 
 def frozen_build(model):

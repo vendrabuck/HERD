@@ -181,6 +181,7 @@ def _driver(fail_actions, on_first_fail=None):
         *,
         device_id,
         clearance=None,
+        step=None,
     ):
         if action not in fail_actions:
             return True, 1, None, {"success": True, "output": {"result": True}}

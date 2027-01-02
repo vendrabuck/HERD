@@ -62,7 +62,7 @@ services/execution/app/services/health_scheduler.py::fire_poll 146 27 95cc6667
 
 services/execution/app/services/l1_assignment_service.py::record_l1_connect 151 18 317c0a60
 
-services/execution/app/services/l1_assignment_service.py::record_l1_failed 117 16 f40de71f
+services/execution/app/services/l1_assignment_service.py::record_l1_failed 111 15 5244030e
 
 services/execution/app/services/l2_membership_service.py::_record_l2_failed_for_row 103 17 0cff2042
 
@@ -70,23 +70,23 @@ services/execution/app/services/l2_membership_service.py::_record_l2_membership_
 
 services/execution/app/services/l2_membership_service.py::record_l2_failed 136 36 be2757ef
 
-services/execution/app/services/nats_consumer.py::_apply_l2_memberships 245 57 176e3709
+services/execution/app/services/nats_consumer.py::_apply_l2_memberships 241 56 a9d0f5bf
 
-services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 339 72 f3808608
+services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 207 46 23466cf5
 
-services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 300 47 5686435e
+services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 291 43 e8bc7aba
 
 services/execution/app/services/nats_consumer.py::_provision_one_instance 236 32 44379d61
 
 services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 28 99a5afc3
 
-services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 157 36 e19de2b9
+services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 146 36 122041ab
 
-services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 105 21 beca6530
+services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 104 21 6b776684
 
 services/execution/app/services/nats_consumer.py::_teardown_attempt 145 18 fa71e9dd
 
-services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 186 62 b58a3f4f
+services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 177 55 c2343785
 
 services/execution/app/services/package_validator.py::_credential_literal_errors 34 24 a1d11c68
 

@@ -41,6 +41,8 @@ from app.services.protected_ports import (
 )
 from fastapi import HTTPException
 
+from tests._port_clearance import under_a_step
+
 APP = Path(__file__).resolve().parent.parent / "app"
 
 
@@ -357,6 +359,7 @@ async def test_the_wiring_choke_starts_no_child_without_the_right_clearance(acti
             method_kwargs=KWARGS[action],
             device_id=uuid.UUID(SWITCH),
             clearance=_wrong_clearances(action)[wrong],
+            step=under_a_step(action, SWITCH, *PORTS[action]),
         )
     assert answer == (
         False,
@@ -384,9 +387,62 @@ async def test_the_wiring_choke_starts_the_child_with_the_clearance_the_decision
             method_kwargs=KWARGS[action],
             device_id=uuid.UUID(SWITCH),
             clearance=_clearance(action),
+            step=under_a_step(action, SWITCH, *PORTS[action]),
         )
     assert answer == (True, 1, None, result)
     sandbox.assert_awaited_once()
+
+
+CHANGES = {
+    **KWARGS,
+    "create_vlan": {"vlan_id": 10},
+    "delete_vlan": {"vlan_id": 10},
+    "configure_route": {"destination": "10.0.0.0/24", "next_hop": "10.0.0.1", "interface": "e1"},
+    "remove_route": {"destination": "10.0.0.0/24", "next_hop": "10.0.0.1", "interface": "e1"},
+}
+# Each action's own ports, and a step that is for something else.
+WRONG_STEPS = {
+    "none": lambda action, ports: None,
+    "another action": lambda action, ports: under_a_step("login", SWITCH, *ports),
+    "another device": lambda action, ports: under_a_step(action, OTHER, *ports),
+    "another port set": lambda action, ports: under_a_step(action, SWITCH, *ports, "eth9"),
+}
+
+
+@pytest.mark.parametrize("action", sorted(CHANGES))
+@pytest.mark.parametrize("wrong", [*WRONG_STEPS, "its own"])
+async def test_the_wiring_choke_starts_no_child_for_a_change_without_its_step(
+    action, wrong, caplog
+):
+    """WIRE-STEP-1, for every action that changes a switch: nothing is installed or started
+    without the step that covers it."""
+    ports = PORTS.get(action, ())
+    step = WRONG_STEPS.get(wrong, lambda a, p: under_a_step(a, SWITCH, *p))(action, ports)
+    result = {"success": True, "output": {}, "error": None, "duration_ms": 1}
+    sandbox = AsyncMock(return_value=result)
+    with (
+        patch.object(nats_consumer, "_run_sandbox", sandbox),
+        patch.object(nats_consumer, "_prepare_driver_dependencies", AsyncMock()) as prepare,
+    ):
+        answer = await nats_consumer._run_driver_with_retry(
+            "/drv",
+            action,
+            {},
+            set(),
+            method_kwargs=CHANGES[action],
+            device_id=uuid.UUID(SWITCH),
+            clearance=_clearance(action) if action in PORT_ACTIONS else None,
+            step=step,
+        )
+    if wrong == "its own":
+        assert answer == (True, 1, None, result)
+        return
+    reason = f"recorded hop unresolvable: {action} was not recorded before its call"
+    assert answer == (False, 0, reason, None)
+    sandbox.assert_not_called()
+    prepare.assert_not_called()
+    (line,) = [r for r in caplog.records if r.levelname == "ERROR"]
+    assert (line.action, line.driver_action) == ("wiring_action_without_a_start", action)
 
 
 async def test_the_wiring_choke_needs_no_clearance_for_a_non_port_action():

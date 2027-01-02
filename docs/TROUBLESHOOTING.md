@@ -956,6 +956,33 @@ wiring, so no driver call ran. The reason tells the two cases apart (issue #1002
   fork wiring. The execution log line `Wiring driver load failed for switch ...` carries
   the validation detail.
 
+### A wiring row's last error ends in `started; its result is not recorded yet`
+
+The text before it names the change: `connect`, `disconnect`, `join`, `removal from the VLAN`,
+`route change`, `route replacement` (one that removes routes too), or `route removal`. HERD
+writes the row just before it asks the switch, so an ordinary save makes such rows too, for the
+seconds each call takes, and the Wiring tab reads `CONNECTING` or `DISCONNECTING` for them.
+
+A row that still says so when its `claimed_until` has passed belongs to a pass that ended before
+it recorded the answer: execution stopped or lost its database at that moment. What the switch
+did is then not known. The next retry tick asks for the change again, whatever attempts the row
+has, and records the answer; after the end of the reservation it removes the change instead. So
+there is nothing to do, unless the row stays for longer than the claim (at the defaults 5 minutes
+for a port pair or a removal from a VLAN, 7 for a join, and 5 from the last renewal for an L3
+switch, whatever the number of its routes) and one `WIRING_RETRY_INTERVAL_SECONDS`: then look
+whether the tick runs (`wiring_retry_tick` in execution's log).
+
+A WARNING with action `l3_pin_claim_lost` says that a pass found another one driving the routes of
+its switch and stopped: one of its driver calls, or the time up to its record, took longer than
+the claim, for example because the host was suspended. The other pass, or the next save or retry,
+finishes the switch, but the late call may have changed one route after that: compare the switch
+with the topology. A row whose
+last error is `another pass took the switch over; pending route removal` names the routes the
+first pass had configured after that other pass had removed them all; the retry removes them.
+
+An ERROR line with action `wiring_action_without_a_start` is a defect in HERD and names a driver
+action that was refused because no row was written for it. The switch was not asked. Report it.
+
 ### The `wiring_retry_tick` log line shows `excluded_not_retryable` or `excluded_frozen` above zero
 
 Meaning: the wiring ledgers hold `FAILED` rows under the attempts cap that the background
@@ -1034,8 +1061,8 @@ reservation in the batch is still driven. A known limit by decision, WIRE-RETRY-
   mid-teardown does the tick wait for the hold to expire: the teardown renews the
   holds of the rows it has not reached at the start of every switch, so they expire
   one switch's walk after the start of the switch it died on, 13 minutes at the
-  defaults for a switch of one row, 88 minutes for a switch of 50 rows, and about 25.7
-  hours for an L3 pin of 1,000 routes, and a manual retry reports such a row
+  defaults for a switch of one row and 88 minutes for a switch of 50 rows (an L3 pin 5
+  minutes after the last renewal, whatever the number of its routes), and a manual retry reports such a row
   `in_progress` until then, issues #1814 and #1823). In a retry, the tick leaves the
   rows of a reservation whose apply hit the error unchanged and counts them in
   `skipped_upstream`; a build row whose endpoint read fails while the tick re-checks its
