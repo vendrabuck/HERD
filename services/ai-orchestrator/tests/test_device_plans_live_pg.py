@@ -414,6 +414,8 @@ async def _until_one_waits_for_the_row(world) -> None:
     )
     async with world.factory() as db, asyncio.timeout(10):
         while not await db.scalar(waiting):
+            # Without this a transaction sees pg_stat_activity as its first read found it.
+            await db.execute(text("SELECT pg_stat_clear_snapshot()"))
             await asyncio.sleep(0.01)
 
 
