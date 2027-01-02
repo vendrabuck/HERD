@@ -24,6 +24,7 @@ class HypervisorCreate(BaseModel):
     secret_id: uuid.UUID
     enabled: bool = True
     device_group_id: uuid.UUID | None = None
+    switch_device_id: uuid.UUID | None = None
 
 
 class HypervisorUpdate(BaseModel):
@@ -34,13 +35,14 @@ class HypervisorUpdate(BaseModel):
     secret_id: uuid.UUID | None = None
     enabled: bool | None = None
     device_group_id: uuid.UUID | None = None
+    switch_device_id: uuid.UUID | None = None
 
     @field_validator("name", "endpoint", "hypervisor_type", "secret_id", "enabled", mode="before")
     @classmethod
     def _refuse_explicit_null(cls, v: Any, info: ValidationInfo) -> Any:
         # NOT NULL columns (issue #1654): an explicit null used to reach the
         # commit and come back as a false name clash. Null still clears the
-        # description and the device group.
+        # description, the device group, and the switch device.
         return refuse_explicit_null(v, info)
 
 
@@ -53,6 +55,8 @@ class HypervisorResponse(BaseModel):
     secret_id: uuid.UUID
     enabled: bool
     device_group_id: uuid.UUID | None = None
+    # The device that stands for the hypervisor in the wiring (INV-HYP-18).
+    switch_device_id: uuid.UUID | None = None
     created_at: datetime
     updated_at: datetime
     modified_by: uuid.UUID | None = None
@@ -61,13 +65,15 @@ class HypervisorResponse(BaseModel):
 
 
 class HypervisorInternalResponse(BaseModel):
-    # Field set pinned by ADR 0004: exactly these six, consumed by execution.
+    # Consumed by execution. The first six are ADR 0004's, switch_device_id is ADR 0021's:
+    # null, or the device a dynamic instance's network cards are cabled to. Exactly these.
     id: uuid.UUID
     name: str
     endpoint: str
     hypervisor_type: str
     secret_id: uuid.UUID
     enabled: bool
+    switch_device_id: uuid.UUID | None
 
     model_config = {"from_attributes": True}
 

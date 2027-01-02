@@ -29,6 +29,7 @@ from app.services.db_refusal import (
     read_committed,
     sqlstate_of,
 )
+from app.services.hypervisor_switch import DRIVER_GIVES_A_SWITCH_DETAIL, refuse_ending_a_switch
 from app.storage import delete_object, download_object, run_on_storage_thread, upload_object
 
 logger = logging.getLogger(__name__)
@@ -374,6 +375,9 @@ async def update_driver(
         _validate_connection_type(connection_type)
         if connection_type != package.connection_type:
             await _assert_templates_allow_connection_type(db, driver_id, connection_type)
+            await refuse_ending_a_switch(
+                db, connection_type, DRIVER_GIVES_A_SWITCH_DETAIL, driver_id=driver_id
+            )
         package.connection_type = connection_type
     # The driver can be deleted by another request after the read above: the UPDATE
     # then changes no row, or the read-back finds none, and the answer is the

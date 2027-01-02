@@ -20,9 +20,11 @@ from app.services.db_refusal import (
     read_committed,
     sqlstate_of,
 )
+from app.services.hypervisor_switch import validate_switch_device
 from app.services.live_ledger import (
     ADMIN_LOCK_TIMEOUT_MS,
     HYPERVISOR_DELETE_LIVE_ROWS_DETAIL,
+    HYPERVISOR_SWITCH_LIVE_ROWS_DETAIL,
     refuse_lock_timeout,
     refuse_while_live_rows,
     set_lock_timeout,
@@ -158,8 +160,9 @@ def _hypervisor_write_refused(exc: IntegrityError, name: str) -> HTTPException:
     """The answer to an integrity error on a hypervisor create or update, classified
     by its SQLSTATE alone (``db_refusal.sqlstate_of``), never its text.
 
-    A unique violation is a taken name: the name is the only unique column these
-    writes set (the id is generated). Any other refusal (a device group deleted
+    A unique violation is a taken name: the id is generated, and a switch device another
+    hypervisor names is refused before the write (`validate_switch_device`, which holds the
+    device's row until the commit). Any other refusal (a device group deleted
     after the check, a NOT NULL, a CHECK) answers the fixed generic detail, naming
     no constraint and no statement; the log line names the SQLSTATE only.
     """
@@ -178,6 +181,8 @@ async def create_hypervisor(
     await validate_secret_exists(data.secret_id)
     if data.device_group_id is not None:
         await validate_device_group_exists(db, data.device_group_id)
+    if data.switch_device_id is not None:
+        await validate_switch_device(db, data.switch_device_id)
     hypervisor = Hypervisor(
         name=data.name,
         description=data.description,
@@ -186,6 +191,7 @@ async def create_hypervisor(
         secret_id=data.secret_id,
         enabled=data.enabled,
         device_group_id=data.device_group_id,
+        switch_device_id=data.switch_device_id,
         modified_by=modified_by,
     )
     db.add(hypervisor)
@@ -200,6 +206,33 @@ async def create_hypervisor(
     if stored is None:
         raise HTTPException(status_code=404, detail="Hypervisor not found")
     return stored
+
+
+async def _hold_for_switch_change(
+    db: AsyncSession, hypervisor_id: uuid.UUID, switch_device_id: uuid.UUID | None
+) -> Hypervisor | None:
+    """The hypervisor, its row held until the update commits, once its switch device may
+    become `switch_device_id`; None when the hypervisor is gone (INV-HYP-19).
+
+    A device that is named is given up, for another or for none, only while execution
+    counts no live ledger row on the hypervisor: the network cards of an instance stay
+    cabled to the device they were cabled to. Naming one where none was named asks
+    nothing, since no card is cabled yet. The row is held across the ask, as by a
+    hypervisor delete, so a create the ask did not count reads the changed row."""
+    hypervisor = await _lock_hypervisor_row(db, hypervisor_id)
+    if hypervisor is None or hypervisor.switch_device_id == switch_device_id:
+        return hypervisor
+    if hypervisor.switch_device_id is not None:
+        await refuse_while_live_rows(
+            HYPERVISOR_SWITCH_LIVE_ROWS_DETAIL, hypervisor_id=hypervisor_id
+        )
+    if switch_device_id is not None:
+        try:
+            await validate_switch_device(db, switch_device_id)
+        except DBAPIError as exc:
+            await refuse_lock_timeout(db, exc)
+            raise
+    return hypervisor
 
 
 async def update_hypervisor(
@@ -221,6 +254,12 @@ async def update_hypervisor(
         await validate_secret_exists(update_data.get("secret_id", hypervisor.secret_id))
     if update_data.get("device_group_id") is not None:
         await validate_device_group_exists(db, update_data["device_group_id"])
+    if "switch_device_id" in update_data:
+        hypervisor = await _hold_for_switch_change(
+            db, hypervisor_id, update_data["switch_device_id"]
+        )
+        if hypervisor is None:
+            return None
     if modified_by is not None:
         hypervisor.modified_by = modified_by
     conflict_name = update_data.get("name", hypervisor.name)
@@ -237,6 +276,10 @@ async def update_hypervisor(
     except IntegrityError as exc:
         await db.rollback()
         raise _hypervisor_write_refused(exc, conflict_name) from exc
+    except DBAPIError as exc:
+        # A lock the UPDATE waited for past the timeout `_lock_hypervisor_row` set.
+        await refuse_lock_timeout(db, exc)
+        raise
     return await read_committed(db, Hypervisor, hypervisor_id)
 
 

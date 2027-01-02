@@ -10,6 +10,7 @@ from app.database import Base
 _schema = settings.db_schema or None
 
 _driver_fk = f"{_schema}.driver_packages.id" if _schema else "driver_packages.id"
+_template_fk = f"{_schema}.device_templates.id" if _schema else "device_templates.id"
 _hypervisor_fk = f"{_schema}.hypervisors.id" if _schema else "hypervisors.id"
 
 
@@ -30,6 +31,13 @@ class DeviceTemplate(Base):
     # otherwise at the schema and service layers.
     hypervisor_id: Mapped[uuid.UUID | None] = mapped_column(
         Uuid(as_uuid=True), ForeignKey(_hypervisor_fk), nullable=True
+    )
+    # Set only on "dynamic" templates: the port template an instance's ports are made from
+    # (INV-TPL-36). Null: they are made from "Network card".
+    port_template_id: Mapped[uuid.UUID | None] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey(_template_fk, name="fk_device_templates_port_template_id"),
+        nullable=True,
     )
     exclusive: Mapped[bool] = mapped_column(
         Boolean, nullable=False, default=True, server_default="1"

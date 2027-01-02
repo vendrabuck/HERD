@@ -193,6 +193,7 @@ async def test_no_update_changes_the_creator(lab, kind):
     """Each field an update takes, alone and then all at once, by another admin."""
     changes = _changes(lab.ids, kind)
     if kind == "dynamic":
+        changes["port_template_id"] = (await lab.create(ALICE, "eth"))["id"]
         assert set(changes) == set(TemplateUpdate.model_fields)
     bodies = [*({field: value} for field, value in changes.items()), changes]
     for n, body in enumerate(bodies):
@@ -207,7 +208,9 @@ async def test_no_update_changes_the_creator(lab, kind):
             field: value for field, value in body.items() if field != "sections"
         }
         assert (answer["created_by"], answer["modified_by"]) == (ALICE, BOB), body
-    assert set((await _stored()).values()) == {(ALICE, BOB)}
+    stored = await _stored()
+    stored.pop("eth", None)
+    assert set(stored.values()) == {(ALICE, BOB)}
 
 
 @pytest.mark.parametrize("kind", TYPES)
@@ -381,16 +384,20 @@ def _template_inserts(source: str) -> list[str]:
     return found
 
 
-def test_one_function_of_the_service_makes_a_template_row():
+def test_one_function_of_the_service_makes_a_template_row_for_a_caller():
     """`create_template` is where a caller has to name the creator, so no other place of
-    the service may make a row of its own."""
+    the service may make a row of its own but the startup that stores "Network card",
+    which no account creates (INV-TPL-37)."""
     root = Path(app_package.__path__[0])
     found = [
         (path.relative_to(root).as_posix(), owner)
         for path in sorted(root.rglob("*.py"))
         for owner in _template_inserts(path.read_text())
     ]
-    assert found == [("services/template_service.py", "create_template")]
+    assert found == [
+        ("services/network_card.py", "ensure_network_card_template"),
+        ("services/template_service.py", "create_template"),
+    ]
 
 
 @pytest.mark.parametrize(

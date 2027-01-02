@@ -7,6 +7,7 @@ from pydantic import BaseModel, Field, ValidationInfo, field_validator
 from app.models.device import DeviceStatus, TopologyType
 from app.schemas.column_bounds import INT32_MAX, JsonObject, filled_string
 from app.schemas.explicit_null import refuse_explicit_null
+from app.schemas.port import PortName
 
 # Minimum opt-in poll cadence. The execution scheduler only claims due rows
 # once per tick (HEALTH_POLL_SCHEDULER_TICK_SECONDS, default 30 seconds), so
@@ -47,6 +48,16 @@ class DeviceCreate(BaseModel):
         return _validate_poll_interval(v)
 
 
+# How many network cards a recipe may report for one instance (ADR 0021, D1).
+MAX_REPORTED_PORTS = 16
+
+
+class InternalDevicePort(BaseModel):
+    """One network card of a dynamic instance, as its recipe reported it."""
+
+    name: PortName
+
+
 class InternalDeviceCreate(BaseModel):
     # Internal dynamic-instance create (X-Internal-Token). name is server-generated
     # when omitted; field_data tolerates unknown keys because the recipe's
@@ -55,11 +66,22 @@ class InternalDeviceCreate(BaseModel):
     # create carrying the same request_id converges on the existing device row
     # instead of materializing a duplicate. Omitting it preserves the prior,
     # always-create behavior.
+    # ports are the network cards the recipe reported (issue #2653, INV-DYN-13): absent,
+    # null, and an empty list all say that it reported none.
     template_id: uuid.UUID
     reservation_id: uuid.UUID
     name: DeviceName | None = None
     field_data: JsonObject = {}
     request_id: uuid.UUID | None = None
+    ports: list[InternalDevicePort] | None = Field(default=None, max_length=MAX_REPORTED_PORTS)
+
+    @field_validator("ports")
+    @classmethod
+    def _refuse_a_name_twice(cls, v: list[InternalDevicePort] | None):
+        # A wiring names a port by its device and its name.
+        if v and len({port.name for port in v}) < len(v):
+            raise ValueError("each port must have a name of its own")
+        return v
 
 
 class DeviceUpdate(BaseModel):
@@ -125,6 +147,8 @@ class DeviceResponse(BaseModel):
     # null for every other device. Reservations reads it to judge an instance device
     # held by the booking that requested it from the moment it exists (issue #1964).
     request_id: uuid.UUID | None = None
+    # How many ports a dynamic instance has (INV-DYN-15); null for every other device.
+    port_count: int | None = None
 
     model_config = {"from_attributes": True}
 

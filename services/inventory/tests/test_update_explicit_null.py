@@ -119,6 +119,10 @@ NULLABLE_FIELD_ROUTE_TESTS = {
         "test_dynamic_templates.py",
         "test_update_dynamic_template_clearing_hypervisor_or_driver_is_422",
     ),
+    "TemplateUpdate.port_template_id": (
+        "test_machine_ports.py",
+        "test_an_update_names_another_port_template_and_clears_it",
+    ),
     "TemplateUpdate.icon": ("test_templates.py", "test_update_template_icon"),
     "TemplateUpdate.description": (
         "test_templates.py",
@@ -139,6 +143,10 @@ NULLABLE_FIELD_ROUTE_TESTS = {
     "HypervisorUpdate.device_group_id": (
         "test_dynamic_visibility.py",
         "test_hypervisor_device_group_is_stored_validated_and_cleared",
+    ),
+    "HypervisorUpdate.switch_device_id": (
+        "test_hypervisor_switch.py",
+        "test_an_update_names_changes_and_clears_the_switch_device",
     ),
     "DeviceGroupUpdate.description": (
         "test_device_groups.py",

@@ -138,6 +138,7 @@ _EXEMPT_FIELDS = {
     (BulkPortCreate, "starting_index"): "builds the port names; the names are checked",
     (BulkPortCreate, "instances"): "a count of ports to create, at most 200",
     (TemplateCreate, "template_type"): "a Literal of three short values",
+    (InternalDeviceCreate, "ports"): "at most 16 ports, each name checked (test_machine_ports)",
 }
 
 

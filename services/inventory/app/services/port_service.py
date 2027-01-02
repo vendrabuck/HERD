@@ -22,6 +22,16 @@ logger = logging.getLogger(__name__)
 PORT_CONSTRAINT_DETAIL = "Port violates a database constraint"
 # The create routes' unknown-device refusal (INV-PORT-3).
 DEVICE_NOT_FOUND_DETAIL = "Device not found"
+# A dynamic instance stored with the ports its recipe reported keeps exactly those (INV-DYN-14).
+REPORTED_PORTS_DETAIL = (
+    "The ports of this device are the network cards its recipe reported; they cannot be "
+    "added, renamed, or deleted"
+)
+
+
+def _refuse_change_of_reported_ports(device: Device) -> None:
+    if device.ports_reported:
+        raise HTTPException(status_code=409, detail=REPORTED_PORTS_DETAIL)
 
 
 async def _commit_port_write(db: AsyncSession, device_id: uuid.UUID | None = None) -> None:
@@ -61,12 +71,13 @@ async def _validate_new_port(
     db: AsyncSession, device_id: uuid.UUID, data: PortCreate | BulkPortCreate
 ) -> None:
     """The checks a port create makes before it writes, one port or many: the device
-    exists (404), the template exists and is a port template (422), and `field_data` fits
-    the template."""
+    exists (404) and its ports are not the ones a recipe reported (409), the template
+    exists and is a port template (422), and `field_data` fits the template."""
     device_result = await db.execute(select(Device).where(Device.id == device_id))
     device = device_result.unique().scalar_one_or_none()
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
+    _refuse_change_of_reported_ports(device)
 
     template_result = await db.execute(
         select(DeviceTemplate).where(DeviceTemplate.id == data.template_id)
@@ -99,6 +110,12 @@ async def create_port(db: AsyncSession, device_id: uuid.UUID, data: PortCreate) 
     return stored
 
 
+async def _refuse_change_of_ports_of(db: AsyncSession, port: Port) -> None:
+    device = await db.get(Device, port.device_id)
+    if device is not None:
+        _refuse_change_of_reported_ports(device)
+
+
 async def update_port(db: AsyncSession, port_id: uuid.UUID, data: PortUpdate) -> Port | None:
     port = await get_port(db, port_id)
     if not port:
@@ -119,6 +136,7 @@ async def update_port(db: AsyncSession, port_id: uuid.UUID, data: PortUpdate) ->
     # cabling cannot answer). A PUT that repeats the current name is no rename.
     new_name = update_data.get("name")
     if new_name is not None and new_name != port.name:
+        await _refuse_change_of_ports_of(db, port)
         await assert_port_uncabled(port.device_id, port.name)
 
     for field, value in update_data.items():
@@ -163,6 +181,7 @@ async def delete_port(db: AsyncSession, port_id: uuid.UUID) -> bool:
     port = await get_port(db, port_id)
     if not port:
         return False
+    await _refuse_change_of_ports_of(db, port)
     # issue #1023: refused while any cabling connection names the port.
     await assert_port_uncabled(port.device_id, port.name)
     await db.delete(port)

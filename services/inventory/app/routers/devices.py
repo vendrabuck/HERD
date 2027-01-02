@@ -25,6 +25,7 @@ from app.schemas.device import (
 from app.services.device_delete_guard import assert_device_deletable
 from app.services.device_visibility import _resolve_visible_device_ids
 from app.services.field_redaction import redact_row_field_data
+from app.services.hypervisor_switch import refuse_delete_of_a_switch
 from app.services.inventory_service import (
     create_device,
     create_dynamic_instance_device,
@@ -215,6 +216,7 @@ def _device_to_response(device: Device, *, redact_passwords: bool = False) -> De
         poll_interval_seconds=device.poll_interval_seconds,
         resolved_poll_interval_seconds=resolved_poll_interval(device),
         request_id=device.request_id,
+        port_count=device.port_count,
     )
 
 
@@ -310,6 +312,10 @@ async def create_dynamic_device_internal(
     request_id that already materialized a device returns that same device with
     201, so a NATS redelivery converges on one device row instead of orphaning a
     duplicate. Omitting request_id preserves the prior always-create behavior.
+
+    body.ports, the network cards the recipe reported, are stored with the device in one
+    transaction (INV-DYN-13). A create that finds the device of its request_id adds no
+    port to it, whatever it carries; the answer's port_count says how many there are.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
@@ -320,6 +326,7 @@ async def create_dynamic_device_internal(
         name=body.name,
         field_data=body.field_data,
         request_id=body.request_id,
+        port_names=[port.name for port in body.ports or []],
     )
     logger.info(
         "Dynamic device created: %s",
@@ -561,12 +568,14 @@ async def delete_device_by_id(
     `connection_ids`); remove the cables first; see
     app/services/device_delete_guard.py for the exact shapes and the known
     post-cancel teardown window. Unlike the restore guard
-    there is no caller-owned exemption, and no force flag.
+    there is no caller-owned exemption, and no force flag. Before either question, a
+    device a hypervisor names as its switch is refused (INV-HYP-20, issue #2653).
     """
     device = await get_device(db, device_id)
     if not device:
         raise HTTPException(status_code=404, detail="Device not found")
 
+    await refuse_delete_of_a_switch(db, device_id)
     await assert_device_deletable(device_id)
 
     deleted = await delete_device(db, device_id)

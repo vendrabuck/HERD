@@ -126,12 +126,16 @@ def section_field_keys(sections: list[SectionDefinition]) -> list[str]:
 
 TemplateType = Literal["device", "port", "dynamic"]
 
+# Create refuses it here, an update in template_service, which knows the stored type.
+PORT_TEMPLATE_ON_DYNAMIC_ONLY_MESSAGE = "port_template_id is only valid on dynamic templates"
+
 
 class TemplateCreate(BaseModel):
     name: TemplateString
     template_type: TemplateType = "device"
     driver_id: uuid.UUID | None = None
     hypervisor_id: uuid.UUID | None = None
+    port_template_id: uuid.UUID | None = None
     exclusive: bool = True
     icon: ColumnText | None = None
     description: ColumnText | None = None
@@ -153,6 +157,8 @@ class TemplateCreate(BaseModel):
         # hypervisor_id is meaningful only on dynamic templates.
         if self.hypervisor_id is not None and self.template_type != "dynamic":
             raise ValueError("hypervisor_id is only valid on dynamic templates")
+        if self.port_template_id is not None and self.template_type != "dynamic":
+            raise ValueError(PORT_TEMPLATE_ON_DYNAMIC_ONLY_MESSAGE)
         # driver_id rides both device and dynamic templates (device driver, recipe).
         if self.driver_id is not None and self.template_type not in ("device", "dynamic"):
             raise ValueError("driver_id is only valid on device or dynamic templates")
@@ -204,6 +210,7 @@ class TemplateUpdate(BaseModel):
     name: TemplateString | None = None
     driver_id: uuid.UUID | None = None
     hypervisor_id: uuid.UUID | None = None
+    port_template_id: uuid.UUID | None = None
     exclusive: bool | None = None
     icon: ColumnText | None = None
     description: ColumnText | None = None
@@ -246,6 +253,9 @@ class TemplateResponse(BaseModel):
     driver_sha256: str | None = None
     driver_filename: str | None = None
     hypervisor_id: uuid.UUID | None = None
+    # On a dynamic template, the port template its instances' ports are made from
+    # (INV-TPL-36); null there means "Network card".
+    port_template_id: uuid.UUID | None = None
     connection_type: str | None = None
     exclusive: bool
     icon: str | None

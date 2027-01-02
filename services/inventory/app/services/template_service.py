@@ -26,6 +26,7 @@ from app.models.driver_package import ConnectionType, DriverPackage
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.schemas.template import (
+    PORT_TEMPLATE_ON_DYNAMIC_ONLY_MESSAGE,
     TemplateCreate,
     TemplateUpdate,
     field_key_characters_detail,
@@ -38,6 +39,10 @@ from app.services.db_refusal import (
     read_committed,
     sqlstate_of,
 )
+from app.services.hypervisor_switch import (
+    TEMPLATE_GIVES_A_SWITCH_DETAIL,
+    refuse_ending_a_switch,
+)
 from app.services.live_ledger import (
     ADMIN_LOCK_TIMEOUT_MS,
     DRIVER_LIVE_ROWS_DETAIL,
@@ -46,6 +51,11 @@ from app.services.live_ledger import (
     refuse_lock_timeout,
     refuse_while_live_rows,
     set_lock_timeout,
+)
+from app.services.network_card import (
+    NETWORK_CARD_DELETE_DETAIL,
+    NETWORK_CARD_TEMPLATE_ID,
+    validate_port_template,
 )
 
 logger = logging.getLogger(__name__)
@@ -189,14 +199,18 @@ async def get_template(db: AsyncSession, template_id: uuid.UUID) -> DeviceTempla
 async def create_template(
     db: AsyncSession, data: TemplateCreate, *, created_by: uuid.UUID
 ) -> DeviceTemplate:
-    """Store a new template. The one place that inserts one; `created_by` is the account
-    of the request's validated token, and no later write changes it (INV-TPL-30)."""
+    """Store a new template. The one place that inserts one for a request; `created_by` is
+    the account of the request's validated token, and no later write changes it
+    (INV-TPL-30)."""
     await _validate_driver_connection_type(db, data.template_type, data.driver_id)
+    if data.port_template_id is not None:
+        await validate_port_template(db, data.port_template_id)
     template = DeviceTemplate(
         name=data.name,
         template_type=data.template_type,
         driver_id=data.driver_id,
         hypervisor_id=data.hypervisor_id,
+        port_template_id=data.port_template_id,
         exclusive=data.exclusive,
         icon=data.icon,
         description=data.description,
@@ -502,18 +516,33 @@ async def report_stored_field_keys(session_factory) -> None:
             )
 
 
-async def _judge_merged_recipe(
+async def _judge_merged_references(
     db: AsyncSession, template: DeviceTemplate, update_data: dict
 ) -> None:
-    """The create-time rules of the driver and the hypervisor (TemplateCreate's
-    validate_sections plus the connection-type rule), on the MERGED result of an update
-    that names either, so an update cannot clear a device template's driver or a dynamic
-    template's hypervisor, or attach a hypervisor to a non-dynamic template (issue
-    #1018). template_type is immutable after create."""
-    driver_id = update_data.get("driver_id", template.driver_id)
-    hypervisor_id = update_data.get("hypervisor_id", template.hypervisor_id)
-    _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
-    await _validate_driver_connection_type(db, template.template_type, driver_id)
+    """The create-time rules of the driver, the hypervisor, and the port template
+    (TemplateCreate's validate_sections plus the type rules), on the MERGED result of an
+    update that names one of them, so an update cannot clear a device template's driver or
+    a dynamic template's hypervisor, or attach a hypervisor or a port template to a
+    non-dynamic template (issue #1018). template_type is immutable after create. A new
+    driver also leaves a device of the template the switch a hypervisor names it as."""
+    if "driver_id" in update_data or "hypervisor_id" in update_data:
+        driver_id = update_data.get("driver_id", template.driver_id)
+        hypervisor_id = update_data.get("hypervisor_id", template.hypervisor_id)
+        _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
+        await _validate_driver_connection_type(db, template.template_type, driver_id)
+        if template.template_type == "device" and driver_id != template.driver_id:
+            driver = await db.get(DriverPackage, driver_id)
+            if driver is not None:
+                await refuse_ending_a_switch(
+                    db,
+                    driver.connection_type,
+                    TEMPLATE_GIVES_A_SWITCH_DETAIL,
+                    template_id=template.id,
+                )
+    if update_data.get("port_template_id") is not None:
+        if template.template_type != DYNAMIC_TEMPLATE_TYPE:
+            raise HTTPException(status_code=422, detail=PORT_TEMPLATE_ON_DYNAMIC_ONLY_MESSAGE)
+        await validate_port_template(db, update_data["port_template_id"])
 
 
 async def update_template(
@@ -536,8 +565,7 @@ async def update_template(
         template = await _lock_template_row(db, template_id)
         if template is None:
             return None
-    if names_recipe:
-        await _judge_merged_recipe(db, template, update_data)
+    await _judge_merged_references(db, template, update_data)
     # Only sections that do not name the template's fields make the update read its
     # devices and ports (INV-TPL-35).
     row_keys: dict[str, bool] = {}
@@ -582,10 +610,12 @@ async def update_template(
 # The 409 details of a template delete while a device or a port references it.
 TEMPLATE_DEVICES_DETAIL = "Cannot delete template: devices still reference it"
 TEMPLATE_PORTS_DETAIL = "Cannot delete template: ports still reference it"
+TEMPLATE_NAMED_DETAIL = "Cannot delete template: dynamic templates still name it for their ports"
 
 
 async def _refuse_while_referenced(db: AsyncSession, template_id: uuid.UUID) -> None:
-    """The reference counts of a template delete (INV-TPL-19): devices first, then ports."""
+    """The reference counts of a template delete (INV-TPL-19): devices first, then ports,
+    then the dynamic templates that name it as their port template."""
     device_count = (
         await db.execute(
             select(func.count()).select_from(Device).where(Device.template_id == template_id)
@@ -600,12 +630,19 @@ async def _refuse_while_referenced(db: AsyncSession, template_id: uuid.UUID) -> 
     ).scalar()
     if port_count:
         raise HTTPException(status_code=409, detail=TEMPLATE_PORTS_DETAIL)
+    naming = await db.execute(
+        select(DeviceTemplate.id).where(DeviceTemplate.port_template_id == template_id).limit(1)
+    )
+    if naming.first() is not None:
+        raise HTTPException(status_code=409, detail=TEMPLATE_NAMED_DETAIL)
 
 
 async def delete_template(db: AsyncSession, template_id: uuid.UUID) -> bool:
     template = await get_template(db, template_id)
     if not template:
         return False
+    if template_id == NETWORK_CARD_TEMPLATE_ID:
+        raise HTTPException(status_code=409, detail=NETWORK_CARD_DELETE_DETAIL)
     if template.template_type == DYNAMIC_TEMPLATE_TYPE:
         # A dynamic template is held FOR UPDATE from before its counts until the DELETE
         # commits, and asked of execution after the device and port counts (INV-TPL-19,
