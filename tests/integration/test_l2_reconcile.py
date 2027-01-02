@@ -1116,6 +1116,81 @@ async def _one_port_joined(admin_client, fresh_devices, template_id: str):
         await delete_device_checked(admin_client, switch["id"])
 
 
+async def _on_the_switch(client, reservation_id: str) -> tuple[set[int], set[tuple[str, int]]]:
+    """What the calls that succeeded leave on the switch: its VLANs, and each (port, VLAN)."""
+    vlans: set[int] = set()
+    members: set[tuple[str, int]] = set()
+    calls = []
+    for action in ("create_vlan", "add_to_vlan", "remove_from_vlan", "delete_vlan"):
+        calls += await _runs(client, reservation_id, action)
+    for run in sorted(calls, key=lambda r: r["created_at"]):
+        number, port = _vlan_of(run), run.get("port_a")
+        if run["action"] == "create_vlan":
+            vlans.add(number)
+        elif run["action"] == "delete_vlan":
+            vlans.discard(number)
+        elif run["action"] == "add_to_vlan":
+            members.add((port, number))
+        else:
+            members.discard((port, number))
+    return vlans, members
+
+
+# A wired save, an empty one, a wired one, and the end: past the suite's 30 s default.
+@pytest.mark.timeout(240)
+async def test_a_released_number_is_assigned_again_after_its_delete(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template
+):
+    """One reservation (WIRE-VLAN-14): a save without its ports releases its number and deletes
+    the VLAN, and the next save with them is assigned the same number, creates the VLAN again, and
+    joins them. At rest after each, the switch has the VLANs the allocations list and the
+    ports the wiring status shows, and no number is held."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+
+    def _allocations() -> list[list[str]]:
+        found = _psql(
+            "SELECT status, vlan_id, json_array_length(defined_switch_ids), "
+            "number_held_until IS NULL FROM execution.vlan_assignments "
+            f"WHERE reservation_id = '{uuid.UUID(rid)}' ORDER BY created_at",
+            tuples_only=True,
+        )
+        assert found.returncode == 0, found.stderr
+        return [
+            [cell.strip() for cell in line.split("|")]
+            for line in found.stdout.splitlines()
+            if line.strip()
+        ]
+
+    async with _one_port_joined(admin_client, fresh_devices, l2_switch_template["id"]) as stage:
+        rid, _switch_id, joined, save = stage
+        number = joined["vlan"]
+        wired = ({number}, {("1", number), ("2", number)})
+        released = ["RELEASED", str(number), "0", "t"]
+        active = ["ACTIVE", str(number), "1", "t"]
+        assert await _on_the_switch(admin_client, rid) == wired
+        assert _allocations() == [active]
+
+        await save(wired=False)
+        assert await _on_the_switch(admin_client, rid) == (set(), set())
+        assert _allocations() == [released]
+
+        await save(wired=True)
+        assert await _on_the_switch(admin_client, rid) == wired
+        assert _allocations() == [released, active]
+        for port in ("1", "2"):
+            rows = [r for r in await _l2_rows(admin_client, rid, port) if r["status"] == "ACTIVE"]
+            assert [r["vlan"] for r in rows] == [number], rows
+
+        await cancel_reservation_checked(admin_client, rid)
+        deadline = asyncio.get_event_loop().time() + 60
+        while _allocations() != [released, released]:
+            assert asyncio.get_event_loop().time() < deadline, _allocations()
+            await asyncio.sleep(0.5)
+        assert await _on_the_switch(admin_client, rid) == (set(), set())
+
+
 def _another_number(vlan: int) -> int:
     return vlan + 1 if vlan < 4000 else vlan - 1
 

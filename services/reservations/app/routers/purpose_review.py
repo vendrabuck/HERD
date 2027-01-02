@@ -32,6 +32,7 @@ from app.services.purpose_service import (
     classify_purpose_one,
     dismiss_purpose_suggestion,
     list_purpose_review_items,
+    outcome_for_classify_now,
 )
 from app.services.reservation_service import _end_read_transaction
 
@@ -195,14 +196,14 @@ async def trigger_purpose_classify(
     endpoint), matching how AI-gated endpoints elsewhere answer when
     unconfigured.
 
-    Every OTHER outcome ("ok", "timeout", "transient", "failed", or
+    Every OTHER outcome ("ok", "timeout", "transient", "failed", "unusable", or
     "forbidden") is still a 200: the call itself succeeded, the
     classification attempt did or did not, and the response's outcome field
-    says which. Attempt bookkeeping is exactly the sweep's own
-    (classify_purpose_one increments purpose_classify_requested_at's sibling
-    purpose_classify_attempts on "timeout" and "failed", the two outcomes
-    that count against it; "transient" and "forbidden" do not, the same as
-    the sweep).
+    says which. Attempt bookkeeping is exactly the sweep's own: the outcomes of
+    purpose_service.PURPOSE_CLASSIFY_ROW_OUTCOMES count one. Two outcomes, a model
+    request that ran out of time in the orchestrator and the owner's spent quota,
+    are answered "transient", and a request the provider refused, which counts none
+    here, is answered "failed" (outcome_for_classify_now).
 
     Deliberately ignores purpose_classify_max_attempts: this endpoint is the
     operator's way to retry one exhausted row directly, without running the
@@ -241,6 +242,6 @@ async def trigger_purpose_classify(
         )
     return PurposeClassifyTriggerResponse(
         reservation_id=reservation_id,
-        outcome=outcome,
+        outcome=outcome_for_classify_now(outcome),
         purpose_suggestion=suggestion,
     )

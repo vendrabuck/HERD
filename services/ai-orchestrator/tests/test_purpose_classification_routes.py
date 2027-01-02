@@ -447,9 +447,7 @@ async def test_internal_over_quota_429_never_awaits_gatherer(async_client, monke
             headers={"X-Internal-Token": "internal-secret"},
         )
     assert resp.status_code == 429, resp.text
-    # Pin the 429 shape (issue #706): the reservations-service reconciler
-    # treats any 429 from this route as transient without reading the body,
-    # but the shape itself is still a contract usage_repo.enforce_quota owns.
+    # Pin the 429's detail (issue #706), a contract usage_repo.enforce_quota owns.
     assert set(resp.json()["detail"].keys()) == {"limit", "used", "remaining", "reset_at"}
     gather.assert_not_awaited()
     assert stub.calls == []
