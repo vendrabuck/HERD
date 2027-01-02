@@ -822,22 +822,27 @@ were open on one reservation. A plain topology had been protected from the same 
 - **Decided then.** The last save stored wins, whatever it was made from.
 - **Decided now.** A Commit names the version its canvas was made from, and cabling refuses it,
   under the fork's lock and in the save's own transaction, when a newer version changed what is
-  wired. The editor then offers Reload, which takes the newer version, and Overwrite, which
-  lists by name everything it releases before it can be chosen. Overwrite names the version
-  that was shown, so a still newer one is refused again.
+  wired. The editor then offers Reload, which takes the newer version, and Overwrite. Before
+  Overwrite can be chosen, the editor lists by name each line the newer version wired and each
+  route it holds that the canvas does not draw, and each device the Commit takes off. Overwrite
+  names the version that was shown, so a still newer one that changed the wiring is refused
+  again.
 - **Only a change of the wiring refuses.** A version that moved a node, one whose new line got
-  no cable, and one a prune appended when a device left the reservation ask nobody anything. The
-  prune needs this: a person alone who takes a device off with Edit Resources and then commits
-  from the editor would otherwise be told of a version that nobody committed. A newer version
-  that took a line off does refuse, although nothing would be released: the older canvas would
-  wire the line again.
+  no cable, and one a prune appended when a device left the reservation ask nobody anything. So
+  somebody's notes, positions, network elements, and devices without a line are replaced with no
+  question, and the history keeps them. A line that got its cable later counts as a change once a
+  version wires it, for a canvas that no longer draws it. The prune needs the rule: a person
+  alone who takes a device off with Edit Resources and then commits from the editor would
+  otherwise be told of a version that nobody committed. A newer version that took a line off
+  does refuse, although nothing would be released: the older canvas would wire the line again.
 - **The person's own versions do not count as newer.** A Commit can be stored and its answer
   lost. Each version keeps the random id of the page canvas it was saved from, and the next
   Commit from that canvas is taken.
 - **The fork says what its draft was made from.** The draft stays last-writer-wins: it wires
   nothing, and refusing one would stop the autosave of a person who is still drawing. But an
   editor opens on the draft there is, whoever drew it, so the draft carries the version it was
-  made from, and a Commit of it is judged by that.
+  made from, and a Commit of it is judged by that. That version is the one its drawer had seen:
+  the person who opens somebody else's draft is not told what it lacks (issue #2692).
 - **A caller that names no version is stored as before.** The reservations route is open to
   scripts, and a refusal would break each one that does not send the field yet. In the
   repository that is the seed of the manual (`seedtools/manual.py`), which saves the fork of a

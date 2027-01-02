@@ -1424,19 +1424,21 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   - A save is refused when the fork's newest version is another one than that and changed what
     is wired: it wired a line the canvas's version does not draw, or one that version drew with no
     cable and the canvas sent lacks; it no longer draws a line that one wired; or its routes are
-    not the same. A line is its two devices and its chosen ports
-    (TOPO-FORK-27), and one that got no cable counts as not wired. Lines and routes of a device
-    outside `member_device_ids` count on neither side, so the version a prune appends
-    (TOPO-FVER-4) refuses nobody. A version that does not exist, and one of the two whose canvas
-    fails the shape check, count as changed. Any other newer version is replaced with no
-    question: it changed the drawing alone.
+    not the same. A line is its two devices and its chosen ports (TOPO-FORK-27), and one that got
+    no cable counts as not wired. Lines and routes of a device outside `member_device_ids` count
+    on neither side, so the version a prune appends
+    (TOPO-FVER-4) refuses nobody. A named version the fork does not have refuses too, and one of
+    the two whose canvas fails the shape check counts as one that draws nothing. Any other newer
+    version is replaced with no question, and the history keeps it: it changed the drawing alone
+    (a note, a position, a network element, a device with no line), or the lines it wired anew
+    are ones the canvas's version drew with no cable and the canvas sent draws too.
   - The refusal is 409 `{"error": "fork_version_changed", "message": "A newer version of this
     reservation's wiring was committed after this canvas was made, so nothing was stored. Read
     the newer version, or save again naming it to replace it.", "current_version",
     "current_version_id", "released_lines": [{"device_a_id", "port_a", "device_b_id",
-    "port_b"}], "released_routes": [{"device_id", "destination"}]}`. The two lists are what the
-    save would release of the newest version: each line it wired and each route it holds that
-    the canvas sent does not draw. A port nobody chose is null. Nothing is stored: no draft,
+    "port_b"}], "released_routes": [{"device_id", "destination"}]}`. The two lists are each line
+    the newest version wired and each route it holds that the canvas sent does not draw, so that
+    the save would release it. A port nobody chose is null. Nothing is stored: no draft,
     marker, wiring, route, version, or mark.
   - It is judged under the fork's row lock in the save's own transaction, and again on each
     version-race retry, after the device set's number (TOPO-ORDER-3) and before everything else
@@ -1453,7 +1455,9 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
     draft counts as made from; for a restored one the higher of that and the restored version;
     after a save the version it stored; for the version answered in place of an unreadable draft
     (TOPO-SHAPE-8) that version; and 1 for a new fork and for a write that named none, since no
-    canvas of a fork is older than its first version.
+    canvas of a fork is older than its first version. It is what the person who DREW the draft
+    had seen: somebody else who opens that draft and commits it is not asked about a line its
+    drawer took off (issue #2692).
   - Migration 0021 gives the draft of each `ACTIVE` fork the version it names itself
     (`draftOfVersion`), else the newest one it is an exact copy of, else 1. \
   Enforced in: `services/cabling/app/services/fork_canvas_origin.py` (`version_seen`, `refuse_unseen_wiring`, `drawn_by`, `Wiring`, `FORK_VERSION_CHANGED_MESSAGE`); `services/common/herd_common/fork_canvas_origin.py` (`CanvasOrigin`, `MAX_FORK_VERSION`, `FORK_VERSION_CHANGED_ERROR`); `services/cabling/app/services/fork_save_service.py` (`save_fork`); `services/cabling/app/services/version_service.py` (`commit_fork_with_new_version`); `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`, `restore_fork_version_internal`, `save_fork_internal`, `get_fork_internal`, `_answered_draft`); `services/cabling/app/schemas/fork.py` (`ForkWriteLimits`, `ForkDetailResponse`); `services/cabling/app/models/fork.py` (`ReservationFork`, `ForkVersion`); `services/cabling/migrations/versions/0021_fork_canvas_origin.py` (`upgrade`) \
@@ -3767,9 +3771,9 @@ reservation's fork opens read-only.
     committed` reads `vN of this reservation's wiring was committed after the canvas on this
     screen was made, so this Commit stored nothing. Reload puts vN on the canvas and drops the
     changes on this screen. Overwrite commits this canvas in place of vN.`, with `Keep editing`,
-    `Reload`, and `Overwrite`. Under `Overwrite releases:` it lists everything Overwrite would
-    release: `Line <device> <port> to <device> <port>` (`any port` for one nobody chose), `Route
-    to <destination> on <device>`, and `Device <device>, from the reservation` for each device
+    `Reload`, and `Overwrite`. Under `Overwrite releases:` it shows the two lists of the refusal
+    and the devices: `Line <device> <port> to <device> <port>` (`any port` for one nobody
+    chose), `Route to <destination> on <device>`, and `Device <device>, from the reservation` for each device
     the Commit takes off (TOPO-UIFORK-17); or it reads `Overwrite releases no line, route, or
     device.` A device reads as the canvas draws it, else by the batch read of TOPO-UIFORK-13.
     The list scrolls in place and takes the focus, so the arrow keys scroll it. Devices the
@@ -4569,6 +4573,12 @@ TOPO-BULK-4.
 
 ### Open defects
 
+- Issue #2692: live edit opens on the last draft stored, whoever drew it, and does not say how
+  it differs from the version that is wired. So a Commit of it releases a line its drawer had
+  taken off, and the person who commits reads that afterwards (TOPO-ORDER-4, TOPO-UIFORK-20).
+- Issue #2693: a Commit whose save is refused leaves the devices it had just added on the
+  reservation, also after the person gives the drawing up and leaves the editor
+  (TOPO-UIFORK-20).
 - Issue #2644: a committing import that stops with 503 `l3_config_unavailable` leaves the
   topologies before that row stored, and the import dialog shows `Failed to import
   topologies`, as though nothing had been stored (TOPO-BULK-13).
@@ -4662,6 +4672,9 @@ TOPO-BULK-4.
 - A person who takes a device off with Edit Resources and adds it again, while the editor is
   open on a line to it, is asked at the next Commit (TOPO-ORDER-4): the newest version no longer
   draws that line, and the Commit would wire it again.
+- A wired line whose cable was deleted from the registry is released by the next save, also
+  when the canvas still draws it, and a refusal for a newer version does not list it then
+  (TOPO-ORDER-4).
 - Deleting a cable that live fork wiring references is not refused (TOPO-CONN-11).
   Recorded in ADR 0007 (Decision 5): a graph change under a live reservation is an
   accepted failure mode, and the recovery is a re-save.
