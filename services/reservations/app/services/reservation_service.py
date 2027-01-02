@@ -4393,6 +4393,48 @@ def _provision_error_class(error: object) -> str | None:
     return match.group(1) if match else None
 
 
+def _log_failed_result(
+    reservation_id: uuid.UUID, conflict: "WindowConflict | None", error: str | None
+) -> None:
+    """Why a provision result failed its reservation: the holds it met, or execution's
+    `error`."""
+    if conflict is not None:
+        # Ids only: the devices refused and the reservations holding them.
+        logger.error(
+            "Reservation %s failed by its provision result: %d reported device(s) are "
+            "held by another reservation over its window",
+            reservation_id,
+            len(conflict.conflicts),
+            extra={
+                "action": "reservation_provision_result_conflict",
+                "reservation_id": str(reservation_id),
+                "device_ids": [str(h.device_id) for h in conflict.conflicts],
+                "holder_reservation_ids": sorted(
+                    {
+                        str(holder)
+                        for held in conflict.conflicts
+                        for run in held.busy
+                        for holder in run.reservation_ids
+                    }
+                ),
+            },
+        )
+    else:
+        # Execution's `error` is logged only as the class name its documented form
+        # carries (`provisioning failed: <ClassName>`), never as the text it sent.
+        error_class = _provision_error_class(error)
+        logger.error(
+            "Reservation failed by provision result: %s (%s)",
+            reservation_id,
+            error_class or "no class name reported",
+            extra={
+                "action": "reservation_provision_result_failed",
+                "reservation_id": str(reservation_id),
+                "error_class": error_class,
+            },
+        )
+
+
 async def apply_provision_result(
     db: AsyncSession,
     reservation_id: uuid.UUID,
@@ -4534,41 +4576,7 @@ async def apply_provision_result(
     )
     await db.commit()
     await db.refresh(reservation)
-    if conflict is not None:
-        # Ids only: the devices refused and the reservations holding them.
-        logger.error(
-            "Reservation %s failed by its provision result: %d reported device(s) are "
-            "held by another reservation over its window",
-            reservation_id,
-            len(conflict.conflicts),
-            extra={
-                "action": "reservation_provision_result_conflict",
-                "reservation_id": str(reservation_id),
-                "device_ids": [str(h.device_id) for h in conflict.conflicts],
-                "holder_reservation_ids": sorted(
-                    {
-                        str(holder)
-                        for held in conflict.conflicts
-                        for run in held.busy
-                        for holder in run.reservation_ids
-                    }
-                ),
-            },
-        )
-    else:
-        # Execution's `error` is logged only as the class name its documented form
-        # carries (`provisioning failed: <ClassName>`), never as the text it sent.
-        error_class = _provision_error_class(error)
-        logger.error(
-            "Reservation failed by provision result: %s (%s)",
-            reservation_id,
-            error_class or "no class name reported",
-            extra={
-                "action": "reservation_provision_result_failed",
-                "reservation_id": str(reservation_id),
-                "error_class": error_class,
-            },
-        )
+    _log_failed_result(reservation_id, conflict, error)
     # The fork is archived on failure too: it captures intended wiring regardless of the
     # provisioning outcome. The success branch does NOT archive: it activates and
     # (re)creates the fork.
