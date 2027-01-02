@@ -87,7 +87,6 @@ import {
 import { persistableCanvasOf, previewCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
 import { dismissLeftOutProposal, toastLeftOutProposal } from "@/lib/leftOutProposal";
 import {
-  connectionRefusal,
   connectSelectedState,
   facingHandles,
   multiSelectionKey,
@@ -132,6 +131,7 @@ import { reservationReadAs } from "@/lib/reservationStatus";
 import { isAdminRole } from "@/lib/roles";
 import { useCanvasDevicesHeld } from "@/hooks/useCanvasDevicesHeld";
 import { useForkAutosave } from "@/hooks/useForkAutosave";
+import { useLineRefusals } from "@/hooks/useLineRefusals";
 import { useLiveEditCommit } from "@/hooks/useLiveEditCommit";
 import { EquipmentBrowser } from "@/components/equipment-browser/EquipmentBrowser";
 import { FloatingPanel } from "@/components/ui/FloatingPanel";
@@ -1268,32 +1268,7 @@ function TopologyEditorInner() {
     [ownNodes]
   );
 
-  // A true result no longer implies both endpoints are device nodes (ADR
-  // 0012 "Attachments"): device-to-element is a valid connection too, and
-  // skips the topology-type check below since it only makes sense between
-  // two devices. Callers branching on the result (handleConnect) must still
-  // check isNetworkElement themselves before reading either side's `.device`.
-  const isValidConnection = useCallback(
-    (connection: Connection | { source: string; target: string }): boolean => {
-      const sourceNode = nodes.find((n) => n.id === connection.source);
-      const targetNode = nodes.find((n) => n.id === connection.target);
-
-      if (!sourceNode || !targetNode) return false;
-
-      // The refusal rules (a placeholder on either end; element-to-element,
-      // ADR 0012 "Attachments"; a node with no device, issue #989; a topology
-      // type mismatch) live in connectionRefusal, shared with the toolbar's
-      // "Connect selected" (issue #1323). Device-to-element is allowed and
-      // branches in handleConnect to ElementAttachDialog.
-      const refusal = connectionRefusal(sourceNode, targetNode);
-      if (refusal) {
-        toast.error(refusal.message, { id: refusal.toastId });
-        return false;
-      }
-      return true;
-    },
-    [nodes]
-  );
+  const { isValidConnection } = useLineRefusals(nodes);
 
   // Issue #1323: ONE placement path for a palette item, whether it arrived by
   // a drop (at the pointer) or by a row's "Add to canvas" button (at the
