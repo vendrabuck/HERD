@@ -154,7 +154,9 @@ The reconciler's outcome taxonomy, all documented in
   than the context window is one row's, a setting the endpoint refuses is every
   row's, and the status is the same (RES-PURPOSE-19).
 - `transient`: a 429 or a 5xx other than 500 with any other `reason` or none (the
-  provider's own error or rate limit, an outage, no provider configured, a proxy
+  provider's own error or rate limit, an outage, no provider configured, an
+  orchestrator that failed by itself before it asked a model
+  (`failed_before_asking`, issue #2662: its database, its connection pool), a proxy
   that did not get the orchestrator's answer), or a call that never reached the
   orchestrator or lost the connection before its answer: refused, no such host,
   `httpx.ConnectTimeout`, `httpx.PoolTimeout`, `httpx.WriteTimeout`, and every
@@ -181,7 +183,8 @@ The reconciler's outcome taxonomy, all documented in
 - `forbidden`: 403 without the disabled marker. Ends the tick as `transient`
   does; no attempt counted, but logged at WARNING (not `feature_off`'s INFO) since this is a
   problem an operator needs to see and fix, not an expected state.
-- `failed`: any other non-200 status, or a 200 whose body is not a usable
+- `failed`: any other non-200 status (a 500 among them: an error of the
+  orchestrator after it asked a model, whose tokens only the attempts bound), or a 200 whose body is not a usable
   suggestion: one that does not parse (not JSON, not UTF-8, or nested past the
   decoder's recursion limit), or anything but a JSON object with a string
   `top_category` (nested no deeper than 32 levels, with no number that is not

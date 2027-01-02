@@ -346,6 +346,20 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   tool, the model, the tokens, and the stop reason, never with text of the reply. \
   Enforced in: `services/ai-orchestrator/app/services/structured_reply.py` (`whole_reply`); `services/ai-orchestrator/app/services/ai_client.py` (`_structured_call`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`) \
   Pinned by: `services/ai-orchestrator/tests/test_structured_reply.py` (`test_every_reason_of_each_sdk_has_its_row`, `test_a_reply_with_one_whole_call_by_why_it_stopped`, `test_nothing_of_a_cut_reply_is_read_whatever_it_holds`, `test_an_unknown_reason_over_arguments_that_end_in_the_middle_is_no_answer`, `test_an_unknown_reason_over_a_key_given_twice_is_read_as_any_such_call`, `test_arguments_that_are_no_json_in_a_reply_that_ended_are_read_as_empty`, `test_a_topology_in_text_is_read_unless_the_reply_is_refused`, `test_two_calls_are_one_only_when_their_inputs_are_the_same_value`, `test_an_unreadable_call_beside_an_empty_one_is_not_its_repeat`, `test_a_reply_without_a_doubt_is_handed_on_as_it_came`, `test_every_structured_call_of_the_client_is_in_the_table`, `test_nothing_reaches_the_model_past_the_judgment`, `test_a_call_that_goes_around_is_found`); `services/ai-orchestrator/tests/test_structured_call.py` (`test_a_reply_cut_at_the_token_limit_is_no_answer_whatever_it_holds`, `test_two_equal_calls_are_one_only_where_a_repeat_says_no_more`, `test_two_calls_that_differ_are_no_answer`, `test_a_refused_reply_to_the_retry_carries_the_tokens_of_both`); `services/ai-orchestrator/tests/test_structured_call_route.py` (`test_a_cut_call_is_one_request_one_sentence_and_nothing_stored`, `test_a_reply_withheld_or_with_two_answers_is_the_routes_502`, `test_a_model_that_repeats_its_call_is_answered`, `test_a_topology_split_into_two_equal_calls_is_not_answered_by_one_half`, `test_nothing_of_a_call_without_readable_arguments_is_stored`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_a_cut_call_through_the_real_sdks_is_no_answer`); `tests/integration/test_ai_cut_replies.py` (`test_a_topology_that_is_cut_is_not_answered`, `test_an_identity_that_is_cut_is_not_suggested`, `test_a_template_that_is_cut_is_not_proposed`)
+- **AI-PROV-24.** A token count of a reply is a whole number at or above 0, or it is 0 (issue
+  #2662). The SDKs hand over what an endpoint sent without checking it, so a count can be `null`, a
+  text, or a fraction; a `null` was added to a running total after the model had answered, which
+  was a `TypeError`. Both provider classes read each count through `reported_count`, for every call
+  and for a streamed turn, so the reply is used as one of an endpoint that reports no usage is: the
+  estimate of AI-QUOTA-3 is booked for it. A count of the input or the output that is none is
+  logged as `ai_usage_count_unreadable`, with the count's name and the type of what came, unless
+  the reply reports no usage at all; a cache count is not, since it is null where nothing was cached. \
+  A reply whose content the provider class cannot read is an `AIError` that carries the tokens the
+  reply counts, so they are booked (AI-QUOTA-5) and a classification's is `answer_unusable`
+  (AI-PURPOSE-14); its text names the class of the error alone. One that counts none fails as any
+  error of the provider does (AI-PROV-4): a gateway's page has the status of an answer too. \
+  Enforced in: `services/ai-orchestrator/app/services/llm_provider.py` (`reported_count`, `reading_a_reply`, `Usage`); `services/ai-orchestrator/app/services/providers/anthropic_provider.py` (`_response_from_anthropic`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
+  Pinned by: `services/ai-orchestrator/tests/test_reported_token_counts.py` (`test_what_is_no_count_is_zero_and_said`, `test_a_count_and_an_endpoint_that_reports_none_are_not_logged`, `test_an_error_with_its_own_tokens_keeps_them`, `test_what_cannot_be_read_carries_what_it_cost_and_none_of_its_text`, `test_a_null_count_of_a_real_sdk_reply_is_zero`, `test_every_route_answers_a_reply_whose_counts_are_null`); `services/ai-orchestrator/tests/test_purpose_fault_boundary.py` (`test_a_reply_that_cannot_be_read_costs_an_attempt_when_it_cost_tokens`); `services/ai-orchestrator/tests/test_ai_mock_round_trip.py` (`test_null_counts_through_the_real_sdks_are_zero`); `tests/integration/test_purpose_review_flow.py` (`test_a_reply_that_counts_no_tokens_is_still_a_classification`)
 
 **Out of scope.** How the gateway routes `/api/ai` and how JWTs are issued
 (`identity-and-access.md`). Model choice and backend setup are operator guidance
@@ -2769,7 +2783,10 @@ preview (section 8.12), and the reservations sweep and Classify now route
   Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_internal_signals_include_all_structured_signals`, `test_internal_config_apply_jobs_never_include_config_contents`, `test_transcripts_included_when_flag_on`, `test_transcripts_omitted_when_flag_off`, `test_a_config_apply_job_line_names_its_device_never_its_id`, `test_the_job_lines_reuse_the_topology_reads`)
 - **AI-PURPOSE-7.** A signal fetch that fails with an HTTP error or a malformed body is
   logged and leaves only that signal out of the prompt and of `signals_used`; any other
-  exception fails the request. Every body is read through `read_json_body` (issue #2032),
+  exception fails the request, on the internal route with `failed_before_asking`
+  (AI-PURPOSE-14). The read of the transcripts (AI-PURPOSE-6) leaves only its signal out too
+  when the database fails or takes more than 5 seconds over it, a wait for a pooled connection
+  included (`TRANSCRIPT_TIMEOUT_S`, issue #2662). Every body is read through `read_json_body` (issue #2032),
   so one that is not JSON, is nested past the decoder's recursion limit, or is not an
   object is malformed. A topology's canvas is malformed too when `nodes` or `edges` is
   neither null nor a list of objects, a node's `data` or `device` or an edge's `data` is
@@ -2792,8 +2809,8 @@ preview (section 8.12), and the reservations sweep and Classify now route
   own refusal, before any request, of a canvas or listed id that is not a UUID or of
   more than 500 ids (a `ValueError`) leaves the devices signal out the same way, and
   the preview answers with the rest. \
-  Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_dropped`, `_TOLERATED_FETCH_ERRORS`, `_failure_reason`, `_fetch_apply_jobs_summary_internal`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_an_unusable_preview_batch_answer_leaves_only_the_topology_out`, `test_a_canvas_the_batch_read_refuses_still_previews_without_the_topology`, `test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`, `test_an_apply_job_summary_without_names_is_used_unnamed`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_topology_leaves_only_the_canvas_out`, `test_an_unusable_template_leaves_only_its_signal_out`, `test_an_unusable_device_leaves_only_the_topology_out`, `test_an_unusable_fork_leaves_only_the_fork_out`, `test_a_record_field_that_is_not_text_never_reaches_the_prompt`, `test_a_refused_signal_read_logs_its_status_and_no_url`, `test_the_preview_route_answers_200_without_the_signal`)
+  Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`gather_internal_signals`, `_dropped`, `_TOLERATED_FETCH_ERRORS`, `_failure_reason`, `_fetch_apply_jobs_summary_internal`); `services/ai-orchestrator/app/services/inventory_client.py` (`fetch_devices_batch`); `services/common/herd_common/upstream_body.py` (`read_json_body`, `is_page_total`) \
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_fault_boundary.py` (`test_a_transcript_read_that_never_ends_leaves_only_its_signal_out`); `services/ai-orchestrator/tests/test_purpose_signals.py` (`test_an_unusable_preview_batch_answer_leaves_only_the_topology_out`, `test_a_canvas_the_batch_read_refuses_still_previews_without_the_topology`, `test_preview_signal_fetch_failure_is_tolerated`, `test_internal_signal_fetch_failure_is_tolerated`, `test_dynamic_templates_untolerated_exception_still_propagates`, `test_an_apply_job_count_that_is_not_a_count_leaves_only_that_signal_out`, `test_an_apply_job_count_at_or_above_zero_is_used`, `test_an_apply_job_summary_without_names_is_used_unnamed`); `services/ai-orchestrator/tests/test_peer_body_reads.py` (`test_an_unusable_topology_leaves_only_the_canvas_out`, `test_an_unusable_template_leaves_only_its_signal_out`, `test_an_unusable_device_leaves_only_the_topology_out`, `test_an_unusable_fork_leaves_only_the_fork_out`, `test_a_record_field_that_is_not_text_never_reaches_the_prompt`, `test_a_refused_signal_read_logs_its_status_and_no_url`, `test_the_preview_route_answers_200_without_the_signal`)
 - **AI-PURPOSE-8.** Per-device and per-template fetches run at most 8 at a time and keep
   input order. \
   Enforced in: `services/ai-orchestrator/app/services/purpose_signals.py` (`_bounded_map`, `FANOUT_CONCURRENCY`) \
@@ -2836,10 +2853,11 @@ preview (section 8.12), and the reservations sweep and Classify now route
   as the tokens its attempts reported (AI-QUOTA-5). \
   Enforced in: `services/ai-orchestrator/app/routes/purpose_classification.py` (`_run_classification`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`PurposeClassifierError`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_classification_routes.py` (`test_preview_meters_usage`, `test_preview_no_usable_distribution_meters_both_attempts`)
-- **AI-PURPOSE-14.** Every 429, 502, and 503 of the internal route carries `reason` beside its
+- **AI-PURPOSE-14.** Every 429, 502, and 503 the internal route gives carries `reason` beside its
   `detail`, one word of the closed set `PurposeRefusal`, which says whose the refusal is
   (issue #2648); the status and the `detail` are those of the rules above. The preview
-  answers without it. \
+  answers without it. The 503 of AI-PROV-3, for a provider that cannot be built, comes before the
+  route and has none, which reservations reads as `not_configured` (RES-PURPOSE-6). \
 
   | `reason` | Status | When |
   |---|---|---|
@@ -2848,18 +2866,31 @@ preview (section 8.12), and the reservations sweep and Classify now route
   | `model_timeout` | 502 | the request ran out of the time of AI-PROV-22 and none was answered |
   | `owner_quota` | 429 | the owner's daily quota is spent |
   | `request_refused` | 502 | the provider refused the request itself, with a 400, a 413, or a 422, and no request was answered |
+  | `failed_before_asking` | 503 | this service itself failed before it asked a model, with the `detail` `Purpose classification could not be started` |
   | `not_configured` | 503 | no provider is configured |
   | `provider_unreachable` | 503 | the provider could not be reached and no request was answered |
   | `provider_error` | 502 | any other error of the provider, its own rate limit, a refused key, and an unknown model included, and no request was answered |
 
   Whether a request was answered is read from the error's `usage`, which is null only when
-  none was, so an ask the provider gave a readable reply to is never one of the last four.
+  none was, so an ask the provider gave a readable reply to is never one of the last five.
   A `request_refused` can be this reservation's or everybody's: which, the status does not
   say, and reservations decides it (RES-PURPOSE-19).
+  `failed_before_asking` is every error that is none of the rules above, as long as this
+  request's client has not begun a model request (issue #2662): the read of the quota (its table,
+  a lost connection, no pooled connection), the end of a transaction, a signal that raises
+  (AI-PURPOSE-7), the building of the request. It spent nothing, and it is logged as
+  `ai_purpose_classification_failed_before_asking` with its traceback. The quota's read has 5
+  seconds (`GATE_TIMEOUT_S`), the wait for a pooled connection included, so that a pool that is
+  full or a database that hangs is answered before reservations stops waiting
+  (`PURPOSE_CLASSIFY_TIMEOUT_SECONDS`, 30 by default; set below this bound, such a state is a
+  timeout there again). Once a model was asked, such an error is a 500 with no word, for which
+  reservations counts an attempt (RES-PURPOSE-7), since only the attempts bound what each costs;
+  tokens that cannot be booked are no such error (AI-QUOTA-9). The preview answers either as a
+  500. \
   The `openai_compat` reply without choices counts as answered only when it reports
   tokens. The word is fixed: nothing of the model's or the provider's text is in it. \
-  Enforced in: `services/common/herd_common/purpose_refusal.py` (`PurposeRefusal`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`PurposeRefused`, `_reason_of_failure`, `_REQUEST_REFUSED_STATUSES`, `_gate_before_gather`, `classify_purpose_internal`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`classify_purpose`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_refusal_reasons.py` (`test_every_refusal_says_whose_it_is`, `test_a_refusal_books_every_request_that_was_answered`, `test_the_most_one_ask_can_spend`, `test_the_owners_quota_is_the_owners`, `test_no_provider_is_configured`, `test_the_table_holds_every_word`, `test_no_refusal_of_the_route_goes_out_without_its_word`)
+  Enforced in: `services/common/herd_common/purpose_refusal.py` (`PurposeRefusal`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`PurposeRefused`, `_reason_of_failure`, `_REQUEST_REFUSED_STATUSES`, `_gate_before_gather`, `classify_purpose_internal`, `_classify_ended_reservation`, `GATE_TIMEOUT_S`); `services/ai-orchestrator/app/services/ai_client.py` (`asked_for_a_call`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`classify_purpose`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_refusal_reasons.py` (`test_every_refusal_says_whose_it_is`, `test_a_refusal_books_every_request_that_was_answered`, `test_the_most_one_ask_can_spend`, `test_the_owners_quota_is_the_owners`, `test_no_provider_is_configured`, `test_the_table_holds_every_word`, `test_no_refusal_of_the_route_goes_out_without_its_word`); `services/ai-orchestrator/tests/test_purpose_fault_boundary.py` (`test_a_fault_before_the_first_request_has_its_word_and_asks_no_model`, `test_the_preview_answers_such_a_fault_as_before`, `test_a_fault_after_a_reply_is_a_500_that_asked_once`, `test_tokens_that_cannot_be_booked_do_not_lose_the_classification`); `services/ai-orchestrator/tests/test_purpose_gate_live_pg.py` (`test_a_database_fault_asks_no_model_however_often_it_is_met`, `test_a_connection_the_server_closed_asks_no_model`, `test_a_database_lost_while_the_model_works_takes_no_answer_away`)
 
 **Out of scope.** Storing, reviewing, accepting, or dismissing a suggestion, the sweep's
 schedule and attempt counting, and the Classify now route (`reservations.md`). Reporting by
@@ -2931,7 +2962,7 @@ and `GET /usage`.
   Enforced in: `services/ai-orchestrator/app/services/usage_repo.py` (`enforce_quota`) \
   Pinned by: `services/ai-orchestrator/tests/test_usage_repo.py` (`test_enforce_quota_at_limit_rejects_with_structured_body`, `test_enforce_quota_just_under_limit_allows_boundary`); `services/ai-orchestrator/tests/test_generate.py` (`test_generate_over_quota_returns_429_without_calling_provider`); `services/ai-orchestrator/tests/test_reservation_assistant_coverage.py` (`test_buffered_route_over_quota_raises_429`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_draft_books_its_tokens_whatever_became_of_the_plan`)
 - **AI-QUOTA-3.** Recorded usage is the provider's reported input and output tokens; when
-  both are zero, a characters-divided-by-4 estimate (at least 1) of the text the route
+  both are zero, or are no counts (AI-PROV-24), a characters-divided-by-4 estimate (at least 1) of the text the route
   passes in (the request, plus the answer on every route but the purpose routes) is booked
   as output. Cache tokens are stored separately and never count
   toward the quota. \
@@ -4439,6 +4470,7 @@ stream opens are `error` frames, listed at the end.
 | 502 | `The AI gave no draft that could be read, so ...` | no attempt of a recipe draft or refinement gave a `driver.py` | AI-RECIPE-9, AI-RECIPE-13 |
 | 502 | `AI classification failed` or `Purpose classifier returned no usable distribution` | purpose model failure | AI-PURPOSE-10, AI-PURPOSE-12 |
 | 503 | `AI orchestrator is not configured` | provider unconfigured or not constructible | AI-PROV-2, AI-PROV-3 |
+| 503 | `Purpose classification could not be started` | the internal purpose route failed before it asked a model | AI-PURPOSE-14 |
 | 503 | `AI provider is unreachable` | provider transport failure | AI-PROV-10, AI-GEN-9, AI-TURN-5, AI-RECIPE-13, AI-PURPOSE-12 |
 | 503 | `Could not verify cabling paths; no topology was generated. Retry the request.` | pathfind batch failed | AI-RESOLVE-6 |
 | 503 | `Could not read inventory; no topology was generated. Retry the request.` | inventory failed the summary or candidate read | AI-GEN-2, AI-RESOLVE-3 |
