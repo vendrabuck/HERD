@@ -79,8 +79,10 @@ from app.services.wiring.upstream import PermanentEventError, TransientUpstreamE
 from app.services.wiring_claim import (
     claim_budget,
     claim_is_live,
+    claim_left,
     claim_until,
     in_utc,
+    one_call_margin,
     same_instant,
 )
 from app.services.wiring_due import reservation_frozen
@@ -579,6 +581,10 @@ class NumberHold:
             # Later than the other pass's own, which then finds that it is not alone either.
             until = max(until, in_utc(theirs) + timedelta(microseconds=1))
         row.number_held_until = self.until = until
+
+    def outlasts_one_call(self) -> bool:
+        """Whether one driver call that starts now is over before the time this pass wrote last."""
+        return self.until is not None and claim_left(self.until) > one_call_margin()
 
     def end(self, row: VlanAssignment) -> None:
         """This pass deletes nothing more: the number is free, unless the hold is shared."""

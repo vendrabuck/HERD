@@ -146,6 +146,7 @@ from app.services.wiring.upstream import (
     _raise_if_token_refused as _raise_if_token_refused,
 )
 from app.services.wiring_step import (
+    DELETE_WITHOUT_A_HOLD,
     SESSION_ACTIONS,
     StartedStep,
     keep_l3_step,
@@ -3141,7 +3142,8 @@ async def _run_vlan_definition_op(
     login: when nothing may be driven, the answer is (False, 0, the reason, False), which is
     `why_not_started`'s: an allocation released since the caller read it, for one
     (JOIN_LOST_ALLOCATION_RELEASED).
-    `hold`, for a delete, is the pass's hold on the number (WIRE-VLAN-14).
+    `hold`, for a delete, is the pass's hold on the number (WIRE-VLAN-14). When too little of it is
+    left after the login, the delete is not driven (`NumberHold.outlasts_one_call`).
 
     `ctx` is the event's UpstreamReader for a create, and the release pass's
     ReleasePassReads view for a delete (issue #1358); only get_device and
@@ -3186,14 +3188,12 @@ async def _run_vlan_definition_op(
     driver_id = uuid.UUID(switch_data["driver_id"])
     driver_sha256 = switch_data.get("driver_sha256", "unknown")
     driver_filename = switch_data.get("driver_filename", "driver.zip")
-    connection_type = switch_data.get("connection_type", "Layer 2 Switch")
+    kind = switch_data.get("connection_type", "Layer 2 Switch")
     context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, allocation.reservation_id)
     password_keys = extract_password_keys(template_data, context)
     async with get_db_session() as db:
         try:
-            driver_path = await load_driver(
-                db, driver_id, driver_sha256, driver_filename, connection_type
-            )
+            driver_path = await load_driver(db, driver_id, driver_sha256, driver_filename, kind)
         except Exception as exc:  # noqa: BLE001 - a load failure strands the op
             reason, load_attempts = _wiring_load_failure(exc, switch_id)
             return False, load_attempts, reason, False
@@ -3234,15 +3234,17 @@ async def _run_vlan_definition_op(
                 completed_at=datetime.now(timezone.utc),
             )
             return False, login_attempts, err, False
-        ok, attempts, err, result = await _run_driver_with_retry(
-            driver_path,
-            action,
-            context,
-            password_keys,
-            method_kwargs=method_kwargs,
-            device_id=switch_uuid,
-            step=step,
-        )
+        ok, attempts, err, result = False, 0, DELETE_WITHOUT_A_HOLD, None
+        if hold is None or hold.outlasts_one_call():
+            ok, attempts, err, result = await _run_driver_with_retry(
+                driver_path,
+                action,
+                context,
+                password_keys,
+                method_kwargs=method_kwargs,
+                device_id=switch_uuid,
+                step=step,
+            )
         await store_run_result(
             db,
             run,

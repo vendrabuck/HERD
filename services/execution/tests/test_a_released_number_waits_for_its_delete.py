@@ -19,7 +19,13 @@ from app.database import Base
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
 from app.services.vlan_service import NumberHold
-from app.services.wiring_claim import claim_budget, claim_is_live, claim_until, in_utc
+from app.services.wiring_claim import (
+    claim_budget,
+    claim_is_live,
+    claim_until,
+    in_utc,
+    one_call_margin,
+)
 from app.services.wiring_step import (
     CREATE_WAITS_FOR_A_DELETE,
     DELETE_WITHOUT_A_HOLD,
@@ -134,6 +140,33 @@ async def test_a_pass_slower_than_its_hold_deletes_nothing_more(stage, caller, c
     listed, _created = await stage.listed()
     assert sorted(listed) == sorted({s for s, _vlan in stage.vlans}) != []
     assert DELETE_WITHOUT_A_HOLD in caplog.text
+
+
+@pytest.mark.parametrize("caller", ["a_save", "an_undo"])
+@pytest.mark.parametrize("left, driven", [(0, False), (-1, False), (1, True)])
+async def test_a_delete_is_driven_only_when_its_hold_outlasts_it(stage, caller, left, driven):
+    """What is left of the hold after the login is one call's worst case and `left` minutes: with
+    no more than that, the switch is logged out of and stays listed."""
+    drive = await CALLERS[caller](stage)
+    real, holds, drove = vlan_service.keep_number_held, [], []
+
+    async def _keep(db, va_id, switch_id, hold):
+        holds.append(hold)
+        return await real(db, va_id, switch_id, hold)
+
+    async def _at(step):
+        drove.append(step)
+        if step == "after login":
+            now = datetime.now(timezone.utc)
+            holds[-1].until = now + one_call_margin() + timedelta(minutes=left)
+            await stage.alter_n1(number_held_until=holds[-1].until)
+
+    with patch("app.services.wiring_step.keep_number_held", new=_keep), stage.stopped(_at):
+        await drive()
+    assert ("before delete_vlan" in drove) is driven and "after logout" in drove
+    listed, _created = await stage.listed()
+    assert bool(listed) is bool(stage.vlans) is not driven
+    assert await stage.held_until() is None
 
 
 async def test_each_delete_renews_the_hold(stage):
