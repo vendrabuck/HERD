@@ -402,8 +402,8 @@ goes live.
   order, each as its own sandbox call, each recorded as an execution run whose device id
   is the hypervisor id, with the reservation id and the event's `user_id`. A recipe
   call whose sandbox call raises ends its run `FAILED` with `driver raised <ClassName>`,
-  no output, and its start and end times, its message going to the log only; the
-  exception then still goes to the step's caller, also when that write fails. Each of a
+  no output, and its start and end times; the
+  exception, the service's own (CFG-SBX-13), is logged with the run id and then still goes to the step's caller, also when that write fails. Each of a
   create's three runs carries the event's dedupe key. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_run_recipe_step`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`); `services/execution/tests/test_recipe_step_audit.py` (`test_recipe_step_writes_one_run_matching_its_sandbox_call`, `test_a_recipe_step_whose_sandbox_call_raises_is_recorded_by_class_name`, `test_a_recipe_step_raise_reaches_the_caller_when_its_failed_write_fails`); `tests/integration/test_dynamic_resources.py` (`test_dynamic_reservation_materializes_device_and_activates`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_every_recipe_run_of_a_create_carries_the_event_dedupe_key`)
@@ -524,8 +524,9 @@ goes live.
 - **DYN-CREATE-31.** A create whose `field_data` cannot be sent to inventory
   (DYN-RESULT-5) is a failed create on its first delivery: after its `instance_ref` is
   recorded (DYN-CREATE-20) it is logged `dynamic_instance_create_field_data_refused`
-  with the request and reservation ids, the problem (a key path or a JSON type, never
-  the value) in the message only; no device create is sent, and `RecipeResultRefused`
+  with the request and reservation ids and the problem's kind (`a key in field_data holds
+  a surrogate code point`), which names neither the key path nor the value; the create's
+  run holds what the recipe returned (DYN-CTX-6). No device create is sent, and `RecipeResultRefused`
   (a `PermanentEventError`, DYN-CREATE-19's class too) dead-letters the event, so the
   failure reason reads `provisioning failed: RecipeResultRefused`, the class name only
   as every reason is, the row stays `CREATING` with its ref, and teardown destroys the
@@ -689,8 +690,8 @@ consumer and the package validator.
   63 levels`, naming the first container past the bound. Each key in a path is the JSON
   text of its first 64 characters, followed by `...` when it is longer, and a path of
   more than 16 segments keeps the first 8 and the last 8 with `...` between, so the
-  text stays under 6,500 characters whatever the value holds (before the review
-  of issue #1835 a 1 MB key made a 1 MB text, logged twice). The validator reports it
+  text stays under 6,500 characters whatever the value holds. A log line and the
+  dead-letter exception hold the problem's `told` instead, which names no key (CFG-SBX-13). The validator reports it
   followed by `FIELD_DATA_RULE`. \
   Enforced in: `services/execution/app/services/recipe_result.py` (`field_data_problem`, `_field_data_path`, `json_type_name`, `FIELD_DATA_RULE`, `FIELD_DATA_MAX_DEPTH`); `services/common/herd_common/json_depth.py` (`JSON_OBJECT_MAX_DEPTH`) \
   Pinned by: `services/execution/tests/test_recipe_field_data.py` (`test_a_field_data_the_device_create_cannot_carry_is_named_by_path_or_type`, `test_a_field_data_the_device_create_can_carry_is_accepted`, `test_a_falsy_field_data_is_accepted_as_an_empty_object`, `test_every_refused_value_is_one_the_request_cannot_encode`, `test_every_accepted_value_encodes_and_reads_back_unchanged`, `test_the_first_problem_in_document_order_is_named`, `test_the_problem_never_quotes_a_value`, `test_the_depth_bound_is_measured_from_the_field_data_object`, `test_the_depth_bound_is_the_one_inventory_refuses_past`, `test_a_depth_problem_is_named_in_document_order`, `test_the_depth_bound_is_under_what_a_dict_field_can_serialize`, `test_a_value_as_deep_as_the_decoder_allows_is_judged_without_recursion`, `test_the_problem_text_is_bounded_whatever_the_keys_hold`); `services/execution/tests/test_package_validator.py` (`test_a_create_whose_field_data_is_accepted_always_fits_the_report`)
@@ -774,10 +775,11 @@ instance or device is left behind without a ledger row.
 - **DYN-COMP-5.** The compensating destroy runs `login`, then `destroy_instance` with
   the ref or, with none, `instance_ref=None`, then `logout`; it logs
   `dynamic_instance_compensated` on success and `dynamic_instance_compensation_failed`
-  otherwise, and never raises. That line carries the request id and names the
-  instance by its ref, or `(keyed by request id)` when it has none. \
+  otherwise, and never raises. That line carries the request id and says whether the recipe
+  was given the instance's ref (`by its instance_ref`) or none (`keyed by request id`); the
+  ref is in the destroy run's arguments (CFG-SBX-13). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_destroy_orphaned_instance`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_compensation_without_instance_ref_runs_keyed_destroy`, `test_compensation_keyed_destroy_failure_is_logged_not_raised`, `test_failed_compensating_destroy_is_logged_not_raised`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_compensating_destroy_line_names_the_instance_it_destroyed`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_compensation_without_instance_ref_runs_keyed_destroy`, `test_compensation_keyed_destroy_failure_is_logged_not_raised`, `test_failed_compensating_destroy_is_logged_not_raised`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_compensating_destroy_line_says_how_the_instance_was_named`)
 - **DYN-COMP-6.** The compensating destroy often repeats a destroy teardown already
   made; that is safe only because `destroy_instance` must be idempotent. By decision
   (Determinism contract in [DRIVERS.md](../DRIVERS.md); the comment at the `ACTIVE`-flip

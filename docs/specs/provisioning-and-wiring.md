@@ -2515,8 +2515,8 @@ it fails, and counted as done only when the driver's own answer says so.
   `driver raised <ClassName>` (`driver_sandbox.driver_raised_text`, the form
   WIRE-DRIVER-1 gives a driver that raised in its child), on the run and in the reason
   of each wiring row the failure is written to (after `driver login failed: ` for a
-  login, and after `create_vlan failed: ` on a join a failed definition parks), and its
-  message goes to the log only. An
+  login, and after `create_vlan failed: ` on a join a failed definition parks); the
+  exception is logged with its traceback. An
   empty output is stored as JSON `null` on a login, a port or VLAN change, and a VLAN
   definition op, and as no output on a logout or a route call. The acting user is the
   nil UUID and the initiator `wiring` (CFG-RUN-10). A VLAN definition op (`create_vlan`, `delete_vlan`) writes one run for the
