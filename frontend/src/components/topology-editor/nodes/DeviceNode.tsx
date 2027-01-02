@@ -1,7 +1,7 @@
 import { Handle, Position, type NodeProps } from "@xyflow/react";
 import type { DeviceNode as DeviceNodeType } from "@/types/topology.types";
 import { TopoBadge } from "@/components/ui/TopoBadge";
-import { l3RoutesOf } from "@/lib/canvasNodes";
+import { isInstanceDevice, l3RoutesOf } from "@/lib/canvasNodes";
 import { cn } from "@/lib/cn";
 import { ownValue } from "@/lib/ownValue";
 import { UNNAMED_DEVICE_LABEL, canvasText } from "@/lib/canvasValues";
@@ -74,6 +74,13 @@ function KnownDeviceNode({
   // of crashing this node into the ErrorBoundary with no way back into the
   // editor to fix it.
   const routeCount = l3RoutesOf(data).length;
+  // A dynamic instance has no ports, so no line starts or ends on it. Its handles stay, for a
+  // line a canvas stored through the API may hold, and are neither seen nor dragged from.
+  const isInstance = isInstanceDevice(device);
+  const handle = {
+    isConnectable: isInstance ? false : undefined,
+    className: isInstance ? "!opacity-0 !pointer-events-none" : "!bg-gray-500",
+  };
 
   return (
     <div
@@ -111,8 +118,8 @@ function KnownDeviceNode({
           {routeCount} route{routeCount === 1 ? "" : "s"}
         </span>
       )}
-      <Handle type="source" id="top" position={Position.Top} className="!bg-gray-500" />
-      <Handle type="source" id="right" position={Position.Right} className="!bg-gray-500" />
+      <Handle type="source" id="top" position={Position.Top} {...handle} />
+      <Handle type="source" id="right" position={Position.Right} {...handle} />
 
       <div className="flex flex-col items-center gap-1">
         {templateIcon ? (
@@ -127,13 +134,14 @@ function KnownDeviceNode({
         <span className="text-sm font-semibold text-center leading-tight">{name}</span>
         <TopoBadge type={topologyType} variant="onCanvas" />
         <span className="text-xs text-gray-500">{templateName}</span>
+        {isInstance && <span className="text-xs text-gray-500">No ports</span>}
         {status !== "AVAILABLE" && (
           <span className="text-xs text-red-600 font-medium">{canvasText(status, "")}</span>
         )}
       </div>
 
-      <Handle type="source" id="bottom" position={Position.Bottom} className="!bg-gray-500" />
-      <Handle type="source" id="left" position={Position.Left} className="!bg-gray-500" />
+      <Handle type="source" id="bottom" position={Position.Bottom} {...handle} />
+      <Handle type="source" id="left" position={Position.Left} {...handle} />
     </div>
   );
 }

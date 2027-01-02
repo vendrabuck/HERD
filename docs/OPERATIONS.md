@@ -202,6 +202,13 @@ devices answers 503 and changes nothing, and so does a booking that names the re
 topology, as every one made from an upgraded topology editor does (issue #2427,
 RES-TOPO-8); saves, other bookings, and releases go on. Once both are
 upgraded, run the housekeeping step below ("Wires of devices a reservation no longer holds").
+`make migrate-cabling` revision 0020 adds the empty table `fork_instances` (issue #2652). Upgrade
+cabling before reservations: an older cabling ignores the instances a fork create names, and they
+are drawn at the first read of the fork after it is upgraded. Nothing else is to be done: the
+instances of a live reservation are drawn in its topology when it is next opened, or by the
+expiration sweep, five reservations a tick. Reload a browser tab that was open during the
+upgrade: a commit from the page of the release before is refused when its canvas lacks an
+instance (TOPO-INST-7), and nothing is destroyed.
 `make migrate-reservations` revision 0028 adds the empty table `owed_releases` (issue #2384):
 the devices whose release inventory has not taken yet, which the expiration sweep repeats.
 It rewrites nothing. A reservations process that predates it stores none, so a release that

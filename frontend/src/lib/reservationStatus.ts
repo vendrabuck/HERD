@@ -133,33 +133,52 @@ export function addsForAnotherOwnerAs(
 /**
  * Whether the dialog offers Edit topology, the live-edit editor on the
  * reservation's fork: the caller rule above, an ACTIVE reservation (the fork
- * routes that write answer 409 otherwise, RES-FORK-6), and a topology to fork.
+ * routes that write answer 409 otherwise, RES-FORK-6), and something its fork draws.
  */
 export function canEditForkAs(
-  reservation: Pick<Reservation, "status" | "user_id" | "topology_id">,
+  reservation: Pick<Reservation, "status" | "user_id" | "topology_id" | "dynamic_requests">,
   user: Caller,
 ): boolean {
   return (
     reservation.status === "ACTIVE" &&
-    !!reservation.topology_id &&
+    forkDrawsSomething(reservation) &&
     actsOnReservationAs(reservation, user)
   );
 }
 
 /**
+ * Whether the reservation's fork has a drawing of its own to open (RES-FORK-19): the
+ * topology it was booked from, or the instances its dynamic requests made, which the fork
+ * draws also with no topology (RES-FORK-1).
+ */
+function forkDrawsSomething(
+  reservation: Pick<Reservation, "topology_id" | "dynamic_requests">,
+): boolean {
+  return !!reservation.topology_id || (reservation.dynamic_requests?.length ?? 0) > 0;
+}
+
+/**
+ * The address of the editor on a reservation's fork. The topology in it gives the editor
+ * the name it shows; a reservation that names none has the address without one.
+ */
+export function forkEditorPath(reservation: Pick<Reservation, "id" | "topology_id">): string {
+  return `/topology/${reservation.topology_id ?? "reservation"}?reservationId=${reservation.id}`;
+}
+
+/**
  * Whether the dialog offers View as-built, the same editor read only on the
  * frozen fork of an ended reservation (COMPLETED, CANCELLED, or FAILED) that had a
- * topology. The fork read answers the owner or an admin (RES-FORK-4).
+ * topology or dynamic requests. The fork read answers the owner or an admin (RES-FORK-4).
  */
 export function canViewAsBuiltAs(
-  reservation: Pick<Reservation, "status" | "user_id" | "topology_id">,
+  reservation: Pick<Reservation, "status" | "user_id" | "topology_id" | "dynamic_requests">,
   user: Caller,
 ): boolean {
   const ended =
     reservation.status === "COMPLETED" ||
     reservation.status === "CANCELLED" ||
     reservation.status === "FAILED";
-  return ended && !!reservation.topology_id && actsOnReservationAs(reservation, user);
+  return ended && forkDrawsSomething(reservation) && actsOnReservationAs(reservation, user);
 }
 
 /**

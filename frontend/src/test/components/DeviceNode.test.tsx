@@ -8,7 +8,11 @@ import type { DeviceNodeData } from "@/types/topology.types";
 // Mock the React Flow Handle primitive so DeviceNode renders as plain DOM
 // without a ReactFlowProvider. We only assert on DeviceNode's own markup.
 vi.mock("@xyflow/react", () => ({
-  Handle: ({ children }: { children?: ReactNode }) => <span data-testid="rf-handle">{children}</span>,
+  Handle: ({ children, isConnectable = true }: { children?: ReactNode; isConnectable?: boolean }) => (
+    <span data-testid="rf-handle" data-connectable={isConnectable}>
+      {children}
+    </span>
+  ),
   Position: { Top: "top", Right: "right", Bottom: "bottom", Left: "left" },
 }));
 
@@ -33,6 +37,16 @@ function renderNode(data: DeviceNodeData) {
 }
 
 describe("DeviceNode", () => {
+  it.each([
+    ["Management", "true", null],
+    ["Hypervisor", "false", "No ports"],
+  ])("a device whose connection type is %s: a line starts on it is %s", (connection_type, connectable, says) => {
+    renderNode({ device: device({ connection_type }), label: "x", topologyType: "CLOUD" });
+    const handles = screen.getAllByTestId("rf-handle");
+    expect(handles.map((h) => h.dataset.connectable)).toEqual(Array(4).fill(connectable));
+    expect(screen.queryByText("No ports")?.textContent ?? null).toBe(says);
+  });
+
   it("renders the device name and applies the PHYSICAL color + cursor-grab classes", () => {
     const { container } = renderNode({
       device: device(),

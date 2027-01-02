@@ -26,6 +26,24 @@ class DeviceSetTold(BaseModel):
     device_set_number: int = Field(ge=0, le=MAX_DEVICE_SET_NUMBER)
 
 
+# More than a reservation can hold: a booking makes at most 50.
+MAX_INSTANCES = 200
+
+
+class InstanceDevice(BaseModel):
+    """One device a dynamic request of the reservation made, with what its node in the
+    fork's canvas stores of it (TOPO-INST-1)."""
+
+    id: uuid.UUID
+    name: str | None = Field(default=None, max_length=255)
+    topology_type: str | None = Field(default=None, max_length=50)
+    connection_type: str | None = Field(default=None, max_length=50)
+    template_name: str | None = Field(default=None, max_length=255)
+
+    def as_drawn(self) -> dict:
+        return self.model_dump(exclude={"id"}, exclude_none=True)
+
+
 class ForkCreate(NamesDeviceSet):
     """Body for POST /internal/forks (fork-on-activation).
 
@@ -34,6 +52,9 @@ class ForkCreate(NamesDeviceSet):
     refuses (409) a parent canvas whose endpoint devices fall outside this set.
     Required, not optional, so a caller that omits it fails closed with 422 instead
     of a permissive snapshot. Reservations is the only caller.
+
+    ``instances`` are those of the members a dynamic request made, which the fork draws,
+    also a fork that exists (TOPO-INST-1). A caller that sends none changes nothing.
     """
 
     reservation_id: uuid.UUID
@@ -42,6 +63,7 @@ class ForkCreate(NamesDeviceSet):
     # Written to fork_connections.created_by and fork_l3_routes.created_by (#1803).
     created_by: column_text(CREATED_BY_MAX_LENGTH) | None = None
     member_device_ids: UUIDStrList
+    instances: list[InstanceDevice] = Field(default_factory=list, max_length=MAX_INSTANCES)
 
 
 class ForkCreateResponse(BaseModel):
