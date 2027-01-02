@@ -170,6 +170,30 @@ async def test_a_delete_is_driven_only_when_its_hold_outlasts_it(stage, caller, 
     assert await stage.held_until() is None
 
 
+async def test_a_delete_that_is_not_sent_leaves_the_next_one_a_renewed_hold(stage):
+    """Too little is left after the first login of two: that switch stays listed, and the hold,
+    which is not over, is renewed for the delete on the other one."""
+    drive = await CALLERS["a_save"](stage)
+    real, holds, drove = vlan_service.keep_number_held, [], []
+
+    async def _keep(db, va_id, switch_id, hold):
+        holds.append(hold)
+        return await real(db, va_id, switch_id, hold)
+
+    async def _at(step):
+        drove.append(step)
+        if step == "after login" and len(holds) == 1:
+            holds[0].until = datetime.now(timezone.utc) + one_call_margin()
+            await stage.alter_n1(number_held_until=holds[0].until)
+
+    with patch("app.services.wiring_step.keep_number_held", new=_keep), stage.stopped(_at):
+        await drive()
+    assert [drove.count(f"before {action}") for action in ("login", "delete_vlan")] == [2, 1]
+    listed, created = await stage.listed()
+    assert listed == created == [switch for switch, _vlan in stage.vlans]
+    assert len(listed) == 1 and await stage.held_until() is None
+
+
 async def test_each_delete_renews_the_hold(stage):
     """A release with many switches holds its number for one delete's time from each start."""
     drive, left = await CALLERS["a_save"](stage), []
