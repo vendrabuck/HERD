@@ -122,7 +122,8 @@ describe("a proposal fills the structure and answers nothing (AI-PLAN-26, AI-PLA
 
 describe("what is asked and what is sent (AI-PLAN-27)", () => {
   // The fifteen cells: each kind with no answer, with yes, and with no.
-  it.each(KINDS.flatMap((type) => [null, true, false].map((secret) => [type, secret] as const)))("a field of the kind %s answered %s", (type, secret) => {
+  const CELLS = KINDS.flatMap((type) => [null, true, false].map((secret) => [type, secret] as const));
+  it.each(CELLS)("a field of the kind %s answered %s", (type, secret) => {
     const draft = formOf({ type, secret, choices: "a\nb", defaultText: type === "number" ? "5" : type === "boolean" ? "true" : "a" });
     const sent = sentField(draft);
     if (type !== "boolean" && secret === null) {

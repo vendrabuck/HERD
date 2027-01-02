@@ -225,9 +225,9 @@ describe("Create with AI: the form of a new template (AI-PLAN-26, AI-PLAN-27)", 
     await propose(user, "leaf\nthe password is hunter2");
     expect(screen.getByText(/line 2 of the text\. Check what the form says of it/)).toBeVisible();
     expect(within(fieldGroup("1.4")).getAllByText("not found in the text", { exact: false })[0]).toHaveTextContent(`${stored("25G")} not found in the text`);
-    expect(within(fieldGroup("1.1")).getByText(/the assistant's words/)).toBeVisible();
+    expect(within(fieldGroup("1.1")).getByText(/the assistant.s words/)).toBeVisible();
     await user.type(within(fieldGroup("1.1")).getByLabelText("Label"), "x");
-    expect(within(fieldGroup("1.1")).queryByText(/the assistant's words/)).toBeNull();
+    expect(within(fieldGroup("1.1")).queryByText(/the assistant.s words/)).toBeNull();
     await user.click(button("Start over"));
     expect(screen.queryByText(/hunter2/)).toBeNull();
     expect([screen.getByLabelText("Name"), screen.getByLabelText("Device model")].map((box) => (box as HTMLInputElement).value)).toEqual(["", ""]);
@@ -380,7 +380,8 @@ function textsOf({ name, vendor, model, part_number, description, driver_name, s
 const templateCard = async () => (await screen.findByText("New template", { selector: "h3" })).closest("div.shadow-sm") as HTMLElement;
 
 describe("Create with AI: a plan with a new template is shown whole (AI-PLAN-29)", () => {
-  it.each(Array.from({ length: 20 }, (_each, seed) => seed))("every part of a generated template is on screen as it is stored (%i)", async (seed) => {
+  const TEMPLATES = Array.from({ length: 20 }, (_each, seed) => seed);
+  it.each(TEMPLATES)("every part of a generated template is on screen as it is stored (%i)", async (seed) => {
     const new_template = generatedTemplate(seed);
     fakeService(planOfTemplate({ new_template, template_name: new_template.name }));
     const { container } = renderCreateWithAI(PLAN_A);
@@ -483,8 +484,8 @@ describe("Create with AI: devices on a template that is not created yet (AI-PLAN
   });
 
   it.each([
-    ["was confirmed", planOfTemplate({}, "created"), /was confirmed, or it is another person's/],
-    ["is another person's", planOfTemplate({ mine: false }), /was confirmed, or it is another person's/],
+    ["was confirmed", planOfTemplate({}, "created"), /was confirmed, or it is another person.s/],
+    ["is another person's", planOfTemplate({ mine: false }), /was confirmed, or it is another person.s/],
     ["creates no template", plan(), /creates no template/],
   ])("are not drafted on a plan that %s", async (_what, made, said) => {
     const service = fakeService(made);
@@ -637,7 +638,8 @@ describe("Create with AI: every end of a plan with a new template (AI-PLAN-31)",
     expect((container.textContent ?? "").replace("Not known is not a failure", "")).not.toMatch(/fail|went wrong|success/i);
   });
 
-  it.each(TEMPLATE_ENDS.flatMap(([end, reason]) => DEVICE_ENDS.map((device) => [end, reason, ...device] as const)))(
+  const BOTH_ENDS = TEMPLATE_ENDS.flatMap(([end, reason]) => DEVICE_ENDS.map((device) => [end, reason, ...device] as const));
+  it.each(BOTH_ENDS)(
     "with a device: %s (%s), %s (%s)",
     async (end, reason, deviceEnd, deviceReason) => {
       const made = planOfBoth({ rows: [row(1, { result: deviceEnd, reason: deviceReason })] }, end, reason);
