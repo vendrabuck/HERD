@@ -1701,6 +1701,7 @@ POST /api/ai/admin/plans/template                      # admin or superadmin
 GET  /api/ai/admin/plans                               # admin or superadmin, own and confirmed plans
 GET  /api/ai/admin/plans/{plan_id}                     # admin or superadmin, own or confirmed plan
 POST /api/ai/admin/plans/{plan_id}/devices             # the admin who made the plan
+POST /api/ai/admin/plans/{plan_id}/groups              # the admin who made the plan
 POST /api/ai/admin/plans/{plan_id}/refine              # the admin who made the plan
 POST /api/ai/admin/plans/{plan_id}/confirm             # the admin who made the plan
 POST /api/ai/admin/plans/{plan_id}/again               # the admin who made the plan
@@ -1714,6 +1715,10 @@ that device's push refused; the topology and the reservation stay.
 
 A plan of devices is written through inventory's own import with the token of the admin who
 confirms it, so inventory judges the role again and records that admin as the devices' creator.
+A plan can also create device groups for its own devices (#2622). It gives nobody access: a new
+group has no user group, so only admins see its devices until one is given access under
+[Device Group Management](#device-group-management-admin-operations), and a device that is put in
+no group stays in "No Pool". It never touches a group or a device that was there before.
 
 A conversation with the assistant belongs to the reservation's owner, for every role: it
 opens with a read of the reservation that answers only its owner, so an admin gets 404 on

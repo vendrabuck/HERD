@@ -120,10 +120,11 @@ describe("whether an answer is a plan (AI-PLAN-25)", () => {
   });
 
   // The same of device groups, on a stored template too, where nothing else tells.
-  it.each([
-    ["on a stored template", { ...plan(), groups: 1, new_groups: [plannedGroup()] }],
+  const creatingGroups: [string, unknown][] = [
+    ["on a stored template", plan({ groups: 1, new_groups: [plannedGroup()] })],
     ["on a template of its own", templatePlan({ rows: [row(1)], devices: 1, topology_type: "PHYSICAL", groups: 1, new_groups: [plannedGroup()] })],
-  ])("a plan that creates device groups, %s, is none the page can show, and the list still reads it", (_how, answer) => {
+  ];
+  it.each(creatingGroups)("a plan that creates device groups, %s, is none the page can show, and the list still reads it", (_how, answer) => {
     expect(isDevicePlan(answer)).toBe(false);
     expect(isDevicePlanPage({ items: [plan(), answer as never], total: 2, skip: 0, limit: 20 })).toBe(true);
   });
