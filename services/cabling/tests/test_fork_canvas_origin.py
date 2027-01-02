@@ -278,6 +278,20 @@ async def test_a_route_committed_since_is_listed_too(fork, routes_pass):
     assert taken.json()["l3_routes_released"] == 1
 
 
+async def test_a_route_taken_off_since_refuses_and_lists_nothing(fork, routes_pass):
+    """The older canvas would route it again."""
+    assert (await fork.save("ab", made_from=1, routes=[ROUTE])).status_code == 200
+    assert (await fork.save("ab", made_from=2)).status_code == 200
+    detail = _stale(await fork.save("ab", made_from=2, routes=[ROUTE]))
+    assert (detail["released_lines"], detail["released_routes"]) == ([], [])
+
+
+async def test_a_route_of_a_device_given_up_refuses_no_save(fork, routes_pass):
+    assert (await fork.save("cd", made_from=1, routes=[ROUTE])).status_code == 200
+    assert (await fork.prune("a")).json()["changed"] is True
+    assert (await fork.save("cd", "bd", made_from=2, without="a")).status_code == 200
+
+
 async def test_a_route_that_stands_is_not_a_change(fork, routes_pass):
     assert (await fork.save("ab", made_from=1, routes=[ROUTE])).status_code == 200
     assert (await fork.save("ab", made_from=2, routes=[ROUTE], x=3)).status_code == 200
@@ -353,6 +367,32 @@ async def test_a_commit_whose_answer_was_lost_does_not_refuse_the_next_one(fork)
     assert (await fork.save("ab", "ac", made_from=1, canvas_id=page)).status_code == 200
     assert (await fork.save("cd", made_from=1, canvas_id=page)).status_code == 200
     assert await fork.wired() == {"cd"}
+
+
+async def test_two_commits_whose_answers_were_lost_do_not_refuse_the_next_one(fork):
+    page = uuid.uuid4()
+    assert (await fork.save("ab", "ac", made_from=1, canvas_id=page)).status_code == 200
+    assert (await fork.save("ac", made_from=1, canvas_id=page)).status_code == 200
+    assert (await fork.save("cd", made_from=1, canvas_id=page)).status_code == 200
+
+
+async def test_the_newer_version_is_said_before_a_canvas_older_than_the_stored_one(fork):
+    page = str(uuid.uuid4())
+
+    async def send(number, *lines, made_from):
+        return await fork.send(
+            "POST",
+            "/save",
+            canvas_data=fork.canvas(*lines),
+            member_device_ids=fork.members(),
+            made_from=_origin(made_from),
+            write_order={"session_id": page, "number": number},
+        )
+
+    assert (await send(5, "ab", "ac", made_from=1)).status_code == 200
+    assert _stale(await send(4, "ab", made_from=1))
+    late = await send(4, "ab", made_from=2)
+    assert (late.status_code, _stale(late)) == (409, None)
 
 
 @pytest.mark.parametrize("canvas_id", [None, uuid.uuid4()], ids=["no id", "another id"])

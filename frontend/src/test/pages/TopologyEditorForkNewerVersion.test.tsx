@@ -2,7 +2,7 @@
 // version offers Reload and Overwrite (TOPO-UIFORK-20, issue #2387). The real page, with a
 // small reservations service at the network that judges a save as cabling does: refused when
 // a version the page has not seen changed the lines. `another editor` writes to it directly.
-import { delay, HttpResponse } from "msw";
+import { delay, http, HttpResponse } from "msw";
 import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { QueryClientProvider, onlineManager } from "@tanstack/react-query";
 import { createQueryClient } from "@/lib/createQueryClient";
@@ -181,6 +181,21 @@ describe("a Commit made from an older version", () => {
     await waitFor(() => expect(listed()).toContain("Line name-of-c any port to name-of-e x1"));
   });
 
+  it.each([
+    ["a device", ["Device name-of-d, from the reservation"]],
+    ["a route", ["Route to 10.0.0.0/24 on name-of-a"]],
+  ])("lists %s when that is all Overwrite would release", async (kind, expected) => {
+    const fork = start();
+    await openEditor(fork);
+    draw(fork, "ab", "ac");
+    if (kind === "a device") takeOff("d");
+    else fork.releasedRoutes = [{ device_id: "a", destination: "10.0.0.0/24" }];
+    fork.anotherEditorCommits("ab", "ac");
+    await commit(fork);
+    await waitFor(() => expect(listed()).toEqual(expected));
+    expect(dialog()!.textContent).not.toContain("Overwrite releases no line, route, or device.");
+  });
+
   it("says so when Overwrite would release nothing", async () => {
     const fork = start();
     await openEditor(fork);
@@ -295,6 +310,27 @@ describe("Overwrite", () => {
     answer();
     await closes();
   });
+
+  it("is waited for by the editor opened again while it is out", async () => {
+    const fork = await refused();
+    let answer: () => void = () => {};
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    const out = new Promise<void>((resolve) => {
+      fork.beforeSave = () => (resolve(), held);
+    });
+    press("Overwrite");
+    await out;
+    unmount();
+    emptyStore();
+    let reads = 0;
+    server.use(http.get(`/api/reservations/${fork.rid}/fork`, () => void reads++));
+    const opened = openEditor(fork);
+    await delay(50);
+    expect(reads).toBe(0);
+    answer();
+    await opened;
+    expect(onScreen()).toEqual(["ab", "ac"]);
+  });
 });
 
 describe("Reload", () => {
@@ -343,6 +379,78 @@ describe("Reload", () => {
     await closes();
     expect((await commit(fork)).status).toBe(200);
     expect(fork.patches).toEqual([]);
+  });
+
+  it("leaves a device on that an earlier visit's draft had taken off, when the newer version does not draw it", async () => {
+    const fork = start();
+    fork.draft.canvas = Object.assign(fork.canvas("ab", "ac"), { draftOfVersion: 1 });
+    fork.undrawn = ["d"];
+    await openEditor(fork);
+    takeOff("d");
+    fork.anotherEditorCommits("ab", "bc");
+    fork.versions.at(-1)!.canvas.nodes = fork.canvas().nodes.filter((n) => n.id !== "d");
+    await commit(fork);
+    await waitFor(() => expect(listed()).toContain("Device name-of-d, from the reservation"));
+    press("Reload");
+    await closes();
+    expect((await commit(fork)).status).toBe(200);
+    expect(fork.patches).toEqual([]);
+  });
+
+  it("holds the dialog while it is out", async () => {
+    const fork = await refused();
+    let answer: () => void = () => {};
+    const held = new Promise<void>((resolve) => (answer = resolve));
+    server.use(http.post(`/api/reservations/${fork.rid}/fork/versions/:id/restore`, () => held));
+    press("Reload");
+    for (const name of ["Keep editing", "Reload", "Overwrite"]) {
+      await waitFor(() => expect(inDialog().getByRole("button", { name })).toBeDisabled());
+    }
+    answer();
+    await closes();
+  });
+
+  it("lets the person take a device of the newer version off afterwards", async () => {
+    const fork = await refused();
+    press("Reload");
+    await closes();
+    takeOff("d");
+    await commit(fork);
+    await waitFor(() => expect(fork.patches).toEqual([["a", "b", "c"]]));
+  });
+
+  it("keeps what an earlier Commit still owes: a device it could not take off", async () => {
+    const fork = start();
+    await openEditor(fork);
+    takeOff("d");
+    server.use(http.patch(`/api/reservations/${fork.rid}`, () => new HttpResponse(null, { status: 503 }), { once: true }));
+    await commit(fork);
+    await waitFor(() => expect(commitButton()).toBeEnabled());
+    expect(fork.booked).toContain("d");
+    fork.anotherEditorCommits("ab", "bc");
+    fork.versions.at(-1)!.canvas.nodes = fork.canvas().nodes.filter((n) => n.id !== "d");
+    await commit(fork);
+    press("Reload");
+    await closes();
+    await commit(fork);
+    await waitFor(() => expect(fork.booked).toEqual(["a", "b", "c"]));
+  });
+
+  it("does not take off a device that a stored Commit had added", async () => {
+    const fork = start({ booked: ["a", "b", "c"] });
+    fork.undrawn = ["d"];
+    await openEditor(fork);
+    draw(fork, "ab", "cd");
+    await commit(fork);
+    expect(fork.booked).toEqual(["a", "b", "c", "d"]);
+    fork.anotherEditorCommits("ab", "bc");
+    fork.versions.at(-1)!.canvas.nodes = fork.canvas().nodes.filter((n) => n.id !== "d");
+    draw(fork, "ab", "ac");
+    await commit(fork);
+    press("Reload");
+    await closes();
+    expect((await commit(fork)).status).toBe(200);
+    expect(fork.booked).toEqual(["a", "b", "c", "d"]);
   });
 
   it("names the devices the refused Commit had added, and the next Commit takes them off again", async () => {
