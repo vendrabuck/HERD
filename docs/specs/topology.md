@@ -1430,10 +1430,11 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_a_new_fork_draws_each_instance_once_and_its_first_version_too`, `test_the_parent_topology_is_never_written`, `test_a_physical_device_nobody_drew_is_not_drawn`, `test_an_instance_the_reservation_does_not_hold_is_not_drawn`, `test_a_reservation_with_no_instance_gets_the_fork_it_always_got`, `test_an_existing_fork_gets_them_and_keeps_what_the_person_left`, `test_an_existing_fork_with_no_canvas_gets_them`, `test_an_instance_the_person_placed_stays_where_it_is`, `test_an_archived_fork_is_left_as_it_is`, `test_a_create_for_an_older_device_set_draws_nothing`, `test_a_draft_that_cannot_be_read_is_left_and_the_answer_draws_them`, `test_a_fork_with_no_canvas_that_can_be_read_still_says_so`); `services/cabling/tests/test_fork_instances_live_pg.py` (`test_two_creates_at_once_draw_each_instance_once`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_each_instance_is_drawn_once_and_no_save_loses_one`, `test_a_fork_from_before_is_completed_at_its_next_read`, `test_an_ended_reservation_still_names_its_instances`)
 - **TOPO-INST-2.** Every canvas a fork stores draws every instance the reservation holds. A
   draft and a restored version that lack one are stored with it, whoever sent them, and the
-  answer does not say so; a save that lacks one is refused (TOPO-INST-7). A second node of one instance goes and its lines go to the
-  first. A node of an instance sent with no name gets the device's. This is done under the
-  fork's row lock, so an instance drawn while a canvas is on its way stays drawn. A save is
-  judged by those among its `member_device_ids`. No version that is stored changes. \
+  answer does not say so; a save that lacks one is refused (TOPO-INST-7). A second node of
+  one instance goes and its lines go to the first. A node of an instance sent with no name
+  gets the device's. This is done under the fork's row lock, so an instance drawn while a
+  canvas is on its way stays drawn. A save is judged by those among its `member_device_ids`.
+  No version that is stored changes. \
   Enforced in: `services/cabling/app/services/fork_instances.py` (`draw_instances`, `canvas_with_instances`); `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`, `restore_fork_version_internal`); `services/cabling/app/services/fork_save_service.py` (`save_fork`) \
   Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_a_canvas_is_stored_with_every_instance`, `test_a_restored_version_without_them_is_stored_with_them`, `test_a_restored_version_of_no_canvas_is_stored_with_them`, `test_a_second_node_of_an_instance_goes_and_its_lines_go_to_the_first`, `test_a_second_node_of_any_other_device_stays`, `test_a_node_sent_without_a_name_gets_the_devices`); `services/cabling/tests/test_fork_instances_live_pg.py` (`test_a_canvas_without_them_never_undoes_the_drawing`)
 - **TOPO-INST-3.** An instance the reservation gave up (Edit Resources, RES-FORK-16) leaves the
@@ -1448,7 +1449,8 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   editor sends its device change only after its save was stored, so the page of a release from
   before instances were drawn can destroy none with a Commit. The editor of today meets it on a
   page that could not read its canvas back after a restore, or that was opened before an
-  instance was drawn: its draft is stored with them, so a reload shows them. \
+  instance was drawn: its draft is stored with them, so a reload shows them. As with any
+  reload, an edit whose draft was not sent yet (TOPO-UIFORK-4) is lost. \
   Enforced in: `services/cabling/app/services/fork_instances.py` (`require_instances_drawn`); `services/cabling/app/services/fork_save_service.py` (`save_fork`) \
   Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_a_canvas_is_stored_with_every_instance`, `test_a_save_that_draws_an_instance_twice_is_stored_with_it_once`, `test_a_save_for_the_set_without_it_does_not_draw_it_before_the_prune`); `services/cabling/tests/test_fork_instances_live_pg.py` (`test_a_canvas_without_them_never_undoes_the_drawing`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_each_instance_is_drawn_once_and_no_save_loses_one`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn`)
 - **TOPO-INST-5.** The nodes cabling adds stand right of everything drawn, its top as theirs,
@@ -4313,6 +4315,7 @@ other error carries `detail` as a string or the object shown.
 | 409 | `Template name '<name>' already exists` | template create, update, or from-topology with a taken name | TOPO-TMPL-2, TOPO-TMPL-4, TOPO-TMPL-7 |
 | 409 | `Fork is archived and cannot be edited` | canvas PUT, save, restore, or prune on an archived fork | TOPO-FSTATE-3, TOPO-FSTATE-4 |
 | 409 | `{"error": "fork_device_not_member", "device_ids": [...]}` | fork create or save naming a device outside the reservation | TOPO-FORK-3, TOPO-FORK-13 |
+| 409 | `This canvas does not show every dynamic instance of the reservation, so nothing was saved. Reload the page, then commit again.` | a fork save whose canvas lacks an instance the reservation holds | TOPO-INST-7 |
 | 409 | `{message, conflicts: [{reservation_id, device_id, port}]}` | fork create or save claiming a port another active fork holds | TOPO-CLAIM-1 |
 | 409 | `{"error": "l3_intent_invalid", "invalid_routes": [...]}` | fork save whose changed routing intent fails validation | TOPO-FORK-21 |
 | 409 | `{"error": "fork_wiring_changed", "message"}` | a fork save whose own wiring changed under it on three attempts | TOPO-PCHOICE-5 |
