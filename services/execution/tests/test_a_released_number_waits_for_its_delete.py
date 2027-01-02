@@ -31,6 +31,7 @@ from app.services.wiring_step import (
     DELETE_WITHOUT_A_HOLD,
     create_refusal,
     start_vlan_create,
+    why_not_started,
 )
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -225,6 +226,35 @@ async def test_a_create_waits_for_the_delete_of_its_number(stage):
     assert await _ask(stage.vlan, stage.s1) == "started"
 
 
+async def test_a_create_waits_for_each_of_two_released_allocations(stage):
+    """Two released allocations of the number are being deleted, each from a switch of its own: a
+    create waits on both switches, whichever of the two is read last."""
+    other = str(uuid.uuid4())
+    for switch in (stage.s1, other):
+        await stage.new_allocation(
+            stage.vlan,
+            fabric_id=uuid.uuid4(),
+            status="RELEASED",
+            created_switch_ids=[switch],
+            number_held_until=claim_until(claim_budget()),
+        )
+    scope = {"switch_device_ids": [stage.s1, other], "defined_switch_ids": []}
+    va = await stage.new_allocation(stage.vlan, frozen=False, created_switch_ids=[], **scope)
+    async with Sessions() as s:
+        for switch in (stage.s1, other):
+            assert await create_refusal(s, va, switch) == CREATE_WAITS_FOR_A_DELETE
+
+
+async def test_a_create_that_waited_says_so_when_the_delete_is_over_by_then(stage):
+    """The reason is asked after the start was refused; with the delete over by then it is still
+    the wait, and a later tick tries again."""
+    await stage.seed_n1()
+    async with Sessions() as s:
+        assert await create_refusal(s, stage.n1, stage.s1) is None
+        why = await why_not_started(s, "create_vlan", stage.n1, stage.s1)
+    assert why == CREATE_WAITS_FOR_A_DELETE
+
+
 async def test_a_join_whose_create_waits_is_driven_by_a_later_tick(stage):
     """A save's create_vlan meets the delete: the join is recorded with the reason and no
     attempt, and the tick after the delete creates the VLAN and joins the port."""
@@ -338,6 +368,14 @@ def test_a_hold_is_later_than_another_pass_s_of_the_same_instant():
     row, hold = _released_row(far), NumberHold(None)
     hold.stamp(row)
     assert row.number_held_until == far + timedelta(microseconds=1) and hold.shared
+
+
+def test_a_hold_whose_time_is_over_is_not_shared():
+    """A pass that was cut off left its time on the row: the next pass ends its own hold."""
+    row, hold = _released_row(datetime.now(timezone.utc) - timedelta(seconds=1)), NumberHold(None)
+    hold.stamp(row)
+    hold.end(row)
+    assert row.number_held_until is None
 
 
 async def test_an_undo_beside_the_deletes_of_the_release_shares_the_hold(stage):
