@@ -6,9 +6,8 @@ client can upload:
 
 - The text is opened with ``newline=""``, the csv module's documented way to read
   input, so ``\\n``, ``\\r\\n``, and bare ``\\r`` line endings are all read as line
-  ends (a file saved with classic Mac line endings imports), a bare ``\\r`` in an
-  unquoted cell ends the line the way a spreadsheet reads it, and a line break
-  inside a quoted cell is kept.
+  ends (a file saved with classic Mac line endings imports), and a line break inside a
+  quoted cell is kept.
 - The csv module's field limit (process-wide, 131,072 characters by default) is
   raised for the read to the length of the text, so no field of the file can pass
   it: a cell is never longer than the text it sits in. The previous limit is put

@@ -2722,28 +2722,54 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   was rejected with Python's own exception text. \
   Enforced in: `services/inventory/app/services/bulk_service.py` (`_coerce_json_cell`, `JSON_CELL_UNREADABLE_REASON`) \
   Pinned by: `services/inventory/tests/test_bulk.py` (`test_a_json_cell_the_parser_refuses_raises_the_fixed_reason`, `test_a_json_cell_just_under_the_bounds_still_parses`, `test_a_json_cell_syntax_error_keeps_the_decoder_error`, `test_a_csv_json_cell_the_parser_refuses_rejects_that_row_only`, `test_a_json_string_cell_the_parser_refuses_rejects_that_row_only`)
-- **INV-BULK-25.** A CSV import is read through the shared reader `read_csv_rows`:
-  `\n`, `\r\n`, and bare `\r` line endings are all read as line ends (a file saved with
-  classic Mac line endings imports), a bare `\r` in an unquoted cell ends the line and
-  the rest of the cell starts the next row, a line break inside a quoted cell is kept,
-  and a cell may be as long as the file, since the csv module's process-wide field
+- **INV-BULK-25.** A CSV import is read through the shared reader `read_csv_rows`, which
+  refuses a file that is not well formed (issue #2611). The whole file answers 422 `Invalid
+  CSV: the row that begins on line <n> could not be read: <why>. Nothing was imported; fix
+  the file and retry`, a dry run as a commit does, and nothing is written. `<n>` counts the
+  file's lines from 1, the header; a line break inside a quoted cell and an empty line count.
+  No cell's text is in the answer. `<why>` is one of:
+  - `a quotation mark is opened and not closed`: no mark closes the cell up to the end of the
+    file.
+  - `text follows a closing quotation mark on line <m>, so a mark is missing or in the wrong
+    place`: also a space. A mark left open in a file with a later quoted cell reads so: the
+    later cell's mark closes the open one, `<n>` is where the row with the open mark begins,
+    and `<m>` is where the text stands.
+  - `a space or a tab stands before the quotation mark that opens a cell`: or other white
+    space. The marks would be stored with the value, and a comma between them would split it.
+  - `a carriage return inside it breaks it in two`: a bare `\r` ends a row other than the
+    header in a file whose header line does not end in one, and that row, or the next one when
+    no empty line is between, has fewer cells than the header.
+  - `it has text in more cells than the header line has`: each such cell would be dropped, and
+    after a comma that should have been quoted every later cell stands under the wrong header.
+
+  The first two are looked for in the whole file before the other three, which are looked for in
+  the order above, and one fault is named. What is read as it is written: `\n`, `\r\n`, and bare
+  `\r` line endings (a file saved with classic Mac line endings imports, and so does one in
+  which whole rows end in different ways); a line break inside a quoted cell; a row with fewer
+  cells than the header, whose missing cells are empty (some spreadsheets leave empty cells off
+  the end of a line); blank cells past the header's last; empty lines; a quotation mark inside a
+  cell that does not begin with one (`19" rack`). A NUL character is read too, and the row
+  rules judge it as they do in a JSON import. \
+  Two slips cannot be told from a file that means what it says, so they are read: a mark left
+  open whose cell a later mark closes right before a separator or a line end, for
+  example when the next quoted cell begins with a comma or a line break; and a line break in an
+  unquoted cell of a file whose lines end the same way, which makes two short rows. \
+  A cell may be as long as the file, since the csv module's process-wide field
   limit (131,072 characters by default) is raised to the length of the text, when that
   is longer, for the read and put back after it. Two reads at once (two imports, each
   on its worker thread, INV-BULK-27) take turns: the raise, the read, and the restore
   run under one lock, so a read never puts the limit back under another read still in
-  progress. Anything the csv module still refuses answers 422
+  progress. Anything else the csv module refuses answers 422
   `Invalid CSV: line <n> could not be read; fix it and retry` for the whole file, where
-  `<n>` is the number of physical lines the reader had read (the header is line 1), and
-  nothing is written, dry run included; the detail carries no cell and none of the
-  module's own text. With the line endings and the field limit handled, no input tried
-  on Python 3.12 or 3.14 reaches that answer; it covers any refusal the module still
-  has or adds later. A NUL character, an unterminated quote, or a quote inside an
-  unquoted cell is read, not refused, and the row is judged by the row rules. Known
-  gap, see #2611. Before issue #1574 a cell over 131,072 characters or a bare `\r`
-  outside quotes answered 500, so a template whose icon is a data URL over that length
-  exported to CSV and could not be imported back. \
-  Enforced in: `services/inventory/app/services/bulk_service.py` (`_parse_csv`); `services/common/herd_common/csv_import.py` (`read_csv_rows`, `CSV_UNREADABLE_DETAIL`, `_field_limit_for`, `_FIELD_LIMIT_LOCK`) \
-  Pinned by: `services/inventory/tests/test_bulk.py` (`test_a_device_name_past_the_field_limit_is_judged_not_a_500`, `test_a_field_data_cell_past_the_field_limit_is_read`, `test_a_template_description_past_the_field_limit_is_read`, `test_a_template_with_a_large_icon_round_trips_through_csv`, `test_every_line_ending_imports_the_same_devices`, `test_a_bare_cr_in_an_unquoted_cell_ends_the_line`, `test_csv_the_module_reads_leniently_is_judged_not_a_500`, `test_a_csv_the_module_refuses_is_a_fixed_422_and_writes_nothing`); `services/inventory/tests/test_bulk_service_unit.py` (`test_parse_csv_reads_every_line_ending`, `test_parse_csv_reads_a_cell_past_the_default_field_limit`, `test_parse_import_answers_the_fixed_422_for_a_csv_error`); `services/common/tests/test_csv_import.py` (`test_every_line_ending_reads_the_same_rows`, `test_a_bare_cr_in_an_unquoted_cell_ends_the_line`, `test_a_line_break_inside_a_quoted_cell_is_kept`, `test_a_cell_past_the_default_field_limit_reads`, `test_the_limit_is_raised_only_during_the_read`, `test_a_csv_error_answers_the_fixed_422_naming_the_line`, `test_a_csv_error_puts_the_previous_limit_back`, `test_input_the_csv_module_reads_leniently`, `test_two_overlapping_reads_never_put_the_limit_back_under_each_other`)
+  `<n>` is the number of physical lines the reader had read, and the detail carries none of the
+  module's own text; no input tried on Python 3.12 or 3.14 reaches that answer. The time a
+  read takes, a refusal included, is in proportion to the file's length.
+  Before issue #1574 a cell over 131,072 characters or a bare `\r`
+  outside quotes answered 500. Before issue #2611 a file that is not well formed was read: the
+  rest of the file after an open mark was stored as one cell, and the report said nothing of
+  the rows in it. \
+  Enforced in: `services/inventory/app/services/bulk_service.py` (`_parse_csv`); `services/common/herd_common/csv_import.py` (`read_csv_rows`, `CsvMarkNotClosed`, `CsvTextAfterMark`, `CsvSpaceBeforeMark`, `CsvRowBroken`, `CsvRowTooLong`, `CSV_MALFORMED_DETAIL`, `CSV_UNREADABLE_DETAIL`, `_field_limit_for`, `_FIELD_LIMIT_LOCK`) \
+  Pinned by: `services/inventory/tests/test_bulk_malformed_csv.py` (`test_one_slip_refuses_the_file_and_stores_no_row_of_it`, `test_the_same_rows_without_the_slip_are_imported`, `test_the_issues_template_file_is_refused`, `test_an_export_of_any_text_is_read_back_as_it_was`); `services/inventory/tests/test_bulk.py` (`test_a_device_name_past_the_field_limit_is_judged_not_a_500`, `test_a_field_data_cell_past_the_field_limit_is_read`, `test_a_template_description_past_the_field_limit_is_read`, `test_a_template_with_a_large_icon_round_trips_through_csv`, `test_every_line_ending_imports_the_same_devices`, `test_csv_the_module_reads_leniently_is_judged_not_a_500`, `test_a_csv_the_module_refuses_is_a_fixed_422_and_writes_nothing`); `services/inventory/tests/test_bulk_service_unit.py` (`test_parse_csv_reads_every_line_ending`, `test_parse_csv_reads_a_cell_past_the_default_field_limit`, `test_parse_import_answers_the_fixed_422_for_a_csv_error`); `services/common/tests/test_csv_import.py` (`test_a_file_that_is_not_well_formed_is_refused_with_the_line_and_the_reason`, `test_what_only_looks_malformed_is_read_as_it_is_written`, `test_empty_cells_past_the_header_are_left_to_the_caller`, `test_every_file_the_csv_module_writes_is_read_back_as_it_was`, `test_a_mark_left_open_anywhere_in_a_written_file_is_refused_at_its_row`, `test_a_refusal_costs_time_in_proportion_to_the_file`, `test_every_line_ending_reads_the_same_rows`, `test_a_line_break_inside_a_quoted_cell_is_kept`, `test_a_cell_past_the_default_field_limit_reads`, `test_the_limit_is_raised_only_during_the_read`, `test_a_csv_error_answers_the_fixed_422_naming_the_line`, `test_a_csv_error_puts_the_previous_limit_back`, `test_two_overlapping_reads_never_put_the_limit_back_under_each_other`); `tests/integration/test_bulk_import_export.py` (`test_a_malformed_device_csv_is_refused_and_creates_no_device`); `tests/e2e/test_flows_effects_playwright.py` (`test_bulk_device_import_dialog_shows_the_servers_reason_for_a_refused_file`)
 - **INV-BULK-26.** A JSON import item that is not an object (a list, string, number,
   boolean, or null) is rejected with the reason `row is not an object`, and an object
   whose `name` is present, not null, and not a string is rejected with `name: must be a
@@ -3454,7 +3480,8 @@ other error carries `detail` as a string or as the object shown.
 | 422 | `Invalid JSON: the document is nested too deeply or holds a number too long to read` | a JSON import nested past the parser's depth bound or holding an integer longer than 4,300 digits | INV-BULK-4 |
 | 422 | `Import file must be UTF-8 encoded; re-save it as UTF-8 and retry` | an import file that is not valid UTF-8 | INV-BULK-20 |
 | 422 | `Import file holds a lone surrogate escape, which is not valid text; fix it and retry` | a JSON import file holding a lone surrogate | INV-BULK-22 |
-| 422 | `Invalid CSV: line <n> could not be read; fix it and retry` | a CSV import the csv module refuses | INV-BULK-25 |
+| 422 | `Invalid CSV: the row that begins on line <n> could not be read: <why>. Nothing was imported; fix the file and retry` | a CSV import that is not well formed | INV-BULK-25 |
+| 422 | `Invalid CSV: line <n> could not be read; fix it and retry` | a CSV import the csv module refuses for another reason | INV-BULK-25 |
 | 422 | `Secret data cannot be read; an admin must replace it in the secrets service` | hypervisor with a secret whose stored data the secrets service cannot return | INV-HYP-4, INV-HYP-6 |
 | 422 | `generated port names would exceed 255 characters; ...` (validation list) | a bulk port create whose last generated name is too long | INV-PORT-6 |
 | 500 | `internal: missing Authorization header while resolving user groups` or `... group names` | a visibility lookup, or a name lookup with a user group to name, with no header to forward | INV-VIS-3 |
@@ -3509,7 +3536,7 @@ The calls other services make to inventory are section 7.
 | Level | Where | Notes |
 |---|---|---|
 | Unit | `services/inventory/tests/` (`test_*_unit.py`, `test_db_refusal.py`, `test_deadlock_answer.py`, `test_template_schema_validators.py`, `test_schema_bounds.py`, `test_update_explicit_null.py`, `test_storage.py`, `test_storage_atomic_write.py`, `test_storage_constraints.py`, `test_device_delete_guard.py`); `services/common/tests/test_csv_safety.py`, `services/common/tests/test_csv_import.py`; `tests/unit/test_poll_floor_parity.py`; frontend `frontend/src/test/api/deleteDeviceErrorMessage.test.ts` | SQLite in memory; `test_storage_constraints.py` turns on SQLite foreign keys, no other inventory suite does |
-| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_bulk_template_read.py`, `test_bulk_rehearsal.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), `test_bulk_rehearsal_live_pg.py` holds the rehearsal of templates and devices to the two imports there (INV-BULK-32), `test_bulk_template_read_live_pg.py` puts changes of a template beside a device import that names it (INV-BULK-34), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
+| Functional (through the service API) | `services/inventory/tests/test_devices.py`, `test_templates.py`, `test_ports.py`, `test_drivers.py`, `test_driver_metadata_bounds.py`, `test_driver_archive_ceilings.py`, `test_driver_storage_offload.py`, `test_driver_storage_threads.py`, `test_driver_storage_consistency.py`, `test_hypervisors.py`, `test_device_groups.py`, `test_bulk.py`, `test_bulk_create_only.py`, `test_bulk_malformed_csv.py`, `test_bulk_template_read.py`, `test_bulk_rehearsal.py`, `test_devices_internal.py`, `test_device_stored_with_its_group.py`, `test_field_data_depth.py`, `test_device_status_batch.py`, `test_device_read_visibility_gate.py`, `test_rbac_denial.py`, and siblings; frontend page tests under `frontend/src/test/pages/` | Upstream services are patched; the delete guard is patched to pass in most suites. `test_bulk_import_reasons_live_pg.py` drives the import routes with the request session on a real Postgres, in the gates' Postgres-live phase only (INV-BULK-28), `test_bulk_round_trip_live_pg.py` imports HERD's own export back there (INV-BULK-8), `test_bulk_rehearsal_live_pg.py` holds the rehearsal of templates and devices to the two imports there (INV-BULK-32), `test_bulk_template_read_live_pg.py` puts changes of a template beside a device import that names it (INV-BULK-34), and `test_device_status_batch_live_pg.py` proves the status batch all or nothing there (INV-STATUS-10, INV-STATUS-11), and `test_device_stored_with_its_group_live_pg.py` proves a device and its group stored together or not at all there (INV-DEV-4) |
 | Integration (running stack) | `tests/integration/test_device_delete_guard.py`, `test_device_group_visibility.py`, `test_device_batch_fetch.py`, `test_bulk_import_export.py`, `test_driver_flow.py`, `test_driver_archive_ceilings.py`, `test_dynamic_resources.py`, `test_provisioning_failed.py`, `test_device_status_batch.py`, `test_template_description_clear.py` | Run by the required CI `integration` job and the gates |
 | Stress and load | `tests/load/locustfile.py` (`InventoryBrowser`, `BulkExporter`; `ReservationUser` writes status batches through its bookings; `ImportRehearser`, `make test-load-import-rehearsals`, in no gate) | Read and export load, and the status batches every booking and release sends, three devices at a time in `create_and_release_several`; `ImportRehearser` rehearses a template with 50 devices beside device lists, its users all on the same names (INV-BULK-32, INV-BULK-33) |
 | Browser end-to-end | `tests/e2e/test_inventory_filters_playwright.py`, `test_inventory_expanded_playwright.py`, `test_inventory_saved_search_late_load_playwright.py`, `test_inventory_effects_playwright.py`, `test_templates_playwright.py`, `test_dynamic_template_authoring_playwright.py`, `test_device_groups.py`, `test_drivers.py`, `test_bulk_import_export.py`, `test_add_device_ui.py` | Nightly and the gates, not per-PR CI |
@@ -3529,9 +3556,6 @@ INV-PORT-6, by a throwaway script against the service on SQLite with foreign key
   failure when the row cannot be read back after the commit. A write route answers 500, and
   an import row that updates a device, or creates or updates a template, reads `reject`
   though its change is stored (INV-BULK-7).
-- Issue #2611: in a CSV import a quotation mark that is never closed takes the rest of the
-  file into one cell, so the rows after it are not read as rows, and the report does not say
-  so (INV-BULK-25).
 - Issue #2643: in the import dialog the answer of a run sent for one file is shown beside a
   file chosen since, also after the dialog was closed and opened again, so the dry run of one
   file can read as the other's (INV-BULK-17).

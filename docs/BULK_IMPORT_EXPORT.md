@@ -244,12 +244,30 @@ nested too deeply or holds a number too long to read`.
 
 A CSV import file, for devices, templates, or topologies, may end its lines with
 `\n`, `\r\n`, or a bare `\r` (the classic Mac format some spreadsheet tools still
-write). A bare `\r` inside an unquoted cell ends the line, the way a spreadsheet
-reads it; quote a cell to keep a line break in it. A cell may be as long as the file,
-so a template whose `icon` is a large data URL exports to CSV and imports back. A CSV
-the reader still cannot read is refused as a whole with HTTP 422 `Invalid CSV: line
-<n> could not be read; fix it and retry`, naming the line where reading stopped (the
-header is line 1).
+write). Quote a cell to keep a comma or a line break in it, and write a quotation mark
+inside a quoted cell twice: `"19"" rack, left"`. A cell may be as long as the file,
+so a template whose `icon` is a large data URL exports to CSV and imports back.
+
+A CSV that is not well formed is refused as a whole, by a dry run as by an import, and
+nothing is stored. The answer is HTTP 422 `Invalid CSV: the row that begins on line 14 could
+not be read: <reason>. Nothing was imported; fix the file and retry`. The header is line 1,
+and empty lines and line breaks inside quoted cells count as lines. The reasons:
+
+| Reason | What to look for |
+|---|---|
+| `a quotation mark is opened and not closed` | a cell of that row that begins with `"` and has no `"` at its end |
+| `text follows a closing quotation mark on line 20, so a mark is missing or in the wrong place` | a cell that was opened on line 14 or later and not closed, or a mark inside a quoted cell that is not written twice |
+| `a space or a tab stands before the quotation mark that opens a cell` | `a, "b"` where `a,"b"` is meant |
+| `a carriage return inside it breaks it in two` | a bare `\r` pasted into a cell that is not quoted |
+| `it has text in more cells than the header line has` | a comma in a cell that is not quoted, or a column without a heading |
+
+One fault is named at a time, so dry-run the file again after you correct it. A row may have
+fewer cells than the header: the missing ones are empty. Empty cells past the last heading are
+ignored, and a quotation mark inside a cell that does not begin with one, such as `19" rack`,
+is part of the cell. Two faults look like a file that is meant so and are not found: a line
+break in an unquoted cell, which makes two short rows, and an open mark that a later mark
+happens to close right before a comma or a line end. Read the counts of a dry run before you
+import a file written by hand.
 
 ### Names with a space at the start or end
 
