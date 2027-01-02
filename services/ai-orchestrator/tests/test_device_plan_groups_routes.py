@@ -673,27 +673,54 @@ class TestTheIds:
         assert second[0] == ("created" if is_member else "not_tried")
         assert (await world.get(made)).json() == done
 
-    async def test_a_device_that_is_not_known_is_in_no_request(self, world):
-        """Its answer was lost and its name could not be read, and then the ids could be."""
-        made = await world.grouped(await _plan(world))
-        reads = []
+    @pytest.mark.parametrize(
+        ("first", "second", "why"),
+        [
+            ("missing", "missing", groups.NO_DEVICE_FOUND_TEXT),
+            ("unread", "missing", groups.NO_DEVICE_FOUND_TEXT),
+            ("unread", "unread", groups.NO_DEVICE_KNOWN_TEXT),
+        ],
+    )
+    @pytest.mark.parametrize("has_another", [False, True])
+    async def test_a_device_left_out_says_whether_it_was_not_found_or_not_known(
+        self, world, first, second, why, has_another
+    ):
+        """One that was created and is gone, and one whose answer was lost and whose name could not
+        be read before the ids were. A later opening learns of the second and not another reason."""
+        plan = await _plan(world, devices=3)
+        given = [_named("Leaves")] if has_another else [_named("Leaves", [1, 2]), _named("S", [3])]
+        made = await world.grouped(plan, *given)
+        ends, reads = (first, second, "created"), []
 
-        def lost_row(_sent, honest):
+        def answered(_sent, honest):
             rows = honest.json()["rows"]
-            rows[1] |= {"action": "reject", "reason": "the row could not be imported"}
+            for row, end in zip(rows, ends, strict=True):
+                if end == "missing":
+                    del world.inventory.devices[row["identity"]]
+                if end == "unread":
+                    row |= {"action": "reject", "reason": "the row could not be imported"}
             return httpx.Response(200, json={"dry_run": False, "rows": rows})
 
         def not_read_at_first(_request, honest):
             reads.append(1)
-            return honest if len(reads) > 1 else httpx.Response(503)
+            is_look_up = len(reads) == 1 and "unread" in ends
+            return httpx.Response(503) if is_look_up else honest
 
-        world.inventory.on_import, world.inventory.on_list = lost_row, not_read_at_first
+        world.inventory.on_import, world.inventory.on_list = answered, not_read_at_first
         world.inventory.on_search = lambda *_: httpx.Response(503)
         done = (await world.confirm_all(made)).json()
-        assert [outcome for outcome, _ in outcomes(done)] == ["created", "not_known"]
-        first = world.inventory.devices["leaf-01"]["id"]
-        assert [ids for _, ids in _member_requests(world)] == [[first]]
-        assert _ends(done) == [(CREATED, [CREATED, ("not_tried", groups.DEVICE_NOT_FOUND_TEXT)])]
+        known = {"missing": "created", "unread": "not_known", "created": "created"}
+        assert [outcome for outcome, _ in outcomes(done)] == [known[end] for end in ends]
+        third = world.inventory.devices["leaf-03"]["id"]
+        assert [ids for _, ids in _member_requests(world)] == [[third]]
+        texts = {"missing": groups.DEVICE_NOT_FOUND_TEXT, "unread": groups.DEVICE_NOT_KNOWN_TEXT}
+        left_out = [("not_tried", texts[end]) for end in (first, second)]
+        no_group = [("not_tried", groups.NO_GROUP_TEXT)] * 2
+        wanted = [(("not_tried", why), no_group), (CREATED, [CREATED])]
+        assert _ends(done) == ([(CREATED, [*left_out, CREATED])] if has_another else wanted)
+        world.inventory.on_search = None
+        later = (await world.get(made)).json()
+        assert outcomes(later) == [CREATED] * 3 and _ends(later) == _ends(done)
 
     async def test_no_other_group_and_no_stored_device_is_touched_by_any_end(self, world):
         """Each request of the groups lost, refused, or answered, with stored ones beside them."""
@@ -932,12 +959,12 @@ class TestTheEnds:
         done = (await world.confirm_all(made)).json()
         assert [o for o, _ in outcomes(done)] == ["not_known"] * 2
         no_group = ("not_tried", groups.NO_GROUP_TEXT)
-        assert _ends(done) == [(("not_tried", groups.DEVICES_NOT_FOUND_TEXT), [no_group] * 2)]
+        assert _ends(done) == [(("not_tried", groups.NO_DEVICE_KNOWN_TEXT), [no_group] * 2)]
         assert _sent(world) == ["devices"]
         world.inventory.store("leaf-01")
         later = (await world.get(made)).json()
         assert outcomes(later)[0] == CREATED and _sent(world) == ["devices"]
-        assert _ends(later)[0][0] == ("not_tried", groups.DEVICES_NOT_FOUND_TEXT)
+        assert _ends(later)[0][0] == ("not_tried", groups.NO_DEVICE_KNOWN_TEXT)
 
     @pytest.mark.parametrize(
         "answer", [httpx.Response(401), httpx.Response(500), httpx.ReadTimeout("x")]

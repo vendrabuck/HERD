@@ -28,7 +28,6 @@ from app.models.device_plan import DevicePlan
 from app.services import device_plan_inventory as inventory
 from app.services import device_plan_store as store
 from app.services.device_plan_groups import (
-    DEVICES_NOT_FOUND_TEXT,
     DEVICES_NOT_READ_TEXT,
     ID,
     PlannedGroup,
@@ -45,6 +44,7 @@ from app.services.device_plan_groups import (
     settled_group,
     settled_members,
     why_not_tried,
+    without_id,
 )
 from app.services.device_plan_results import RowOutcome, StepEnd
 from app.services.device_plan_steps import DEVICES, Steps, read_steps
@@ -97,12 +97,15 @@ async def _store_ids(
     db: AsyncSession, person: Person, plan: DevicePlan, because: str | None
 ) -> DevicePlan:
     """The ids of the devices this confirm created, on record before the first group is marked:
-    whoever settles a member needs them. Without one, the reason."""
+    whoever settles a member needs them. Beside them what was known of a device that has none;
+    or why none was read."""
     step = read_steps(plan.steps)[DEVICES]
-    ids: dict[str, str] = {}
+    ids, left_out = {}, {}
     if because is None:
         ids, because = await _read_ids(db, person, plan)
-    learned = replace(step.end, ids=ids, reason=because)
+    if because is None:
+        left_out = without_id(plan.rows, store.results_so_far(plan), ids)
+    learned = replace(step.end, ids=ids, rows=left_out, reason=because)
     return await store.store_results(db, plan.id, {}, ends={DEVICES: learned}, steps_follow=True)
 
 
@@ -111,7 +114,7 @@ async def _read_ids(
 ) -> tuple[dict[str, str], str | None]:
     results = store.results_so_far(plan)
     if all(result.outcome is not RowOutcome.CREATED for result in results.values()):
-        return {}, DEVICES_NOT_FOUND_TEXT
+        return {}, None
     await end_read_transaction(db)
     sent_at = read_steps(plan.steps)[DEVICES].sent_at
     try:
@@ -122,8 +125,7 @@ async def _read_ids(
     except _UNREAD as exc:
         _log_unread("devices", exc)
         return {}, DEVICES_NOT_READ_TEXT
-    ids = created_ids(plan.rows, results, listed, plan.confirmed_by)
-    return ids, None if ids else DEVICES_NOT_FOUND_TEXT
+    return created_ids(plan.rows, results, listed, plan.confirmed_by), None
 
 
 async def _create(

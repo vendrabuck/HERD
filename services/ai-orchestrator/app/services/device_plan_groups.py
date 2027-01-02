@@ -81,13 +81,10 @@ GROUP_CHANGED_TEXT = (
     "device in it."
 )
 
-# What the groups say when they were not tried because of the devices, kept as the reason of the
-# devices' step.
+# What the groups say when they were not tried because of the devices. The first three are kept as
+# the reason of the devices' step.
 DEVICES_NOT_READ_TEXT = (
     "HERD could not read the ids of the new devices from the inventory, so nothing was sent."
-)
-DEVICES_NOT_FOUND_TEXT = (
-    "HERD did not find any of the new devices in the inventory, so nothing was sent."
 )
 TEMPLATE_CHANGED_NO_GROUP_TEXT = (
     "The new template was changed, renamed, or deleted after HERD created it, so nothing was sent."
@@ -96,13 +93,23 @@ TEMPLATE_UNREAD_NO_GROUP_TEXT = (
     "HERD could not read the new template again after the devices, so nothing was sent."
 )
 NO_DEVICE_CREATED_TEXT = "None of its devices was created, so nothing was sent."
-NO_DEVICE_FOUND_TEXT = "HERD found none of its devices in the inventory, so nothing was sent."
+NO_DEVICE_FOUND_TEXT = (
+    "HERD did not find the devices of this group that it knew were created, so nothing was sent."
+)
+NO_DEVICE_KNOWN_TEXT = (
+    "HERD could not tell from the inventory whether any device of this group was created, so "
+    "nothing was sent."
+)
 
 # What a member says when it was not tried.
 DEVICE_NOT_CREATED_TEXT = "The device was not created, so it was not put in the group."
 DEVICE_NOT_FOUND_TEXT = (
     "HERD did not find this device on its template when it came to the groups, so it was not put "
     "in the group."
+)
+DEVICE_NOT_KNOWN_TEXT = (
+    "When HERD came to the groups it could not tell from the inventory whether this device was "
+    "created, so it was not put in the group."
 )
 NO_GROUP_TEXT = "The group was not created, so nothing was sent."
 GROUP_NOT_KNOWN_TEXT = "HERD had no answer about the group, so nothing was sent."
@@ -252,6 +259,19 @@ def created_ids(
         and (found := listed.get(row["name"])) is not None
         and found.created_by == confirmed_by
         and found.id is not None
+    }
+
+
+def without_id(
+    rows: Iterable[Mapping[str, Any]], results: Results, ids: Mapping[str, str]
+) -> Results:
+    """Beside `created_ids`: what was known then of each device that may exist and has no id. It
+    is kept, since a later opening can learn of the device and not why it was left out."""
+    known = {row["number"]: results[row["number"]].outcome for row in rows}
+    return {
+        number: RowResult(outcome)
+        for number, outcome in known.items()
+        if outcome not in _NOT_CREATED and str(number) not in ids
     }
 
 
@@ -441,9 +461,12 @@ def why_not_tried(group: PlannedGroup, results: Results, steps: Steps) -> str | 
     if all(results[number].outcome in _NOT_CREATED for number in group.rows):
         return NO_DEVICE_CREATED_TEXT
     end = steps[DEVICES].end if DEVICES in steps else None
-    if end is None or not end.ids:
+    if end is None or not (end.ids or end.rows):
         return (end and end.reason) or GROUP_NOT_REACHED_TEXT
-    return None if member_ids(group, steps) else NO_DEVICE_FOUND_TEXT
+    if member_ids(group, steps):
+        return None
+    left_out = [end.rows[number].outcome for number in group.rows if number in end.rows]
+    return NO_DEVICE_FOUND_TEXT if RowOutcome.CREATED in left_out else NO_DEVICE_KNOWN_TEXT
 
 
 def _group_now(number: int, group: PlannedGroup, results: Results, steps: Steps) -> GroupNow:
@@ -469,7 +492,9 @@ def _members_now(
         if results[row].outcome in _NOT_CREATED:
             now[row] = RowResult(RowOutcome.NOT_TRIED, DEVICE_NOT_CREATED_TEXT)
         elif ids and row not in ids:
-            now[row] = RowResult(RowOutcome.NOT_TRIED, DEVICE_NOT_FOUND_TEXT)
+            was_created = steps[DEVICES].end.rows[row].outcome is RowOutcome.CREATED
+            why = DEVICE_NOT_FOUND_TEXT if was_created else DEVICE_NOT_KNOWN_TEXT
+            now[row] = RowResult(RowOutcome.NOT_TRIED, why)
         elif step is None:
             now[row] = RowResult(RowOutcome.NOT_TRIED, _why_no_member(made))
         else:
