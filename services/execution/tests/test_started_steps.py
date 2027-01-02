@@ -17,8 +17,19 @@ from app.services.l1_assignment_service import (
     TEARDOWN_PENDING_DISCONNECT,
     freeze_reservation_wiring,
 )
-from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
-from app.services.wiring_claim import ParkHolds, WiringRowClaims, claim_is_live, in_utc
+from app.services.l2_membership_service import (
+    JOIN_LOST_ALLOCATION_RELEASED,
+    LANDED_JOIN_PENDING_REMOVAL,
+)
+from app.services.vlan_service import NumberHold
+from app.services.wiring_claim import (
+    ParkHolds,
+    WiringRowClaims,
+    claim_budget,
+    claim_is_live,
+    claim_until,
+    in_utc,
+)
 from app.services.wiring_due import (
     CONNECT_STARTED,
     DISCONNECT_STARTED,
@@ -29,6 +40,7 @@ from app.services.wiring_due import (
 from app.services.wiring_step import (
     StartedStep,
     commit_start,
+    create_refusal,
     owe_a_started_step,
     start_l1_step,
     start_l3_step,
@@ -467,7 +479,9 @@ async def test_a_vlan_is_created_only_where_its_allocation_says(status, scope, s
     async with Sessions() as s:
         step = await start_vlan_create(s, va, str(SWITCH))
         assert not s.in_transaction()
+        refusal = await create_refusal(s, va, str(SWITCH))
     assert (step is not None) is started
+    assert refusal == (None if started else JOIN_LOST_ALLOCATION_RELEASED)
     if step:
         assert step.admits("create_vlan", SWITCH, {"vlan_id": 5})
         assert not step.admits("delete_vlan", SWITCH, {"vlan_id": 5})
@@ -478,19 +492,21 @@ async def test_a_vlan_is_created_only_where_its_allocation_says(status, scope, s
 async def test_a_vlan_is_deleted_only_where_its_released_allocation_lists_it(
     status, started, listed
 ):
+    until = claim_until(claim_budget())
     va = await _add(
         VlanAssignment,
         vlan_id=5,
         fabric_id=uuid.uuid4(),
         status=status,
         created_switch_ids=listed,
+        number_held_until=until,
     )
     async with Sessions() as s:
-        step = await start_vlan_delete(s, va, str(SWITCH))
+        step = await start_vlan_delete(s, va, str(SWITCH), NumberHold(until))
         assert not s.in_transaction()
-    assert (step is not None) is started
     now = (await _get(VlanAssignment, va)).created_switch_ids
     assert now == (sorted({*(listed or []), str(SWITCH)}) if started else listed)
+    assert (step is not None) is started
     if step:
         assert step.admits("delete_vlan", SWITCH, {"vlan_id": 5})
         assert not step.admits("create_vlan", SWITCH, {"vlan_id": 5})

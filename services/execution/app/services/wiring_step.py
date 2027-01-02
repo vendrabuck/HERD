@@ -41,9 +41,10 @@ from dataclasses import dataclass
 from datetime import timedelta
 from functools import partial
 
-from sqlalchemy import func, or_, select, update
+from sqlalchemy import and_, func, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
@@ -57,6 +58,7 @@ from app.services.l1_assignment_service import (
     settle_release_if_port_held,
 )
 from app.services.l2_membership_service import (
+    JOIN_LOST_ALLOCATION_RELEASED,
     LANDED_JOIN_PENDING_REMOVAL,
     TEARDOWN_PENDING_VLAN_REMOVAL,
     owes_a_landed_join,
@@ -76,7 +78,12 @@ from app.services.route_service import (
     routes_not_in,
     union_routes,
 )
-from app.services.vlan_service import hold_active_allocation, list_definition_to_delete
+from app.services.vlan_service import (
+    NumberHold,
+    hold_active_allocation,
+    keep_number_held,
+    number_held,
+)
 from app.services.wiring_claim import (
     ParkHolds,
     WiringRowClaims,
@@ -101,6 +108,10 @@ logger = logging.getLogger(__name__)
 
 # The actions that open and close a switch session. They change nothing, so they need no step.
 SESSION_ACTIONS = frozenset({"login", "logout"})
+
+# Why a create_vlan or a delete_vlan was not started, when its allocation is not the reason.
+CREATE_WAITS_FOR_A_DELETE = "the VLAN is being deleted from the switch; waiting for the delete"
+DELETE_WITHOUT_A_HOLD = "its number is no longer held for the delete"
 
 # What a step may ask of its switch, by the ledger its row is in and the row's direction. An
 # L2 join may remove the port too: the undo of a join that lost its allocation (WIRE-VLAN-4).
@@ -583,34 +594,58 @@ def lose_l3_step(step: StartedStep, claims: WiringRowClaims, holds: ParkHolds | 
     )
 
 
+async def create_refusal(db: AsyncSession, allocation_id: uuid.UUID, switch_id: str) -> str | None:
+    """Why no create_vlan may be started now: the allocation is not `ACTIVE` any more or does not
+    name the switch, or a delete_vlan of its number is under way there (WIRE-VLAN-14). A delete
+    whose hold is not seen here is committed later than the scope, so the pass that drives it
+    finds this allocation when it asks whether the number is in use."""
+    held = aliased(VlanAssignment)
+    same_number = and_(held.vlan_id == VlanAssignment.vlan_id, number_held(held))
+    named, waits = False, False
+    if await hold_active_allocation(db, allocation_id):
+        for scope, deleting in await db.execute(
+            select(VlanAssignment.switch_device_ids, held.created_switch_ids)
+            .outerjoin(held, same_number)
+            .where(VlanAssignment.id == allocation_id)
+        ):
+            named = switch_id in map(str, scope or [])
+            waits = waits or switch_id in map(str, deleting or [])
+    await db.commit()
+    if not named:
+        return JOIN_LOST_ALLOCATION_RELEASED
+    return CREATE_WAITS_FOR_A_DELETE if waits else None
+
+
 async def start_vlan_create(
     db: AsyncSession, allocation_id: uuid.UUID, switch_id: str
 ) -> StartedStep | None:
     """The start of a create_vlan. It writes nothing: the allocation's definition scope, which
     was committed before, names the switch, and a pass that is cut off leaves it there, so the
-    next one creates the VLAN again. None when the allocation is not `ACTIVE` any more."""
-    active = await hold_active_allocation(db, allocation_id)
-    named = active and switch_id in {
-        str(s)
-        for s in await db.scalar(
-            select(VlanAssignment.switch_device_ids).where(VlanAssignment.id == allocation_id)
-        )
-        or []
-    }
-    await db.commit()
-    if not named:
+    next one creates the VLAN again. None when `create_refusal` has a reason."""
+    if await create_refusal(db, allocation_id, switch_id) is not None:
         return None
     return StartedStep(allocation_id, as_uuid(switch_id), frozenset({"create_vlan"}))
 
 
 async def start_vlan_delete(
-    db: AsyncSession, allocation_id: uuid.UUID, switch_id: str
+    db: AsyncSession, allocation_id: uuid.UUID, switch_id: str, hold: NumberHold
 ) -> StartedStep | None:
     """The start of a delete_vlan: the `RELEASED` allocation lists the switch among those where
-    HERD created the VLAN, and is trimmed once it is gone. None while it is `ACTIVE`."""
-    if not await list_definition_to_delete(db, allocation_id, switch_id):
+    HERD created the VLAN, and its number is held from before the pass asked whether it is in use
+    until this delete is over (`keep_number_held`). None when it is not."""
+    if not await keep_number_held(db, allocation_id, switch_id, hold):
         return None
     return StartedStep(allocation_id, as_uuid(switch_id), frozenset({"delete_vlan"}))
+
+
+async def why_not_started(
+    db: AsyncSession, action: str, allocation_id: uuid.UUID, switch_id: str
+) -> str:
+    """The fixed reason of a create_vlan or a delete_vlan whose start answered None. A create's is
+    asked again, and the delete it waited for may be over by now."""
+    if action == "delete_vlan":
+        return DELETE_WITHOUT_A_HOLD
+    return await create_refusal(db, allocation_id, switch_id) or CREATE_WAITS_FOR_A_DELETE
 
 
 async def owe_a_started_step(db: AsyncSession, model, row_id: uuid.UUID) -> None:

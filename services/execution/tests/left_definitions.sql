@@ -2,6 +2,7 @@ SELECT a.vlan_id, s.switch_id, max(a.released_at) AS released_at
 FROM execution.vlan_assignments AS a
 CROSS JOIN LATERAL json_array_elements_text(a.created_switch_ids) AS s(switch_id)
 WHERE a.status = 'RELEASED'
+  AND (a.number_held_until IS NULL OR a.number_held_until <= now())
   AND NOT EXISTS (
     SELECT 1 FROM execution.vlan_assignments AS b
     WHERE b.vlan_id = a.vlan_id AND b.status = 'ACTIVE'
