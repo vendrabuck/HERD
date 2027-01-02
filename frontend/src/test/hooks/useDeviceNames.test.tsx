@@ -282,6 +282,10 @@ describe("useDeviceNames", () => {
     server.use(batch("fail"));
     await act(() => client.invalidateQueries({ queryKey: ["devices", "list", "by-ids"] }));
     expect(batchBodies).toHaveLength(2);
+    // The failure is drawn in a later task than the one the read ends in.
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    const failed = client.getQueryCache().findAll({ predicate: (q) => q.state.status === "error" });
+    expect(failed).toHaveLength(1);
     expect(result.current.text(INSTANCE)).toBe("client-vm-1");
     expect(result.current.device(INSTANCE)?.id).toBe(INSTANCE);
     expect(result.current.text(GONE)).toBe("Hidden device");

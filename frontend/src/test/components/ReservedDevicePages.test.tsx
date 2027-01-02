@@ -288,6 +288,13 @@ describe.each(EACH_TAB)("a device's page from the dialog's %s tab", (tab) => {
     server.use(batch(failing), byId(failing));
     await act(() => client.invalidateQueries({ queryKey: ["devices"] }));
     expect(failed).toHaveBeenCalled();
+    // The failure is drawn in a later task than the one the read ends in.
+    await act(() => new Promise((r) => setTimeout(r, 20)));
+    const refused = client.getQueryCache().findAll({
+      queryKey: ["devices"],
+      predicate: (q) => q.state.status === "error",
+    });
+    expect(refused.length).toBeGreaterThan(0);
     expect(linkedKinds()).toEqual([vm]);
     expect(devicesSection().getByRole("link", { name: NAME[vm] })).toBeInTheDocument();
 

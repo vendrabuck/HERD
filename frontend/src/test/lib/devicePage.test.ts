@@ -8,15 +8,17 @@ const instance = { request_id: "req-1", connection_type: "Hypervisor" };
 const byRequest = { request_id: "req-1", connection_type: null };
 const byDriver = { connection_type: "Hypervisor" };
 
+const OPENS: [ReservationStatus, boolean][] = [
+  ["PENDING", false],
+  ["PENDING_PROVISION", true],
+  ["ACTIVE", true],
+  ["COMPLETED", false],
+  ["CANCELLED", false],
+  ["FAILED", false],
+];
+
 describe("opensDevicePage (issue #2582)", () => {
-  it.each<[ReservationStatus, boolean]>([
-    ["PENDING", false],
-    ["PENDING_PROVISION", true],
-    ["ACTIVE", true],
-    ["COMPLETED", false],
-    ["CANCELLED", false],
-    ["FAILED", false],
-  ])("while %s, an instance that was read opens: %s; a physical device that was read always does", (status, opens) => {
+  it.each(OPENS)("while %s, an instance that was read opens: %s; a physical device that was read always does", (status, opens) => {
     for (const device of [instance, byRequest, byDriver]) {
       expect(opensDevicePage(device, status)).toBe(opens);
     }
