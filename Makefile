@@ -1482,7 +1482,7 @@ test-load-slow-drivers:  ## Run the slow-driver load test alone (needs a running
 # and the list of 100 plans of 500 (issues #2592 and #2608): judged by the locustfile itself,
 # never by the p95 budgets. No gate runs it. Needs the AI mock.
 test-load-device-plans:  ## Run the device plan load test alone (needs a running stack on the AI mock)
-	cd tests/load && HERD_LOAD_DEVICE_PLANS=1 uv run locust -f locustfile.py DevicePlanner --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 8m --stop-timeout 120 --csv "$(HERD_LOAD_RESULTS_DIR)/device_plans"
+	cd tests/load && HERD_LOAD_DEVICE_PLANS=1 uv run locust -f locustfile.py DevicePlanner --host $(LOAD_HOST) --headless -u 1 -r 1 --run-time 11m --stop-timeout 120 --csv "$(HERD_LOAD_RESULTS_DIR)/device_plans"
 
 # More slow assistant turns at once than ai-orchestrator's pool has connections, with a
 # quota read beside them (issue #2557): judged by the locustfile itself, never by the p95
@@ -2405,7 +2405,9 @@ _gate-pg-live-tests:
 	(cd services/ai-orchestrator && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_device_plans_live_pg.py -v -p no:randomly) && \
 	(cd services/ai-orchestrator && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_device_plan_proposal_live_pg.py -v -p no:randomly)
+		uv run pytest tests/test_device_plan_proposal_live_pg.py -v -p no:randomly) && \
+	(cd services/ai-orchestrator && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_device_plan_groups_live_pg.py -v -p no:randomly)
 
 # Gate phase used by master and everything, run after test-e2e (issue #572):
 # proves the STACK, not just the directory, can authenticate against LDAP.

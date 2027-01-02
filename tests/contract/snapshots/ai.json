@@ -42,6 +42,10 @@
     ],
     [
       "POST",
+      "/admin/plans/{plan_id}/groups"
+    ],
+    [
+      "POST",
       "/admin/plans/{plan_id}/refine"
     ],
     [
@@ -402,6 +406,18 @@
       ],
       "type": "object"
     },
+    "GivenGroup": {
+      "properties": {
+        "description": "anyOf",
+        "devices": "anyOf",
+        "name": "string"
+      },
+      "required": [
+        "devices",
+        "name"
+      ],
+      "type": "object"
+    },
     "GivenSection": {
       "properties": {
         "fields": "array",
@@ -410,6 +426,15 @@
       "required": [
         "fields",
         "name"
+      ],
+      "type": "object"
+    },
+    "GroupsRequest": {
+      "properties": {
+        "groups": "array"
+      },
+      "required": [
+        "groups"
       ],
       "type": "object"
     },
@@ -434,6 +459,40 @@
         "start_time",
         "status",
         "user_id"
+      ],
+      "type": "object"
+    },
+    "NewGroup": {
+      "properties": {
+        "description": "anyOf",
+        "group_id": "anyOf",
+        "members": "array",
+        "name": "string",
+        "reason": "anyOf",
+        "result": "anyOf",
+        "who_sees": "string"
+      },
+      "required": [
+        "description",
+        "group_id",
+        "members",
+        "name",
+        "reason",
+        "result",
+        "who_sees"
+      ],
+      "type": "object"
+    },
+    "NewGroupMember": {
+      "properties": {
+        "reason": "anyOf",
+        "result": "anyOf",
+        "row": "integer"
+      },
+      "required": [
+        "reason",
+        "result",
+        "row"
       ],
       "type": "object"
     },
@@ -565,9 +624,11 @@
         "fingerprint": "string",
         "finished_at": "anyOf",
         "from_plan_id": "anyOf",
+        "groups": "integer",
         "id": "string",
         "masked_lines": "array",
         "mine": "boolean",
+        "new_groups": "anyOf",
         "new_template": "anyOf",
         "outcomes": "object",
         "person": "string",
@@ -634,6 +695,7 @@
         "devices": "integer",
         "finished_at": "anyOf",
         "from_plan_id": "anyOf",
+        "groups": "integer",
         "id": "string",
         "mine": "boolean",
         "outcomes": "object",

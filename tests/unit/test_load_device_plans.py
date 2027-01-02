@@ -86,7 +86,7 @@ def test_the_run_is_judged_by_each_of_its_rows():
     assert answers["more_than_the_pool"] and answers["limit_under_a_draft"]
     assert answers["at_the_limits"] is None
     assert answers["too_few_drafts"].endswith("none judged")
-    assert len(answers["rows"]) == 12
+    assert len(answers["rows"]) == 14
     for row, slow, missing in zip(
         answers["rows"], answers["slow"], answers["missing"], strict=True
     ):

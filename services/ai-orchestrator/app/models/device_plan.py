@@ -1,8 +1,9 @@
 """A plan an administrator reviews and confirms (ADR 0020, issues #2592, #2608, #2622): devices
-from a text or a table, a new template, or a new template and devices on it.
+from a text or a table, a new template, a new template and devices on it, and new device groups
+for the devices a plan creates.
 
 One row per plan. What the review shows (`fields`, `rows`, `explanation`, `masked_lines`,
-`source_table`, the template, the topology type) is written once, with the plan's
+`source_table`, the template, the groups, the topology type) is written once, with the plan's
 `fingerprint`, and never changes, but that the confirmation empties `explanation`; a
 refinement is another row that names this one in `from_plan_id`. Only the confirmation
 (`state`, `confirmed_*`), the record of its steps (`steps`), and the results (`results`,
@@ -10,8 +11,8 @@ refinement is another row that names this one in `from_plan_id`. Only the confir
 password: a row names the fields that wait for one, and a password field of a new template has
 no default.
 
-The list of plans reads `device_count`, `refused_count`, and `outcome_counts`, never the rows
-or the results they count: those of 500 devices are hundreds of KiB a plan.
+The list of plans reads `device_count`, `refused_count`, `outcome_counts`, and `group_count`,
+never the rows, results, or groups they count: those of 500 devices are hundreds of KiB a plan.
 
 The JSON columns are `json`, not `jsonb`: a plan is read back exactly as it was stored, so
 its fingerprint can be computed again from it.
@@ -67,6 +68,11 @@ class DevicePlan(Base):
     new_template: Mapped[dict[str, Any] | None] = mapped_column(
         JSON(none_as_null=True), nullable=True
     )
+    # The groups the plan creates for its devices (`device_plan_groups.PlannedGroup`), null in a
+    # plan without any.
+    new_groups: Mapped[list[dict[str, Any]] | None] = mapped_column(
+        JSON(none_as_null=True), nullable=True
+    )
     # Null in a plan that holds no devices.
     topology_type: Mapped[str | None] = mapped_column(Text, nullable=True)
     fields: Mapped[list[dict[str, Any]]] = mapped_column(JSON, nullable=False)
@@ -80,6 +86,7 @@ class DevicePlan(Base):
     )
     device_count: Mapped[int] = mapped_column(Integer, nullable=False)
     refused_count: Mapped[int] = mapped_column(Integer, nullable=False)
+    group_count: Mapped[int] = mapped_column(Integer, nullable=False, default=0, server_default="0")
     fingerprint: Mapped[str] = mapped_column(Text, nullable=False)
     state: Mapped[str] = mapped_column(Text, nullable=False, default=OPEN)
     created_at: Mapped[datetime] = mapped_column(

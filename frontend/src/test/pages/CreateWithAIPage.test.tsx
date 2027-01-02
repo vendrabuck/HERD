@@ -25,6 +25,7 @@ import {
   FIELDS,
   passwordBox,
   plan,
+  plannedGroup,
   PLAN_A,
   PLAN_B,
   refusedWith,
@@ -419,6 +420,16 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     await user.click(screen.getByRole("link", { name: "Back to all plans" }));
     expect(await screen.findByRole("link", { name: /from Arista 7280/ })).toBeInTheDocument();
     expect(screen.getByRole("link", { name: /2 devices from/ })).toBeInTheDocument();
+    expect(service.bodiesOf("confirm")).toEqual([]);
+  });
+
+  it("a plan that creates a device group is in the list, and opened it is neither shown nor confirmed", async () => {
+    const service = fakeService(plan({ groups: 1, new_groups: [plannedGroup()] }));
+    const { user } = renderCreateWithAI(PLAN_A);
+    expect(await screen.findByText(/Could not load the plan.*could not be read/)).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: /^(Create \d|Refine)/ })).toBeNull();
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    expect(await screen.findByRole("link", { name: /devices? from/ })).toBeInTheDocument();
     expect(service.bodiesOf("confirm")).toEqual([]);
   });
 
