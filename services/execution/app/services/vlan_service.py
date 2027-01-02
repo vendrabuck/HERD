@@ -615,8 +615,7 @@ async def hold_released_number(
         await db.rollback()
         return None
     _list_for_delete(row, switch_id)
-    hold = NumberHold(row.number_held_until if claim_is_live(row.number_held_until) else None)
-    hold.shared = hold.until is not None
+    hold = NumberHold(None)
     hold.stamp(row)
     await db.commit()
     return hold
@@ -628,10 +627,12 @@ async def keep_number_held(
     """Right before a delete_vlan is driven on a switch: whether it may be. The allocation is
     RELEASED and lists the switch among those where HERD created the VLAN, and its number was
     held without a break until this renewal was committed, so it was not assigned since the pass
-    asked whether it is in use. False for an allocation that is ACTIVE or gone, and after a pass
-    that took longer than its hold: nothing may be driven then. Under the row's lock; commits."""
+    asked whether it is in use. That is judged by the pass's own last stamp: a hold another pass
+    took after this one's time was over says nothing of the time between. False for an allocation
+    that is ACTIVE or gone, and after a pass that took longer than its hold: nothing may be driven
+    then. Under the row's lock; commits."""
     row = await _released_for_write(db, allocation_id)
-    before = row.number_held_until if row is not None else None
+    before = hold.until if row is not None and claim_is_live(row.number_held_until) else None
     if not claim_is_live(before):
         await db.rollback()
         return False

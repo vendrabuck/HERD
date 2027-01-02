@@ -308,6 +308,49 @@ async def test_an_undo_beside_the_deletes_of_the_release_shares_the_hold(stage):
     assert await stage.listed() == ([], [])
 
 
+@pytest.mark.parametrize("own, row", [(None, 60), (-1, 60), (60, -1), (60, None), (60, 60)])
+async def test_a_delete_is_started_only_under_an_unbroken_hold(stage, own, row):
+    """`own` and `row`: what is left, in seconds, of the pass's last stamp and of the hold on the
+    row. A hold another pass took after this one's had ended is not this one's."""
+    now = datetime.now(timezone.utc)
+    own, row = (None if left is None else now + timedelta(seconds=left) for left in (own, row))
+    await stage.seed_n1()
+    await stage.alter_n1(status="RELEASED", number_held_until=row)
+    async with Sessions() as s:
+        kept = await vlan_service.keep_number_held(s, stage.n1, stage.s1, NumberHold(own))
+        assert not s.in_transaction()
+    assert kept is (own == row)
+    if not kept:
+        until = await stage.held_until()
+        assert until == row or in_utc(until) == row
+
+
+async def test_a_delete_is_not_started_when_the_hold_ends_before_the_renewal(stage):
+    """The hold's time is over between the read under the lock and the renewal's commit."""
+    await stage.seed_n1()
+    until = claim_until(claim_budget())
+    await stage.alter_n1(status="RELEASED", number_held_until=until)
+    over = []
+
+    def _is_live(stamp, now=None):
+        return claim_is_live(stamp, now) and not (over and stamp == until)
+
+    async with Sessions() as s:
+        real = s.commit
+
+        async def _commit():
+            await real()
+            over.append(True)
+
+        with (
+            patch.object(s, "commit", new=_commit),
+            patch.object(vlan_service, "claim_is_live", new=_is_live),
+        ):
+            hold = NumberHold(until)
+            assert await vlan_service.keep_number_held(s, stage.n1, stage.s1, hold) is False
+    assert over
+
+
 @pytest.mark.parametrize("status", ["ACTIVE", None])
 async def test_no_hold_is_taken_on_an_allocation_that_is_not_released(stage, status):
     await stage.seed_n1()

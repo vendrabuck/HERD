@@ -491,16 +491,17 @@ async def test_a_vlan_is_created_only_where_its_allocation_says(status, scope, s
 async def test_a_vlan_is_deleted_only_where_its_released_allocation_lists_it(
     status, started, listed
 ):
+    until = claim_until(claim_budget())
     va = await _add(
         VlanAssignment,
         vlan_id=5,
         fabric_id=uuid.uuid4(),
         status=status,
         created_switch_ids=listed,
-        number_held_until=claim_until(claim_budget()),
+        number_held_until=until,
     )
     async with Sessions() as s:
-        step = await start_vlan_delete(s, va, str(SWITCH), NumberHold(None))
+        step = await start_vlan_delete(s, va, str(SWITCH), NumberHold(until))
         assert not s.in_transaction()
     now = (await _get(VlanAssignment, va)).created_switch_ids
     assert now == (sorted({*(listed or []), str(SWITCH)}) if started else listed)
