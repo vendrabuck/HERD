@@ -56,10 +56,10 @@ hand, with the status ai-orchestrator sends it under (its own
 Enumerated from the library rather than listed by hand, so a member added later is
 covered without an edit here: every `http.HTTPStatus` member the rules do not name is
 "any other non-200" (each sent with a well-formed suggestion body, so a status read as
-a success would store it); every subclass of `httpx.TimeoutException` defined in the
-`httpx` package is a timeout; every other subclass of `httpx.TransportError` defined
-in the `httpx` package, plus `ProbeTransportError`, is a transport error other than a
-timeout.
+a success would store it); every member above 500 is an answer of something in between;
+every subclass of `httpx.RequestError` defined in the `httpx` package, plus
+`ProbeTransportError`, says that nothing could be asked or that nobody knows, except
+`httpx.ReadTimeout`, the one timeout of a request that was sent whole.
 
 Kept out of the test files so the single-row tests, the sweep tests, and the
 Classify now tests run over the same table.
@@ -158,8 +158,9 @@ LEGACY_FEATURE_OFF_DETAIL = "Purpose classification is disabled"
 
 # The status codes RES-PURPOSE-6 and RES-PURPOSE-8 name; every other status is
 # "any other non-200" (RES-PURPOSE-7).
-_NAMED_STATUSES = frozenset({200, 403, 404, 429, 502, 503, 504})
-TRANSIENT_STATUSES = (429, 502, 503, 504)
+# 521 and 599 are no members of `http.HTTPStatus`; proxies send such codes.
+TRANSIENT_STATUSES = (429, *(s.value for s in http.HTTPStatus if s > 500), 521, 599)
+_NAMED_STATUSES = frozenset({200, 403, 404, *TRANSIENT_STATUSES})
 
 
 class ProbeTransportError(httpx.TransportError):
@@ -185,16 +186,10 @@ def _defined_in_httpx(cls: type) -> bool:
     return cls.__module__ == "httpx" or cls.__module__.startswith("httpx.")
 
 
-def _timeout_classes() -> list[type]:
-    return [c for c in _subclasses(httpx.TimeoutException) if _defined_in_httpx(c)]
-
-
-def _non_timeout_transport_classes() -> list[type]:
-    timeouts = set(_subclasses(httpx.TimeoutException))
-    named = [
-        c for c in _subclasses(httpx.TransportError) if c not in timeouts and _defined_in_httpx(c)
-    ]
-    return [*named, ProbeTransportError]
+def _nothing_asked_classes() -> list[type]:
+    """Every way the call can raise but the read timeout."""
+    named = [c for c in _subclasses(httpx.RequestError) if _defined_in_httpx(c)]
+    return [c for c in named if c is not httpx.ReadTimeout] + [ProbeTransportError]
 
 
 @dataclass(frozen=True)
@@ -409,10 +404,9 @@ def _answers() -> list[Answer]:
         for s in http.HTTPStatus
         if s.value not in _NAMED_STATUSES
     ]
-    cases += [Answer(f"raise-{c.__name__}", _raise(c), "timeout") for c in _timeout_classes()]
+    cases.append(Answer("raise-ReadTimeout", _raise(httpx.ReadTimeout), "timeout"))
     cases += [
-        Answer(f"raise-{c.__name__}", _raise(c), "transient")
-        for c in _non_timeout_transport_classes()
+        Answer(f"raise-{c.__name__}", _raise(c), "transient") for c in _nothing_asked_classes()
     ]
     return cases
 

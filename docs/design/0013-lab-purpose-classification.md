@@ -447,7 +447,10 @@ neither changing storage, the eligibility marker, or any response shape.
    other owners until the day ends, since the tick leaves out the rows of an owner
    it has just seen refused. So is a request the provider refuses (400, 413, 422): it
    is the row's or everybody's, the status does not say which, and it is counted
-   only when the provider answered for another row of the same tick. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
+   only when the provider answered for another row of the same tick. Of the timeouts,
+   only one that waits for the answer (`httpx.ReadTimeout`) is still the row's: a
+   connection that is not made in time asked nobody, so it is `transient` like a
+   refused one. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
    `_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES`.
 
    Owner-based metering of the internal pass (phase 2 amendment, unchanged

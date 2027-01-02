@@ -130,7 +130,7 @@ class Settings(HerdBaseSettings):
     purpose_classify_interval_seconds: int = Field(default=60, ge=1)
     purpose_classify_batch_size: int = Field(default=20, ge=1)
     # Per-row cap on sweep attempts. Every outcome that belongs to the row counts one
-    # (PURPOSE_CLASSIFY_ROW_OUTCOMES in app/services/purpose_service.py): a timeout, an
+    # (PURPOSE_CLASSIFY_ROW_OUTCOMES in app/services/purpose_service.py): no answer in time, an
     # answer the model gave that cannot be used, and any other failure. The owner's
     # spent daily quota counts none, and the tick goes on with other owners' rows. A
     # request the provider refused counts when it answered for another row of the tick. What
@@ -141,14 +141,14 @@ class Settings(HerdBaseSettings):
     # least 1 (issue #1736): a cap below 1 lets no row be tried, so no requested
     # classification is ever made. Below 1 stops the service at startup.
     purpose_classify_max_attempts: int = Field(default=3, ge=1)
-    # Per-call timeout for the orchestrator's classify-purpose call. Exceeding
-    # it raises httpx.TimeoutException, which counts an attempt against the
-    # row being classified (see purpose_classify_max_attempts above) and lets
+    # Per-call timeout for the orchestrator's classify-purpose call. An answer
+    # that takes longer raises httpx.ReadTimeout, which counts an attempt against
+    # the row being classified (see purpose_classify_max_attempts above) and lets
     # the reconciler move on to the next row instead of stalling the whole
-    # queue behind one slow answer. A finite number of seconds above zero
-    # (issue #1736): 0 or less would time every call out at once, costing every
-    # row its attempts without a classification. Anything else stops the
-    # service at startup.
+    # queue behind one slow answer. A connection that takes longer asked nothing:
+    # it ends the tick and counts none. A finite number of seconds above zero
+    # (issue #1736): 0 or less would time every call out at once, so nothing would
+    # ever be classified. Anything else stops the service at startup.
     purpose_classify_timeout_seconds: UpstreamTimeoutSeconds = 30.0
 
     # Lab purpose classification (issue #646 phase 1). The taxonomy is a plain

@@ -3,7 +3,8 @@ may spend is counted whoever else writes its row (issue #2648, RES-PURPOSE-5 to
 RES-PURPOSE-7).
 
 The sweep's own step runs over rows of several owners, each refused for another of the
-reasons ai-orchestrator can give, with an outage in the middle. Then a second actor: the
+reasons ai-orchestrator can give, with an outage in the middle. Then an hour in which
+ai-orchestrator cannot be reached, which moves no column of any row. Then a second actor: the
 sweep and Classify now whose refusals arrive at the same moment, `ROUNDS` times, and another
 writer of the row between the question and the count. SQLite serializes writers, so only
 Postgres shows an attempt that two readers of one count both wrote.
@@ -13,6 +14,7 @@ reservations first (issue #2245), compared after.
 """
 
 import asyncio
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -23,8 +25,9 @@ from app.config import settings
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.services.purpose_service import classify_purpose_one
 from app.tasks.expiration import _run_purpose_classify_reconcile
+from herd_common.internal_client import call_service
 from herd_common.pg_live_suite import pg_live_target
-from sqlalchemy import delete, select, update
+from sqlalchemy import delete, select, text, update
 
 from tests._purpose_classify_answers import (
     COUNTS_AN_ATTEMPT,
@@ -146,6 +149,62 @@ async def test_every_owners_row_is_reached_past_every_refused_one(sessions):
         assert await _row(sessions, rid) == (cap, None, None)
     assert asked.count(late) == 1
     assert await _row(sessions, late) == (0, SUGGESTION_BODY, None)
+
+
+async def _whole_rows(sessions, rids: list[uuid.UUID]) -> dict[str, str]:
+    query = text("SELECT t.id::text, t::text FROM reservations t WHERE t.id = ANY(:ids)")
+    async with sessions() as s:
+        return dict((await s.execute(query, {"ids": rids})).all())
+
+
+NOT_REACHED = [
+    httpx.ConnectTimeout("no connection in time"),
+    httpx.PoolTimeout("none free in time"),
+    httpx.WriteTimeout("not sent whole in time"),
+    httpx.RemoteProtocolError("closed before the answer"),
+    httpx.Response(521, text="the server is down"),
+]
+
+
+@pytest.mark.parametrize(
+    "down", [None, *NOT_REACHED], ids=lambda d: "refused" if d is None else type(d).__name__
+)
+async def test_an_hour_without_the_orchestrator_moves_no_column_of_any_row(sessions, down):
+    """Sixty ticks over rows of several owners, at 0, 1, and 2 attempts: each asks once and
+    stops. The first tick after it classifies them all. `refused` is the real call, to a port
+    nobody listens on."""
+    rids = [await _insert(sessions, minutes=90 - n, attempts=n % 3) for n in range(9)]
+    before = await _whole_rows(sessions, rids)
+    asked: list[uuid.UUID] = []
+
+    with socket.socket() as bound_only:
+        bound_only.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{bound_only.getsockname()[1]}"
+
+        async def call(_base_url, *args, **kwargs):
+            asked.append(uuid.UUID(kwargs["json_body"]["reservation_id"]))
+            if down is None:
+                return await call_service(url, *args, **kwargs)
+            if isinstance(down, httpx.Response):
+                return down
+            raise down
+
+        with (
+            patch("app.services.purpose_service.call_service", new=call),
+            patch.object(settings, "internal_api_token", "t" * 32),
+        ):
+            for _ in range(60):
+                await _run_purpose_classify_reconcile()
+    assert asked == [rids[0]] * 60
+    assert await _whole_rows(sessions, rids) == before
+
+    async def answer(rid):
+        return httpx.Response(200, json=SUGGESTION_BODY)
+
+    with _orchestrator(answer):
+        await _run_purpose_classify_reconcile()
+    for n, rid in enumerate(rids):
+        assert await _row(sessions, rid) == (n % 3, SUGGESTION_BODY, None)
 
 
 async def test_two_refusals_at_the_same_moment_are_two_attempts(sessions):

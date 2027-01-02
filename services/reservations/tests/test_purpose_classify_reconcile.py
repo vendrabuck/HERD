@@ -377,7 +377,7 @@ async def test_reconcile_timeout_bumps_attempts_and_does_not_end_tick():
     """
     rid_first = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10))
     rid_second = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=5))
-    call = AsyncMock(side_effect=[httpx.TimeoutException("timed out"), _suggestion_response()])
+    call = AsyncMock(side_effect=[httpx.ReadTimeout("timed out"), _suggestion_response()])
     with patch("app.services.purpose_service.call_service", call):
         await _run_purpose_classify_reconcile()
 
@@ -402,7 +402,7 @@ async def test_reconcile_timeout_head_of_line_row_stops_blocking_after_cap():
     skips it without calling the orchestrator again.
     """
     rid = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=5))
-    call = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+    call = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
     with patch("app.services.purpose_service.call_service", call):
         for _ in range(settings.purpose_classify_max_attempts + 1):
             await _run_purpose_classify_reconcile()

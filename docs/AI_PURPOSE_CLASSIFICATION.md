@@ -153,15 +153,18 @@ The reconciler's outcome taxonomy, all documented in
   counted only if the provider answered for another row of it: a prompt longer
   than the context window is one row's, a setting the endpoint refuses is every
   row's, and the status is the same (RES-PURPOSE-19).
-- `transient`: 429/502/503/504 with any other `reason` or none (the
-  provider's own error or rate limit, an outage, no provider configured), or
-  any transport error OTHER than a timeout. Ends the tick; no attempt counted,
+- `transient`: a 429 or a 5xx other than 500 with any other `reason` or none (the
+  provider's own error or rate limit, an outage, no provider configured, a proxy
+  that did not get the orchestrator's answer), or a call that never reached the
+  orchestrator or lost the connection before its answer: refused, no such host,
+  `httpx.ConnectTimeout`, `httpx.PoolTimeout`, `httpx.WriteTimeout`, and every
+  other error but `httpx.ReadTimeout`. Ends the tick; no attempt counted,
   so an outage costs no row anything. An orchestrator of before issue #2648
   sends no `reason`: until it is upgraded too, a row with an unusable answer
   still ends every tick.
 - `timeout` (2026-09-05 amendment, issue #706 follow-up): the call raised
-  `httpx.TimeoutException`. Unlike the other transient outcomes, a timeout is
-  per-row evidence, not provider-wide evidence: it costs the provider up to
+  `httpx.ReadTimeout`, so the orchestrator had the whole request. Unlike the
+  transient outcomes, such a timeout is per-row evidence, not provider-wide evidence: it costs the provider up to
   `purpose_classify_timeout_seconds` trying to answer THIS row, so it
   increments `purpose_classify_attempts` and the reconciler continues to the
   next row in the same tick instead of ending it. Without this distinction,

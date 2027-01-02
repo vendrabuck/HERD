@@ -166,7 +166,7 @@ async def test_trigger_200_ok_stores_suggestion():
 @pytest.mark.asyncio
 async def test_trigger_200_timeout_bumps_attempts():
     rid = await _insert()
-    call = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+    call = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
     with patch("app.services.purpose_service.call_service", call):
         async with _client_as(ADMIN_ID) as ac:
             resp = await ac.post(f"/admin/purpose-review/{rid}/classify")

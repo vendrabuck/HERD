@@ -119,8 +119,10 @@ def stamp_purpose_classify_requested(reservation: Reservation) -> None:
 # status. With no word (an orchestrator of before issue #2648, or a gateway in front of it)
 # or one this table does not hold, the refusal is "transient": a row is not charged for what
 # is not known to be its own, at the price that a row whose own answer it was stays first in
-# the queue until the orchestrator is upgraded.
-_STATUSES_WITH_A_REASON = frozenset({429, 502, 503, 504})
+# the queue until the orchestrator is upgraded. The orchestrator itself sends no 5xx but 500,
+# 502, and 503, so any other comes from something in between that did not get its answer. A
+# 500 is not here: it is the orchestrator's own error and can be this row's at every tick.
+_STATUSES_WITH_A_REASON = frozenset({429, *range(501, 600)})
 _OUTCOME_OF_REASON = {
     PurposeRefusal.ANSWER_UNUSABLE: "unusable",
     PurposeRefusal.ANSWER_CUT: "unusable",
@@ -515,7 +517,9 @@ async def _ask_for_suggestion(reservation_id: uuid.UUID, payload: dict) -> tuple
             timeout=settings.purpose_classify_timeout_seconds,
             auth=InternalTokenAuth(token=settings.internal_api_token),
         )
-    except httpx.TimeoutException:
+    except httpx.ReadTimeout:
+        # The one timeout that says the orchestrator had the whole request. In the others (no
+        # connection made, none free, the request not sent whole) nothing was asked.
         logger.warning(
             "Purpose classify reconcile: call to the orchestrator timed out for "
             "%s after %s seconds; a timeout is per-row evidence, not a "
@@ -533,8 +537,8 @@ async def _ask_for_suggestion(reservation_id: uuid.UUID, payload: dict) -> tuple
     except Exception as exc:
         logger.warning(
             "Purpose classify reconcile: call to the orchestrator failed for %s "
-            "(a transport error, not a timeout); treating this as transient for "
-            "this tick, no attempt counted",
+            "(not reached, or the connection was lost before its answer); treating "
+            "this as transient for this tick, no attempt counted",
             reservation_id,
             exc_info=traceback_for(exc),
             extra={
@@ -609,7 +613,8 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
       WARNING (not the feature_off case's INFO) since it is a configuration
       problem an operator needs to see and fix.
     - "timeout" (2026-09-05 amendment, issue #706 follow-up): the call raised
-      httpx.TimeoutException. A timeout is per-row evidence, not
+      httpx.ReadTimeout: the orchestrator had the request and did not answer in
+      time. That is per-row evidence, not
       provider-wide evidence: it costs the provider up to
       purpose_classify_timeout_seconds trying to answer THIS row, so it
       counts against the row's own attempt cap (purpose_classify_attempts is
@@ -632,13 +637,16 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
       the row waits, and the sweep goes on with the rows of other owners.
     - "request_refused" (issue #2648): the provider refused the request itself. This counts
       no attempt: whose refusal it was, the sweep's tick decides (settle_refused_requests).
-    - "transient" (issue #706): the orchestrator answered 429, 502, 503, or
-      504 with any other `reason` or none (the provider's own error or rate limit, an
-      outage, no provider configured), or the call raised a transport
-      error OTHER than a timeout (e.g. httpx.ConnectError). The row is left
+    - "transient" (issue #706): the orchestrator answered 429 or a 5xx other than 500
+      with any other `reason` or none (the provider's own error or rate limit, an
+      outage, no provider configured, something in between that did not reach it), or
+      the call raised anything but httpx.ReadTimeout: no connection (refused, no such
+      host, httpx.ConnectTimeout), none free (httpx.PoolTimeout), a request not sent
+      whole (httpx.WriteTimeout), or a connection lost before the answer, where it
+      cannot be known whether the request arrived. The row is left
       untouched and no attempt is counted: a sustained transient condition
       would otherwise burn a row's whole attempt cap before it ever gets a
-      real classification try.
+      real classification try, and a tick ended too early costs one interval.
     - "failed": any other non-200 status, or a 200 whose body is not a usable
       suggestion (issue #1543, and #1577 for the depth): one that does not parse
       (not JSON, not UTF-8, or nested past the decoder's recursion limit), or that

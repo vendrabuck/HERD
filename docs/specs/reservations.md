@@ -2228,26 +2228,32 @@ routes in section 5; background work `purpose_classify_loop` every
   Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_skips_rows_at_attempt_cap`, `test_reconcile_respects_batch_size`, `test_reconcile_oldest_requested_first`, `test_reconcile_ignores_rows_not_yet_requested`, `test_reconcile_batch_is_filled_only_by_eligible_rows`, `test_a_row_whose_category_a_person_set_is_still_classified`, `test_an_owner_over_the_quota_waits_and_nobody_waits_for_them`, `test_more_owners_over_the_quota_than_a_tick_takes_rows_stop_nobody`)
 - **RES-PURPOSE-6.** When nothing could be asked, the tick ends and no row has an attempt
   counted, however long that lasts: a feature-off answer (403 with the disabled marker, or
-  404), a 403 without the marker, a transport error other than a timeout, and a 429, 502,
-  503, or 504 whose `reason` (AI-PURPOSE-14) is `not_configured`, `provider_unreachable`, or
-  `provider_error`, or is missing or no word of the set. So while an ai-orchestrator
-  of before issue #2648 runs beside this service, a row whose own answer is a 502 still
+  404), a 403 without the marker, a call that ended with no answer for any cause but the
+  read timeout of RES-PURPOSE-7, and a 429 or a 5xx other than 500 whose `reason`
+  (AI-PURPOSE-14) is `not_configured`, `provider_unreachable`, or `provider_error`, or is
+  missing or no word of the set. The calls with no answer are those that never reached
+  ai-orchestrator (a refused connection, a name that does not resolve, a connect timeout, no
+  pooled connection free in time, a request not sent whole in time) and those whose answer was
+  lost on the way, where nothing says whether the row had a part in it: an attempt counted
+  wrongly is lost for good, a tick ended wrongly costs one interval. So while an
+  ai-orchestrator of before issue #2648 runs beside this service, a row whose own answer is a 502 still
   ends every tick, as it did; no row loses an attempt to it. A 403 whose body does
   not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit)
   carries no marker (issue #1577). A refusal of the request itself
   (`request_refused`) does not end the tick, and a tick in which the provider refused every
   request it was sent has no attempt counted either (RES-PURPOSE-19). \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`); `services/reservations/app/services/purpose_service.py` (`PURPOSE_CLASSIFY_ROW_OUTCOMES`, `_OUTCOME_OF_REASON`, `_refusal_reason`, `_outcome_of_refusal`, `classify_purpose_one`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_403_structured_marker_ends_tick_without_touching_any_row`, `test_reconcile_transient_status_ends_tick_without_bump`, `test_reconcile_403_bad_token_is_not_feature_off`, `test_reconcile_transport_error_ends_tick_without_bump`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_an_hour_of_outage_costs_no_row_an_attempt`, `test_an_outage_that_begins_after_a_refused_row_costs_only_that_row`, `test_every_word_of_the_orchestrator_has_its_row`)
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`); `services/reservations/app/services/purpose_service.py` (`PURPOSE_CLASSIFY_ROW_OUTCOMES`, `_STATUSES_WITH_A_REASON`, `_OUTCOME_OF_REASON`, `_refusal_reason`, `_outcome_of_refusal`, `_ask_for_suggestion`, `classify_purpose_one`) \
+  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_403_structured_marker_ends_tick_without_touching_any_row`, `test_reconcile_transient_status_ends_tick_without_bump`, `test_reconcile_403_bad_token_is_not_feature_off`, `test_reconcile_transport_error_ends_tick_without_bump`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_an_hour_of_outage_costs_no_row_an_attempt`, `test_an_outage_that_begins_after_a_refused_row_costs_only_that_row`, `test_every_word_of_the_orchestrator_has_its_row`); `services/reservations/tests/test_purpose_classify_sweep_live_pg.py` (`test_an_hour_without_the_orchestrator_moves_no_column_of_any_row`)
 - **RES-PURPOSE-7.** One row never stands in the way of the rows behind it (issue #2648).
-  A timeout, a 429, 502, 503, or 504 whose `reason` (AI-PURPOSE-14) is `answer_unusable`,
-  `answer_cut`, or `model_timeout`, any other non-200, or a 200 whose body is not a usable
-  suggestion counts one attempt on that row, stores nothing, and the tick continues to
+  A request that was sent whole and had no answer within `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`
+  (`httpx.ReadTimeout`), a 429 or a 5xx other than 500 whose `reason` (AI-PURPOSE-14) is
+  `answer_unusable`, `answer_cut`, or `model_timeout`, any other non-200 (a 500 included), or
+  a 200 whose body is not a usable suggestion counts one attempt on that row, stores nothing, and the tick continues to
   the next row. A refusal whose `reason` is `owner_quota` counts none: it comes before any
   model is asked, spends nothing, and ends with the day (issue #706), so the owner's rows
   wait with their attempts as they are, however long it lasts, and the tick continues with
   the rows of other owners. So the sweep asks for one row at most `PURPOSE_CLASSIFY_MAX_ATTEMPTS` times
-  in which the model answered, each of at most two answered model requests (four where
+  in which the model answered and the reply arrived here, each of at most two answered model requests (four where
   the endpoint refuses a forced tool choice, AI-PROV-21), until a backfill gives it its
   attempts back. The count is
   made in the database, so two that end at the same moment are two. A refusal is logged as
@@ -2383,7 +2389,9 @@ routes in section 5; background work `purpose_classify_loop` every
   prompt longer than the context window is the row's, a parameter or a model name that the
   endpoint refuses with a 400, or an account it does not serve, is every row's. The tick goes
   on, and what the provider did with the other rows of the tick decides when it ends. Where it
-  answered for another row, usably or not, each refused row has one attempt counted. Where it
+  answered for another row, usably or not, each refused row has one attempt counted. So an
+  endpoint that begins to refuse everything in the middle of a tick costs the rows after that
+  moment one attempt, and the ticks after it cost none. Where it
   answered for none, no attempt is counted, however long that lasts; and when the tick had no
   place left, the refused rows get the present time as their `purpose_classify_requested_at`,
   which puts them behind every waiting row, so that as many of them as a tick takes never
