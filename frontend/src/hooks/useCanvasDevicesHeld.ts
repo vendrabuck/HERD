@@ -2,7 +2,8 @@ import { useMemo, useRef } from "react";
 import { useQueryClient } from "@tanstack/react-query";
 import type { Node } from "@xyflow/react";
 import { fetchForkVersion, forkVersionKey } from "@/api/reservations";
-import { isDeviceShapedNode } from "@/lib/canvasNodes";
+import { isDeviceShapedNode, isInstanceDevice, isInstanceNode } from "@/lib/canvasNodes";
+import type { Device } from "@/types/device.types";
 import type {
   ForkVersionDetail,
   ForkVersionSummary,
@@ -16,13 +17,13 @@ type CanvasNodes = Node<CanvasNodeData>[];
 // A canvas stored through the API may spell a device id in capitals.
 const same = (deviceId: string) => deviceId.toLowerCase();
 
-const deviceIdsIn = (nodes: CanvasNodes): string[] =>
+const deviceIdsOf = (nodes: CanvasNodes): string[] =>
   nodes
     .filter(isDeviceShapedNode)
     .map((n) => (n.data as DeviceNodeData).device.id as unknown)
     .filter((id): id is string => typeof id === "string");
 
-type Booked = Pick<Reservation, "device_ids" | "device_added_at">;
+type Booked = Pick<Reservation, "device_ids" | "device_added_at" | "dynamic_requests">;
 
 /** Whether the device was on the reservation when the version was saved. Not when either
  * time is unknown. */
@@ -35,8 +36,9 @@ type OpenedFork = Pick<ReservationFork, "canvas_data" | "versions" | "draft_rest
 /**
  * Which booked devices a live-edit Commit takes off the reservation (TOPO-UIFORK-17,
  * issue #2320): only those the person took off the canvas. A booked device the canvas
- * never held (a dynamic instance, one added with Edit Resources) is not one of them, and
- * neither is one of which that cannot be told.
+ * never held (one added with Edit Resources) is not one of them, and neither is one of
+ * which that cannot be told. Never a dynamic instance, whatever became of its node: to take
+ * one off destroys it, which only Edit Resources does (TOPO-INST-4, issue #2652).
  *
  * `held` is every device the fork's canvas held when this page opened it or last
  * committed it, and `restored` every device of the version last restored onto it. One of
@@ -52,8 +54,14 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
   const heldRef = useRef(new Set<string>());
   const restoredRef = useRef(new Set<string>());
   const savedRef = useRef<ForkVersionSummary | null>(null);
+  // Every dynamic instance a canvas of this page drew, known whatever inventory answers.
+  const instancesRef = useRef(new Set<string>());
 
   return useMemo(() => {
+    const deviceIdsIn = (nodes: CanvasNodes): string[] => {
+      deviceIdsOf(nodes.filter(isInstanceNode)).forEach((id) => instancesRef.current.add(same(id)));
+      return deviceIdsOf(nodes);
+    };
     const readVersion = async (of: string, versionId: string) =>
       queryClient.getQueryData<ForkVersionDetail>(forkVersionKey(of, versionId)) ??
       (await fetchForkVersion(of, versionId));
@@ -105,12 +113,14 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
       },
       /** The booked devices the person took off the canvas that now draws `drawn`. Reads
        * the version only for a device it could decide, then the reservation again with
-       * `readAgain`, since one may have left and joined again since the page read it.
-       * Rejects when either cannot be read. */
+       * `readAgain`, since one may have left and joined again since the page read it; and
+       * what it found in inventory, with `readDevices`, when the reservation booked dynamic
+       * instances. Rejects when any of them cannot be read. */
       async takenOff(
         reservation: Booked,
         drawn: readonly string[],
         readAgain: () => Promise<Booked>,
+        readDevices: (ids: string[]) => Promise<Device[]>,
       ): Promise<string[]> {
         const onCanvas = new Set(drawn.map(same));
         const undrawn = reservation.device_ids.filter((id) => !onCanvas.has(same(id)));
@@ -131,7 +141,15 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
             );
           }
         }
-        return undrawn.filter((id) => isHeld(id) || takenOffBefore.includes(id));
+        const leaving = undrawn.filter((id) => isHeld(id) || takenOffBefore.includes(id));
+        if (leaving.length === 0 || !reservation.dynamic_requests?.length) return leaving;
+        // One that inventory leaves out may be an instance: it does not answer an account for
+        // those while it cannot ask who holds them. So only one it names as another kind goes.
+        const read = new Map((await readDevices(leaving)).map((d) => [same(d.id), d]));
+        return leaving.filter((id) => {
+          const device = read.get(same(id));
+          return device && !isInstanceDevice(device) && !instancesRef.current.has(same(id));
+        });
       },
     };
   }, [queryClient, reservationId]);

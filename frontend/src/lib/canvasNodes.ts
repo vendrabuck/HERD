@@ -117,6 +117,21 @@ export function holdsProposedDevice(canvas: Partial<CanvasData> | null | undefin
   return (canvas?.nodes ?? []).some((n) => n.data?.isProposal && isDeviceShapedNode(n));
 }
 
+/**
+ * A device one of a reservation's dynamic requests made (ADR 0004). Inventory answers the
+ * request it came from; a node read from a stored canvas has only the connection type,
+ * which no other kind of device has.
+ */
+export function isInstanceDevice(
+  device: Partial<Pick<Device, "request_id" | "connection_type">> | null | undefined,
+): boolean {
+  return !!device?.request_id || device?.connection_type === "Hypervisor";
+}
+
+export function isInstanceNode(node: Node<CanvasNodeData>): boolean {
+  return isDeviceNode(node) && isInstanceDevice((node.data as DeviceNodeData).device);
+}
+
 // The devices a canvas holds, each id once, in node order.
 export function canvasDeviceIds(nodes: Node<CanvasNodeData>[]): string[] {
   return [...new Set(nodes.filter(isDeviceNode).map((n) => (n.data as DeviceNodeData).device.id))];

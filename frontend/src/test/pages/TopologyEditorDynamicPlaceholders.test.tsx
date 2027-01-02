@@ -243,7 +243,7 @@ describe("TopologyEditorPage dynamic placeholders", () => {
     ) => boolean;
     expect(isValidConnection(connection)).toBe(false);
     expect(toastError).toHaveBeenCalledWith(
-      "Dynamic placeholders have no ports until the reservation activates",
+      "Dynamic placeholders have no ports, so no line can be drawn to one",
       { id: "dynamic-placeholder" },
     );
 

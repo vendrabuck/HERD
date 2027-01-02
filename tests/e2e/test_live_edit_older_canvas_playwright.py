@@ -1,25 +1,26 @@
 """Playwright e2e: a dynamic instance another tab committed outlives an older canvas
 (issue #2320, TOPO-UIFORK-17).
 
-Tab 1 opens live edit on a canvas of two devices. Tab 2 then commits a version that also
-draws the reservation's dynamic instance. After that the stored draft becomes a copy of
-the older canvas again, in one of the ways below, the page is loaded again, and Commit is
-pressed with nothing changed. Nobody took the instance off the canvas, so the Commit sends
-the fork save and no PATCH, and the instance is still booked. A PATCH that left it out
-would destroy it, and a reservation cannot ask for another one (DYN-REQ-3).
+Tab 1 opens live edit on a canvas of two devices and the reservation's dynamic instance,
+which the fork draws by itself (TOPO-INST-1). Tab 2 then commits a version with the instance
+in a place of its own. After that the stored draft becomes a copy of an older canvas, in one
+of the ways below, the page is loaded again and still draws the instance, and Commit is
+pressed with nothing changed. The Commit sends the fork save and no PATCH, and the instance
+is still booked. A PATCH that left it out would destroy it, and a reservation cannot ask for
+another one (DYN-REQ-3).
 
 - `restored`: tab 1, opened before that Commit, restores version 1.
 - `edited, then restored`: tab 1 first stores an edit of its older canvas.
 - `restored, then edited in a later visit`: the restored draft is edited before the Commit.
-- `stored by a page of an older release`: a draft that names no version, sent as that page
-  sends it, and `the same, then edited in a later visit`.
+- `stored by a page of an older release`: a draft that names no version and lacks the
+  instance, sent as that page sends it, and `the same, then edited in a later visit`.
 
 The last step is the other direction on the same reservation: version 2 is restored, a
 device it draws is deleted, and the Commit takes that device off and keeps the instance.
 
 Self-seeds through the API: the two devices of `editor_lab.Lab`, and a dynamic template on
 the hardware-free `drivers/mock_hypervisor` recipe. The instance is put on tab 2's canvas
-through the stored draft, since the Equipment panel offers no device that is booked.
+through the stored draft, in the place the test gives it.
 """
 
 from __future__ import annotations
@@ -123,9 +124,10 @@ def _restore(page, number: int) -> None:
 
 
 def _edit(page) -> dict:
-    """Move device A and wait until the draft is stored; the canvas that was sent."""
+    """Move device B, the middle one, which no panel covers, and wait until the draft is
+    stored; the canvas that was sent."""
     with page.expect_response(_is_draft_put, timeout=WAIT_MS) as stored:
-        _move_node(page, "n-a", 60, 60)
+        _move_node(page, "n-b", 0, 60)
     assert stored.value.status == 200, stored.value.text()
     return stored.value.request.post_data_json["canvas_data"]
 
@@ -199,7 +201,7 @@ def test_an_instance_committed_in_another_tab_stays_when_an_older_canvas_is_comm
         draft_path = f"/reservations/{rid}/fork/canvas"
         nodes = page.locator(".react-flow__node")
 
-        _open(page, url, 2)
+        _open(page, url, 3)
         with pw_tracked_page(page.context) as other:
             newer = {**older, "nodes": [*older["nodes"], _instance_node(instance)]}
             api.call("PUT", draft_path, json={"canvas_data": newer})
@@ -211,13 +213,13 @@ def test_an_instance_committed_in_another_tab_stays_when_an_older_canvas_is_comm
         else:
             if way.startswith("edited"):
                 assert _edit(page)["draftOfVersion"] == 1
-                _open(page, url, 2)
+                _open(page, url, 3)
             _restore(page, 1)
-        _open(page, url, 2)
+        _open(page, url, 3)
         if way.endswith("a later visit"):
-            # A restored draft is a copy of version 1; the other lacks what version 2 draws.
-            assert _edit(page)["draftOfVersion"] == (1 if way.startswith("restored") else 0)
-            _open(page, url, 2)
+            # A restored draft is a copy of version 1; the other has every device of version 2.
+            assert _edit(page)["draftOfVersion"] == (1 if way.startswith("restored") else 2)
+            _open(page, url, 3)
 
         version, patches = _commit(page, rid)
         assert (version, patches) == (3, [])

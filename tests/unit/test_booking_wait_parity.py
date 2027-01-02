@@ -24,7 +24,7 @@ tables below say:
 - `CALLS`: how often each definition on the way from the route to a request names the next one,
   itself and a function written inside it included;
 - a loop or a comprehension round a request, or round a step of that way, stands only in
-  `LOOPS`, `AT_ONCE`, and `IN_ONE_LIMIT`, whose rounds together have the timeout of one
+  `LOOPS`, `AT_ONCE`, and `SENDS_AGAIN`, whose rounds together have the timeout of one
   request: the function that starts them awaits them once, as a step of an `asyncio.timeout`
   of it, and names no `reschedule`. In `AT_ONCE`, where the round only starts the requests,
   nothing is awaited but the request and one `gather`, neither of them in a round, and
@@ -142,7 +142,10 @@ CALLS = {
     "release_owed_devices": {"_judge_owed_devices": 1, "write_device_statuses": 1},
     "_judge_owed_devices": {"_fetch_devices_best_effort": 1},
     "_create_reservation_fork_best_effort": {"_create_reservation_fork": 1, "_one_try": 1},
-    "_create_reservation_fork": {"send": 1},
+    "_create_reservation_fork": {"_send_fork_create": 1, "post": 2},
+    # Under the one limit of the create: the devices of a booking with dynamic requests, read
+    # at once, and then the copy itself.
+    "_send_fork_create": {"_fetch_devices_best_effort": 1, "send": 1},
     "_exclusive_read_with_token": {"judged_devices_or_all_exclusive": 1, "read": 1},
     "judged_devices_or_all_exclusive": {"_fetch_devices": 1, "_judged_as_system": 1},
     "_judged_as_system": {"_fetch_devices_best_effort": 1},
@@ -154,7 +157,9 @@ CALLS = {
 LOOPS = {"_validate_dynamic_requests", "_fetch_dynamic_templates", "_update_device_statuses"}
 # Sends the copy of the topology again for a newer device set, and who holds all of it to the
 # committer's constant for one request.
-IN_ONE_LIMIT = {"for_device_set": "_create_reservation_fork"}
+IN_ONE_LIMIT = {"_send_fork_create": "_create_reservation_fork"}
+# What sends a call again, and the one function on the way that calls it.
+SENDS_AGAIN = {"for_device_set": "_send_fork_create"}
 # One request for each device, all started together.
 AT_ONCE = {"_fetch_devices_best_effort"}
 # What gives a client a pool of its own; None is `**` and a name that cannot be read here.
@@ -425,7 +430,7 @@ def _judge_repeats(definitions: Definitions) -> None:
             found["loop"].add(name)
         if name in way - {ROUTE} and any(getattr(n, "decorator_list", None) for n in nodes):
             found["are decorated"].add(name)
-    loops = LOOPS | AT_ONCE | set(IN_ONE_LIMIT)
+    loops = LOOPS | AT_ONCE | set(SENDS_AGAIN)
     expected = {"retry": RETRIED, "sleep": set(), "loop": loops, "are decorated": set()}
     for what, names in expected.items():
         assert found[what] == names, _told(f"{sorted(found[what])} {what}, not {sorted(names)}")
@@ -475,6 +480,9 @@ def _judge_one_limit(definitions: Definitions) -> None:
         )
         callers = {n for n, nodes in _reached(definitions).items() if repeats in _uses(nodes)}
         assert callers == {name}, _told(f"{sorted(callers)} call {repeats}, and not {name} alone")
+    for repeats, name in SENDS_AGAIN.items():
+        callers = {n for n, nodes in _reached(definitions).items() if repeats in _uses(nodes)}
+        assert callers == {name}, _told(f"{sorted(callers)} call {repeats}, and not {name} alone")
 
 
 JUDGES = (
@@ -521,7 +529,7 @@ def _with_the_copy_sent_by(limit: str, inside: str, after: str = "") -> Definiti
     [entered] = [
         n
         for n in ast.walk(changed)
-        if isinstance(n, ast.AsyncWith) and "for_device_set" in _used(n)
+        if isinstance(n, ast.AsyncWith) and "_send_fork_create" in _used(n)
     ]
     code = f"async def _():\n    async with {limit}:\n        {inside}"
     [written] = ast.parse(code).body[0].body
@@ -531,7 +539,7 @@ def _with_the_copy_sent_by(limit: str, inside: str, after: str = "") -> Definiti
     return definitions
 
 
-COPY = "for_device_set(reservation_id, send)"
+COPY = "_send_fork_create(reservation_id, post)"
 LIMIT = "_FORK_CREATE_TIMEOUT_SECONDS"
 
 

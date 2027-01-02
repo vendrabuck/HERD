@@ -101,6 +101,8 @@ export const appRouteElements = (
       <Route path="/topology" element={<TopologyPage />} />
       <Route path="/topology-templates" element={<TopologyTemplatesPage />} />
       <Route path="/topology/:id" element={<TopologyEditorPage />} />
+      {/* The fork of a reservation that names no topology (`forkEditorPath`). */}
+      <Route path="/topology/reservation" element={<TopologyEditorPage />} />
       <Route path="/reservations/calendar" element={<ReservationCalendarPage />} />
       <Route path="/reservations" element={<ReservationsPage />} />
       <Route path="/settings" element={<SettingsPage />} />
