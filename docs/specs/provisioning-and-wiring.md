@@ -916,10 +916,10 @@ under the allocation's row lock (WIRE-VLAN-4). The writes of `defined_switch_ids
   on L2 and L3, because the refusal says nothing of the numbers left, and the redelivery,
   seconds later, most often applies the whole save. The same
   number may be used in two components that share no cable. Fabric lookups are
-  memoized per pass, so one allocation costs one lookup per switch being allocated for
-  plus one per distinct anchor switch of the other live allocations and of the
-  `RELEASED` allocations such a row names, and per distinct switch of those rows, which is
-  normally one its allocation lists. The rows
+  memoized per pass, and one answer stands for every device it names, so one allocation costs at most
+  one lookup per component that holds a switch being allocated for, an anchor switch of a live
+  allocation, of a held one, or of a `RELEASED` one such a row names, or the switch of such a row.
+  With a cabling that does not name the devices it is at most one per such switch. The rows
   are one read, which looks at every `ACTIVE`, owed, and pending row: they come from a partial index of
   the rows that are not `RELEASED` while such rows are the smaller part of the table, and the
   planner picks the join to their allocations, which can be a scan of `vlan_assignments`. It
@@ -2246,32 +2246,41 @@ WIRE-VLAN-4.
   never read as free in between. The pass renews it, under the row's lock, right before each
   delete (`keep_number_held`), and drives the delete only when its own hold stood without a break
   until the renewal was committed: then the answer to the question of WIRE-VLAN-11, asked after the
-  release, still stands. An undo (WIRE-VLAN-8) finds an allocation that is released already, whose
-  number may be free, so it takes the hold under the allocation lock of WIRE-VLAN-2 before it asks
-  that question: an assignment that read the number as free is committed by then, and is found. \
+  release, still stands. After the login it looks at the hold once more, and drives the delete only
+  when what is left of it is longer than the call's worst case (`NumberHold.outlasts_one_call`). The
+  pass knows its hold by the release's own time (`NumberHold.of_the_release`), not by the time it
+  finds on the row, which an undo may have written since. An undo (WIRE-VLAN-8) finds an allocation
+  that is released already, whose number may be free, so it takes the hold under the allocation lock
+  of WIRE-VLAN-2 before it asks that question: an assignment that read the number as free is
+  committed by then, and is found. \
   The other path by which a number comes to a switch is a create: an `ACTIVE` allocation of the
   number whose definition scope gains the switch. Its `create_vlan` is not started while the delete
   is under way there. The scope is committed before the hold is read, and the hold before the
   question is asked, so either the create waits or the delete does not run. A create that waits is a
   define failure with attempts 0 and the reason `create_vlan failed: the VLAN is being deleted from
-  the switch; waiting for the delete`, tried again by the next tick (WIRE-VLAN-9). \
+  the switch; waiting for the delete`. Where the switch has a port to join, the next tick tries it
+  again (WIRE-VLAN-9); on a switch the allocation only passes through there is no row to retry, and
+  the next save creates the VLAN (WIRE-VLAN-10). \
   What ends the hold: the pass itself, in the write that trims the lists (`settle_deletes`), once
   its deletes are over, whether they succeeded, failed on a login or a call, were stopped by an
   inventory read, found the switch gone, or were skipped because the number is in use or cabling did
   not answer. A pass that was cut off, or that raised, leaves it to end with its time, 5 minutes at the
   defaults from the release or the last renewal; the VLAN then stays listed (WIRE-VLAN-12). A pass
-  that comes to a delete after its hold's time drives no more of them, logs each, and leaves those
-  switches listed. When an undo meets the live hold of the pass that released the allocation, neither
+  that comes to a delete after its hold's time drives no more of them, and one that has too little of
+  it left after a login logs out without that delete and renews the hold for the next one. Each
+  delete that is not driven is logged, and its switch stays listed. When an undo meets the live hold of the pass that released the allocation, neither
   ends it, since the other may still be deleting, and it ends with its time. \
   A release pass holds one number at a time, whatever the number of allocations it was given. So at
-  most one number waits for each pass that runs, and one for each pass that was cut off in the last
-  5 minutes. A save or a retry that finds no other number free is refused with the ordinary reason
-  (WIRE-VLAN-3), and the tick assigns the number once it is free. \
-  The cost: no statement for a save that removes no last port, and one for each delete. The picker
+  most one number waits for each pass that runs, and one for each pass that, in the last 5 minutes
+  at the defaults, was cut off, raised, or shared its hold with an undo. A save or a retry that finds
+  no other number free is refused with the ordinary reason (WIRE-VLAN-3), and the tick assigns the
+  number once it is free. \
+  The cost: no statement for a save that removes no last port, one for each delete of a release, and
+  three for an undo. The picker
   reads the held allocations in its read of the `ACTIVE` ones, through a partial index. Execution
   migration 0039 adds the column, empty. \
-  Enforced in: `services/execution/app/services/vlan_service.py` (`release_allocation_if_orphaned`, `number_held`, `NumberHold`, `hold_released_number`, `keep_number_held`, `settle_deletes`, `_reachable_active`); `services/execution/app/services/wiring_step.py` (`start_vlan_create`, `create_refusal`, `start_vlan_delete`, `why_not_started`, `CREATE_WAITS_FOR_A_DELETE`, `DELETE_WITHOUT_A_HOLD`); `services/execution/app/services/nats_consumer.py` (`_delete_freed_vlan`, `_undo_unrecorded_definition`, `_undo_definition`); `services/execution/app/models/vlan_assignment.py` (`number_held_until`) \
-  Pinned by: `services/execution/tests/test_a_released_number_waits_for_its_delete.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_an_undo_that_is_given_up_ends_its_hold`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_a_release_with_no_vlan_to_delete_holds_nothing`, `test_a_pass_slower_than_its_hold_deletes_nothing_more`, `test_each_delete_renews_the_hold`, `test_a_create_waits_for_the_delete_of_its_number`, `test_a_join_whose_create_waits_is_driven_by_a_later_tick`, `test_a_save_gets_the_last_number_once_its_delete_is_over`, `test_a_pass_holds_one_number_at_a_time`, `test_a_hold_that_met_no_other_ends_with_its_pass`, `test_a_hold_two_passes_share_ends_with_its_time`, `test_a_hold_is_later_than_another_pass_s_of_the_same_instant`, `test_an_undo_beside_the_deletes_of_the_release_shares_the_hold`, `test_a_delete_is_started_only_under_an_unbroken_hold`, `test_a_delete_is_not_started_when_the_hold_ends_before_the_renewal`, `test_no_hold_is_taken_on_an_allocation_that_is_not_released`, `test_the_reservation_s_own_number_is_assigned_again_after_its_delete`, `test_one_function_assigns_a_number_and_it_asks_what_is_counted`, `test_one_function_starts_each_change_of_a_definition`, `test_one_function_marks_an_allocation_released`); `services/execution/tests/test_a_released_number_waits_for_its_delete_live_pg.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_an_undo_s_hold_waits_for_an_assignment_under_way`, `test_a_release_agrees_with_the_switch_at_rest_whatever_runs_beside_it`, `test_the_picker_reads_the_held_rows_and_not_the_history`, `test_the_migration_adds_the_hold_to_rows_that_are_there`); `tests/integration/test_l2_reconcile.py` (`test_a_released_number_is_assigned_again_after_its_delete`)
+  Enforced in: `services/execution/app/services/vlan_service.py` (`release_allocation_if_orphaned`, `number_held`, `NumberHold`, `hold_released_number`, `keep_number_held`, `settle_deletes`, `_reachable_active`); `services/execution/app/services/wiring_step.py` (`start_vlan_create`, `create_refusal`, `start_vlan_delete`, `why_not_started`, `CREATE_WAITS_FOR_A_DELETE`, `DELETE_WITHOUT_A_HOLD`); `services/execution/app/services/nats_consumer.py` (`_delete_freed_vlan`, `_run_vlan_definition_op`, `_undo_unrecorded_definition`, `_undo_definition`); `services/execution/app/models/vlan_assignment.py` (`number_held_until`) \
+  Pinned by: `services/execution/tests/test_a_released_number_waits_for_its_delete.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_an_undo_that_is_given_up_ends_its_hold`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_a_release_with_no_vlan_to_delete_holds_nothing`, `test_a_pass_slower_than_its_hold_deletes_nothing_more`, `test_a_delete_is_driven_only_when_its_hold_outlasts_it`, `test_each_delete_renews_the_hold`, `test_a_create_waits_for_the_delete_of_its_number`, `test_a_join_whose_create_waits_is_driven_by_a_later_tick`, `test_a_save_gets_the_last_number_once_its_delete_is_over`, `test_a_pass_holds_one_number_at_a_time`, `test_a_hold_that_met_no_other_ends_with_its_pass`, `test_a_hold_two_passes_share_ends_with_its_time`, `test_a_hold_is_later_than_another_pass_s_of_the_same_instant`, `test_an_undo_beside_the_deletes_of_the_release_shares_the_hold`, `test_an_undo_that_deletes_before_the_release_pass_reads_the_row_shares_the_hold`, `test_a_delete_is_started_only_under_an_unbroken_hold`, `test_a_delete_is_not_started_when_the_hold_ends_before_the_renewal`, `test_no_hold_is_taken_on_an_allocation_that_is_not_released`, `test_the_reservation_s_own_number_is_assigned_again_after_its_delete`, `test_one_function_assigns_a_number_and_it_asks_what_is_counted`, `test_one_function_starts_each_change_of_a_definition`, `test_one_function_marks_an_allocation_released`); `services/execution/tests/test_a_released_number_waits_for_its_delete_live_pg.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_an_undo_s_hold_waits_for_an_assignment_under_way`, `test_a_release_agrees_with_the_switch_at_rest_whatever_runs_beside_it`, `test_the_picker_reads_the_held_rows_and_not_the_history`, `test_the_migration_adds_the_hold_to_rows_that_are_there`); `tests/integration/test_l2_reconcile.py` (`test_a_released_number_is_assigned_again_after_its_delete`)
 
 **Out of scope.** How cabling computes a fabric (`topology.md`).
 
@@ -4941,8 +4950,10 @@ driver call or request is added, and no answer changes.
 - A released number is held for a delete by a time (WIRE-VLAN-14), on the clock of the host that
   runs the pass, as the row claims are: a second execution host whose clock is ahead by minutes reads
   the hold as over that much sooner. An execution replica on code from before migration 0039 neither
-  sets a hold nor counts one, so every replica is upgraded before the rule holds. Recorded in the
-  docstring of `NumberHold`.
+  sets a hold nor counts one, so every replica is upgraded before the rule holds. Both are recorded in
+  the docstring of `NumberHold`. A process that is suspended between its last look at the hold and the
+  delete, for longer than what is left of it, still sends the delete; and a switch may carry out a
+  delete whose call has timed out after the hold has ended.
 - A release whose supersession cannot be judged (cabling unreachable while another
   allocation holds the number) leaves the VLAN defined on its switches (WIRE-VLAN-11);
   nothing re-drives that delete. Recorded in issue #1065 and the docstring of

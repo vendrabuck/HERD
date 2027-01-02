@@ -25,8 +25,7 @@ async def get_fabric_internal(
     """Return the fabric (connected component) a device belongs to.
 
     `device_ids` names every member, so a caller that asks about several devices of one
-    component can judge them all by this one answer: the id is derived from the whole member
-    set, and two answers read at different moments can differ for devices that stay connected.
+    component judges them all by this one answer, as of one moment.
 
     Internal service-to-service endpoint, guarded by token.
     """

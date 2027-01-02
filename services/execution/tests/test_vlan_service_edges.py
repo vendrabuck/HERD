@@ -94,8 +94,7 @@ async def test_fetch_fabric_id_success(monkeypatch):
 
 
 async def test_one_answer_stands_for_every_member_it_names():
-    """A cable made or removed elsewhere in the component changes its id between two lookups.
-    Two switches that stay joined are judged by one answer, and the id a switch was looked up
+    """A switch that an answer names is not looked up again, and the id a switch was looked up
     with is never replaced by a later one."""
     other, apart = str(uuid.uuid4()), str(uuid.uuid4())
     asked: list[str] = []
@@ -114,8 +113,8 @@ async def test_one_answer_stands_for_every_member_it_names():
 
 
 async def test_a_number_held_on_a_joined_switch_is_found_by_one_answer(db):
-    """The allocation is on the other switch of the component, whose id was another one when it
-    was made, and every lookup answers a new id: its number is still counted."""
+    """An allocation on another switch of the component keeps its number counted with one
+    lookup, whatever id it was stored with."""
     other = str(uuid.uuid4())
     db.add(
         VlanAssignment(
