@@ -253,12 +253,13 @@ def _refuse_a_row_past_the_header(text: str) -> None:
             raise CsvRowTooLong(row.line)
 
 
-def _refuse_misread_rows(text: str, header: Iterable[str], rows: list[dict]) -> None:
+def _refuse_misread_rows(text: str, rows: list[dict]) -> None:
     """Refuse what the csv module takes and reads as something else than the file says. Each
-    check reads the text once more, and only when the rows show that it may be needed."""
+    check reads the text once more, and only when it may be needed. ``rows`` lacks the cells
+    under a header name that stands twice, so the cells are read from the text."""
     if _SPACE_AND_MARK.search(text):
-        cells = itertools.chain(header, itertools.chain.from_iterable(map(dict.values, rows)))
-        if any(type(cell) is str and _space_then_mark(cell) for cell in cells):
+        cells = itertools.chain.from_iterable(row.cells for row in _rows_of(text, ","))
+        if any(map(_space_then_mark, cells)):
             _refuse_a_space_before_a_mark(_rows_of(text, ","), text, ",")
     if _LONE_RETURN.search(text):
         _refuse_a_broken_row(text)
@@ -275,7 +276,7 @@ def _read_dicts(text: str) -> list[dict]:
         for _ in _rows_of(text, ","):
             pass
         raise
-    _refuse_misread_rows(text, reader.fieldnames or [], rows)
+    _refuse_misread_rows(text, rows)
     return rows
 
 
