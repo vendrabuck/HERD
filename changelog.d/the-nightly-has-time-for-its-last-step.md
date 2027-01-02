@@ -1,0 +1,1 @@
+- CI: The nightly job's time limit is 120 minutes instead of 90, because an ordinary run takes 66 to 90 minutes and two runs on 2027-01-02 were cancelled at the old limit in the manual screenshots check, with every step before it green.
