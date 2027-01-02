@@ -1163,9 +1163,7 @@ class TestAConfirmThatStopped:
         group = groups.PlannedGroup("x", None, [1])
         deadline = asyncio.get_running_loop().time() + seconds
         async with asyncio.timeout(60):
-            end = await inventory.send_group(
-                headers()["Authorization"][7:], group, deadline=deadline
-            )
+            end = await inventory.send_group(token(), group, deadline=deadline)
         # It left, so it is never called held up.
         assert arrived.is_set() and type(end) is TimeoutError
 
