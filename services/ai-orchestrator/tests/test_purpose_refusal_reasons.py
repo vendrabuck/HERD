@@ -106,8 +106,8 @@ def _two_that_differ(wire) -> Calls:
     return Calls((one, other), _ended(wire))
 
 
-def _empty_reply(*, counted: bool) -> Callable:
-    """A 200 that holds nothing at all, with or without a count of tokens."""
+def _empty_reply(*, counted: bool, zero: bool = False) -> Callable:
+    """A 200 that holds nothing at all, with a count of tokens, a count of zero, or none."""
 
     def make(wire):
         if isinstance(wire, _AnthropicWire):
@@ -115,7 +115,9 @@ def _empty_reply(*, counted: bool) -> Callable:
                 return _status_error(500)(wire)
             usage = SimpleNamespace(input_tokens=5, output_tokens=0)
             return SimpleNamespace(content=[], usage=usage, stop_reason="end_turn")
-        usage = SimpleNamespace(prompt_tokens=5, completion_tokens=0) if counted else None
+        usage = None
+        if counted or zero:
+            usage = SimpleNamespace(prompt_tokens=0 if zero else 5, completion_tokens=0)
         return SimpleNamespace(choices=[], usage=usage)
 
     return make

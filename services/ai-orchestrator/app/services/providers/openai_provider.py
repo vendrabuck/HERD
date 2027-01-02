@@ -231,7 +231,8 @@ def _response_from_openai(resp: Any, model: str) -> ProviderResponse:
     if not resp.choices:
         # A count of tokens is the one sign that a model read the request: a gateway sends
         # the same empty body, without it, for an outage behind it.
-        raise AIError("OpenAI response had no choices", usage=usage if reported else None)
+        spent = usage.input_tokens or usage.output_tokens
+        raise AIError("OpenAI response had no choices", usage=usage if spent else None)
     choice = resp.choices[0]
     msg = choice.message
 
