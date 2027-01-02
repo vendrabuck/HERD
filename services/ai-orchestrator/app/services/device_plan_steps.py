@@ -21,7 +21,9 @@ from app.services.device_plan_results import RowResult, StepEnd, merged_end
 # The step that creates the plan's own template. What became of it is in the step's `rows`, and
 # its id, once it was read back, in its `ids` (`device_plan_template_ends.py`).
 TEMPLATE = "template"
-# The step that creates the plan's devices. What became of each is in `DevicePlan.results`.
+# The step that creates the plan's devices. What became of each is in `DevicePlan.results`. In a
+# plan with groups `ids` has the id of each that was found, and `rows` what was known then of each
+# that was not (`device_plan_groups.without_id`).
 DEVICES = "devices"
 
 

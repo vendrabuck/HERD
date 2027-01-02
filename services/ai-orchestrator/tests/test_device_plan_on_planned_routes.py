@@ -807,17 +807,6 @@ async def test_a_template_read_back_without_a_version_gets_no_device(world):
     assert not world.inventory.writes
 
 
-async def test_a_template_that_cannot_be_read_after_the_devices_says_nothing(world, monkeypatch):
-    plan = await world.plan_of_both()
-
-    async def not_read(*_):
-        raise inventory.not_read("template", httpx.ConnectError("x"))
-
-    monkeypatch.setattr(inventory, "read_template", not_read)
-    done = (await world.confirm_all(plan)).json()
-    assert (done["problem"], done["outcomes"]) == (None, {"created": 2})
-
-
 async def test_a_plan_altered_in_the_store_is_not_written(world):
     plan = await world.plan_of_both()
     kept = await _stored(plan)

@@ -414,6 +414,8 @@ async def _until_one_waits_for_the_row(world) -> None:
     )
     async with world.factory() as db, asyncio.timeout(10):
         while not await db.scalar(waiting):
+            # Without this a transaction sees pg_stat_activity as its first read found it.
+            await db.execute(text("SELECT pg_stat_clear_snapshot()"))
             await asyncio.sleep(0.01)
 
 
@@ -715,6 +717,20 @@ async def _run(world, step) -> None:
         await db.commit()
 
 
+async def _is_refused_beside_a_confirm(world, plan, migration) -> None:
+    """The way back of a migration counts the confirmed plans and then deletes the open ones. A
+    confirm that commits after it began is waited for, and then refuses it."""
+    async with world.factory() as db:
+        confirmed = update(DevicePlan).values(state="confirmed")
+        await db.execute(confirmed.where(DevicePlan.id == uuid.UUID(plan["id"])))
+        going_back = asyncio.create_task(_run(world, migration.downgrade))
+        await _until_one_waits_for_the_row(world)
+        await db.commit()
+    with pytest.raises(RuntimeError, match=r"^1 confirmed plan\(s\) in device_plans"):
+        await going_back
+    assert (await _plan_row(world, plan)).state == "confirmed"
+
+
 OUTCOMES = ("created", "refused", "not_known", "not_tried", "changed_existing")
 
 
@@ -930,6 +946,12 @@ async def test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_w
         if state == "open":
             assert read == plan
             assert (await world.confirm(plan)).json()["outcomes"] == {"created": 2}
+
+
+async def test_a_template_confirmed_while_its_migration_goes_back_is_not_deleted(world):
+    plan = await _plan_of_both(world, "late")
+    migration = _migration("device_plans_create_a_template")
+    await _is_refused_beside_a_confirm(world, plan, migration)
 
 
 async def test_a_plan_is_on_a_stored_template_or_creates_its_own(world):
