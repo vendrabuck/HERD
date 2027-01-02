@@ -9,6 +9,7 @@ app.services.purpose_service, not app.tasks.expiration).
 
 import inspect
 import logging
+import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import AsyncMock, patch
@@ -435,6 +436,26 @@ async def test_reconcile_transport_error_ends_tick_without_bump():
     call.assert_awaited_once()
     for rid in (rid_first, rid_second):
         assert await _snapshot(rid) == before[rid]
+
+
+@pytest.mark.asyncio
+async def test_a_port_nobody_listens_on_costs_no_row_an_attempt(monkeypatch, caplog):
+    """The real call, not a stand-in for it: the connection is refused, the tick ends at the
+    first row, and no column of either row moves."""
+    rids = [
+        await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10 - i))
+        for i in range(2)
+    ]
+    before = [await _snapshot(rid) for rid in rids]
+    monkeypatch.setattr(settings, "internal_api_token", "t" * 32)
+    with socket.socket() as bound_only:
+        bound_only.bind(("127.0.0.1", 0))
+        url = f"http://127.0.0.1:{bound_only.getsockname()[1]}"
+        monkeypatch.setattr(settings, "ai_orchestrator_service_url", url)
+        await _run_purpose_classify_reconcile()
+    [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
+    assert (record.action, record.reservation_id) == ("purpose_classify_transient", str(rids[0]))
+    assert [await _snapshot(rid) for rid in rids] == before
 
 
 @pytest.mark.asyncio

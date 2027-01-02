@@ -14,7 +14,6 @@ reservations first (issue #2245), compared after.
 """
 
 import asyncio
-import socket
 import uuid
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
@@ -25,7 +24,6 @@ from app.config import settings
 from app.models.reservation import Reservation, ReservationStatus, TopologyType
 from app.services.purpose_service import classify_purpose_one
 from app.tasks.expiration import _run_purpose_classify_reconcile
-from herd_common.internal_client import call_service
 from herd_common.pg_live_suite import pg_live_target
 from sqlalchemy import delete, select, text, update
 
@@ -158,6 +156,7 @@ async def _whole_rows(sessions, rids: list[uuid.UUID]) -> dict[str, str]:
 
 
 NOT_REACHED = [
+    httpx.ConnectError("refused"),
     httpx.ConnectTimeout("no connection in time"),
     httpx.PoolTimeout("none free in time"),
     httpx.WriteTimeout("not sent whole in time"),
@@ -166,35 +165,23 @@ NOT_REACHED = [
 ]
 
 
-@pytest.mark.parametrize(
-    "down", [None, *NOT_REACHED], ids=lambda d: "refused" if d is None else type(d).__name__
-)
+@pytest.mark.parametrize("down", NOT_REACHED, ids=lambda d: type(d).__name__)
 async def test_an_hour_without_the_orchestrator_moves_no_column_of_any_row(sessions, down):
     """Sixty ticks over rows of several owners, at 0, 1, and 2 attempts: each asks once and
-    stops. The first tick after it classifies them all. `refused` is the real call, to a port
-    nobody listens on."""
+    stops. The first tick after it classifies them all."""
     rids = [await _insert(sessions, minutes=90 - n, attempts=n % 3) for n in range(9)]
     before = await _whole_rows(sessions, rids)
     asked: list[uuid.UUID] = []
 
-    with socket.socket() as bound_only:
-        bound_only.bind(("127.0.0.1", 0))
-        url = f"http://127.0.0.1:{bound_only.getsockname()[1]}"
+    async def unreachable(rid):
+        asked.append(rid)
+        if isinstance(down, httpx.Response):
+            return down
+        raise down
 
-        async def call(_base_url, *args, **kwargs):
-            asked.append(uuid.UUID(kwargs["json_body"]["reservation_id"]))
-            if down is None:
-                return await call_service(url, *args, **kwargs)
-            if isinstance(down, httpx.Response):
-                return down
-            raise down
-
-        with (
-            patch("app.services.purpose_service.call_service", new=call),
-            patch.object(settings, "internal_api_token", "t" * 32),
-        ):
-            for _ in range(60):
-                await _run_purpose_classify_reconcile()
+    with _orchestrator(unreachable):
+        for _ in range(60):
+            await _run_purpose_classify_reconcile()
     assert asked == [rids[0]] * 60
     assert await _whole_rows(sessions, rids) == before
 
