@@ -120,8 +120,8 @@ def stamp_purpose_classify_requested(reservation: Reservation) -> None:
 # is not known to be its own, at the price that a row whose own answer it was is asked again,
 # behind the others, until the orchestrator is upgraded. The orchestrator itself sends no 5xx
 # but 500, 502, and 503, so any other comes from something in between that did not get its
-# answer. A 500 is not here: it is the orchestrator's own error and can be this row's at every
-# tick.
+# answer. A 500 is not here: it is the orchestrator's own error after it asked a model (one
+# before that has its word, FAILED_BEFORE_ASKING), and only the attempts bound what it costs.
 _STATUSES_WITH_A_REASON = frozenset({429, *range(501, 600)})
 _OUTCOME_OF_REASON = {
     PurposeRefusal.ANSWER_UNUSABLE: "unusable",
@@ -129,6 +129,7 @@ _OUTCOME_OF_REASON = {
     PurposeRefusal.MODEL_TIMEOUT: "model_timeout",
     PurposeRefusal.OWNER_QUOTA: "owner_quota",
     PurposeRefusal.REQUEST_REFUSED: "request_refused",
+    PurposeRefusal.FAILED_BEFORE_ASKING: "transient",
     PurposeRefusal.NOT_CONFIGURED: "transient",
     PurposeRefusal.PROVIDER_UNREACHABLE: "transient",
     PurposeRefusal.PROVIDER_ERROR: "transient",
@@ -657,7 +658,8 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
       no attempt: whose refusal it was, the sweep's tick decides (settle_refused_requests).
     - "transient" (issue #706): the orchestrator answered 429 or a 5xx other than 500
       with any other `reason` or none (the provider's own error or rate limit, an
-      outage, no provider configured, something in between that did not reach it), or
+      outage, no provider configured, an orchestrator that failed before it asked a
+      model, something in between that did not reach it), or
       the call raised anything but httpx.ReadTimeout: no connection (refused, no such
       host, httpx.ConnectTimeout), none free (httpx.PoolTimeout), a request not sent
       whole (httpx.WriteTimeout), or a connection lost before the answer, where it

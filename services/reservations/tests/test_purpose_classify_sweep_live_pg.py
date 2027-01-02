@@ -4,7 +4,8 @@ RES-PURPOSE-7).
 
 The sweep's own step runs over rows of several owners, each refused for another of the
 reasons ai-orchestrator can give, with an outage in the middle. Then an hour in which
-ai-orchestrator cannot be reached, which moves nothing of any row but its place in the queue.
+ai-orchestrator cannot be reached, or fails before it asks a model, which moves nothing of any
+row but its place in the queue; and an hour of 500s, which the attempts bound.
 Then a row that ends every tick by itself, which stops nobody. Then a second actor: the
 sweep and Classify now whose refusals arrive at the same moment, `ROUNDS` times, and another
 writer of the row between the question and the count. SQLite serializes writers, so only
@@ -166,10 +167,16 @@ NOT_REACHED = [
     httpx.WriteTimeout("not sent whole in time"),
     httpx.RemoteProtocolError("closed before the answer"),
     httpx.Response(521, text="the server is down"),
+    # It was reached and failed before it asked a model (issue #2662).
+    _refused("failed_before_asking", 503),
 ]
 
 
-@pytest.mark.parametrize("down", NOT_REACHED, ids=lambda d: type(d).__name__)
+def _ending(down) -> str:
+    return str(down.status_code) if isinstance(down, httpx.Response) else type(down).__name__
+
+
+@pytest.mark.parametrize("down", NOT_REACHED, ids=_ending)
 async def test_an_hour_without_the_orchestrator_costs_no_row_an_attempt(sessions, down):
     """Sixty ticks over rows of several owners, at 0, 1, and 2 attempts: each asks for the next
     row and stops, and nothing of a row moves but its place in the queue. The first tick after
@@ -199,7 +206,7 @@ async def test_an_hour_without_the_orchestrator_costs_no_row_an_attempt(sessions
         assert await _row(sessions, rid) == (n % 3, SUGGESTION_BODY, None)
 
 
-@pytest.mark.parametrize("down", NOT_REACHED, ids=lambda d: type(d).__name__)
+@pytest.mark.parametrize("down", NOT_REACHED, ids=_ending)
 async def test_a_row_that_ends_every_tick_by_itself_stops_nobody(sessions, down):
     """Two such rows before three others, in ten ticks: each costs the others one tick, is asked
     again once they are done, and has no attempt counted."""
@@ -224,6 +231,27 @@ async def test_a_row_that_ends_every_tick_by_itself_stops_nobody(sessions, down)
         assert await _row(sessions, rid) == (0, SUGGESTION_BODY, None)
     for rid in alone:
         assert await _row(sessions, rid) == (0, None, None)
+
+
+async def test_a_500_for_every_row_is_asked_as_often_as_the_attempts_allow(sessions):
+    """Each such answer may have cost the tokens of a reply, and the attempts are all that bounds
+    them: sixty ticks over twenty rows ask 60 times, not once a row and tick (issue #2662)."""
+    rids = [await _insert(sessions, minutes=90 - n) for n in range(20)]
+    asked: list[uuid.UUID] = []
+
+    async def broken(rid):
+        asked.append(rid)
+        return httpx.Response(500, text="Internal Server Error")
+
+    cap = settings.purpose_classify_max_attempts
+    with _orchestrator(broken):
+        await _run_purpose_classify_reconcile()
+        assert asked == rids
+        for _ in range(59):
+            await _run_purpose_classify_reconcile()
+    assert asked == rids * cap
+    for rid in rids:
+        assert await _row(sessions, rid) == (cap, None, None)
 
 
 async def test_two_refusals_at_the_same_moment_are_two_attempts(sessions):

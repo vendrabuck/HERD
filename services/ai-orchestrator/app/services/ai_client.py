@@ -662,6 +662,12 @@ class AIClient:
         # rounds, the classifier's retry) skip the request that would be refused.
         self._forced_choice_refused = False
 
+    @property
+    def asked_for_a_call(self) -> bool:
+        """Whether this client began a structured request. What failed while it had not
+        asked no model and cost no tokens."""
+        return self._structured_deadline_at is not None
+
     async def _call_provider(self, **kwargs: Any) -> ProviderResponse:
         """Single error boundary for provider calls.
 

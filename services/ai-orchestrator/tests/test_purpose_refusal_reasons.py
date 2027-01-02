@@ -398,7 +398,8 @@ async def test_no_provider_is_configured(monkeypatch):
 
 def test_the_table_holds_every_word():
     asked = {r.reason for r in REFUSALS}
-    assert asked | {"owner_quota", "not_configured"} == set(PurposeRefusal)
+    others = {"owner_quota", "not_configured", "failed_before_asking"}
+    assert asked | others == set(PurposeRefusal)
 
 
 def test_no_refusal_of_the_route_goes_out_without_its_word():
