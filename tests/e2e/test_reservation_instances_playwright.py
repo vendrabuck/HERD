@@ -193,10 +193,13 @@ def _no_port(name: str) -> str:
     return f"\u2068{name}\u2069 has no network port HERD can connect."
 
 
-def _before(nodes, one, two) -> bool:
-    """Whether `one` is drawn before `two`, which is their order on the canvas."""
-    ids = nodes.evaluate_all("(all) => all.map((n) => n.dataset.id)")
-    return ids.index(one.get_attribute("data-id")) < ids.index(two.get_attribute("data-id"))
+def _drawn(node_id: str, device_id: str, x: int, y: int) -> dict:
+    return {
+        "id": node_id,
+        "type": "deviceNode",
+        "position": {"x": x, "y": y},
+        "data": {"device": {"id": device_id}},
+    }
 
 
 def _focus_and_select(page, node, key: str) -> None:
@@ -219,8 +222,7 @@ def test_every_way_to_draw_a_line_to_an_instance_ends_with_its_name_and_no_line(
     try:
         lab.build(cables=0)
         template_id = _dynamic_template(lab, made)
-        drawn = [device_node("n-a", lab.a, 200, 240), device_node("n-b", lab.b, 200, 480)]
-        topology = cleanup.topology(lab.name("topo"), {"nodes": drawn, "edges": []})
+        topology = cleanup.topology(lab.name("topo"))
         now = datetime.now(timezone.utc)
         rid = api.call(
             "POST",
@@ -243,8 +245,20 @@ def test_every_way_to_draw_a_line_to_an_instance_ends_with_its_name_and_no_line(
         machines = [d for d in reservation()["device_ids"] if d not in (lab.a.id, lab.b.id)]
         assert len(machines) == 2
         names = [api.call("GET", f"/inventory/devices/{d}").json()["name"] for d in machines]
+        # Each node in a place of its own, clear of the panels: the devices left, the
+        # instances right, in the order of `names`.
+        canvas = {
+            "nodes": [
+                device_node("n-a", lab.a, 0, 0),
+                device_node("n-b", lab.b, 0, 260),
+                *(_drawn(f"n-{i}", d, 620, 260 * i) for i, d in enumerate(machines)),
+            ],
+            "edges": [],
+        }
+        api.call("PUT", f"/reservations/{rid}/fork/canvas", json={"canvas_data": canvas})
 
         _open(page, f"{HOST_BASE_URL}/topology/{topology}?reservationId={rid}", 4)
+        page.get_by_title("Collapse", exact=True).click()
         nodes = page.locator(".react-flow__node")
         one, two = (nodes.filter(has_text=name) for name in names)
         node_a, node_b = (page.locator(f'.react-flow__node[data-id="n-{x}"]') for x in "ab")
@@ -293,8 +307,7 @@ def test_every_way_to_draw_a_line_to_an_instance_ends_with_its_name_and_no_line(
         # And from the keyboard alone: two instances, then the button itself.
         _focus_and_select(page, two, "Enter")
         _focus_and_select(page, one, "Control+Enter")
-        first = names[0] if _before(nodes, one, two) else names[1]
-        expect(button).to_have_accessible_description(_no_port(first))
+        expect(button).to_have_accessible_description(_no_port(names[0]))
         button.focus()
         page.keyboard.press("Enter")
         expect(dialog).to_have_count(0)
