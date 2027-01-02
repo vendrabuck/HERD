@@ -382,6 +382,16 @@ async def _post(spec: dict) -> tuple[int, dict]:
     return resp.status_code, resp.json()
 
 
+def _refused(route: str, detail: str) -> tuple[int, dict]:
+    """The route's 502 with `detail`; the internal purpose route says beside it whose
+    failure it is (AI-PURPOSE-14), and every reply here is one the model gave."""
+    body = {"detail": detail}
+    if route == "classify-internal":
+        cut = detail == AI_CLASSIFICATION_CUT_DETAIL
+        body["reason"] = "answer_cut" if cut else "answer_unusable"
+    return 502, body
+
+
 def _route_with(wire_name: str, route: str, *, refuses: bool, replies: list[bool]) -> _Wire:
     tool, tool_input, *_ = ROUTES[route]
     wire = WIRES[wire_name](refuses=refuses, replies=replies, tool_input=tool_input)
@@ -464,7 +474,7 @@ async def test_text_answers_under_auto_end_in_the_routes_existing_502(wire_name,
 
     status, body = await _post(request())
 
-    assert (status, body) == (502, {"detail": detail})
+    assert (status, body) == _refused(route, detail)
     assert len(wire.requests) == 3
     assert REFUSAL not in json.dumps(body)
 
@@ -479,7 +489,7 @@ async def test_a_forced_reply_in_text_answers_the_same_502_as_before(wire_name, 
 
     status, body = await _post(request())
 
-    assert (status, body) == (502, {"detail": detail})
+    assert (status, body) == _refused(route, detail)
     assert len(wire.requests) == 1
 
 
@@ -494,7 +504,7 @@ async def test_an_auto_answer_cut_at_the_token_cap_gets_no_retry(wire_name, rout
 
     status, body = await _post(request())
 
-    assert (status, body) == (502, {"detail": CUT_DETAILS[route]})
+    assert (status, body) == _refused(route, CUT_DETAILS[route])
     assert len(wire.requests) == 2
 
 
@@ -587,7 +597,7 @@ async def test_a_cut_call_is_one_request_one_sentence_and_nothing_stored(
             wire, request = await _request_of(wire_name, route, replies)
             before, spent = await _stored()
             status, body = await _post(request)
-            assert (status, body) == (502, {"detail": CUT_DETAILS[route]}), (reason, given)
+            assert (status, body) == _refused(route, CUT_DETAILS[route]), (reason, given)
             assert len(wire.requests) == 1
             after, booked = await _stored()
             assert after == before
@@ -610,7 +620,7 @@ async def test_a_reply_withheld_or_with_two_answers_is_the_routes_502(
     for reply in not_answers:
         wire, request = await _request_of(wire_name, route, [reply, True])
         before, spent = await _stored()
-        assert await _post(request) == (502, {"detail": detail}), reply.reason
+        assert await _post(request) == _refused(route, detail), reply.reason
         assert len(wire.requests) == 1
         after, booked = await _stored()
         assert after == before
@@ -743,7 +753,7 @@ async def test_nothing_of_a_call_without_readable_arguments_is_stored(
             before, spent = await _stored()
             with _validator():  # It is asked about nothing.
                 status, body = await _post(request)
-            assert (status, body) == (502, {"detail": detail}), (reason, given)
+            assert (status, body) == _refused(route, detail), (reason, given)
             assert len(wire.requests) == requests
             after, booked = await _stored()
             assert after == before

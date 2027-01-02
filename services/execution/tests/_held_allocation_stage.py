@@ -14,7 +14,7 @@ of A names N1, N1 is ACTIVE, and a reservation preferring N1's number is assigne
 """
 
 import uuid
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from unittest.mock import patch
 
 from app.models.l2_port_assignment import L2PortAssignment
@@ -189,6 +189,13 @@ class HeldStage:
         reader = StubUpstreamReader(
             devices=self._device, templates=self._template, fork_intents=always(wires)
         )
+        with self.stand_ins():
+            await body(reader)
+        return self._calls
+
+    @contextmanager
+    def stand_ins(self):
+        """The driver load, the driver child, cabling's fabric lookup, and no backoff."""
         with ExitStack() as stack:
             for target, fake in (
                 ("app.services.driver_loader.load_driver", self._load_driver),
@@ -197,8 +204,7 @@ class HeldStage:
             ):
                 stack.enter_context(patch(target, new=fake))
             stack.enter_context(no_retry_backoff())
-            await body(reader)
-        return self._calls
+            yield
 
     async def save(self, *ports) -> list[tuple]:
         """One fork save whose wiring is `ports`: the full L2 reconcile."""

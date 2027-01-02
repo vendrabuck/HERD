@@ -146,6 +146,7 @@ from app.services.wiring.upstream import (
     _raise_if_token_refused as _raise_if_token_refused,
 )
 from app.services.wiring_step import (
+    DELETE_WITHOUT_A_HOLD,
     SESSION_ACTIONS,
     StartedStep,
     keep_l3_step,
@@ -156,9 +157,11 @@ from app.services.wiring_step import (
     start_l3_step,
     start_vlan_create,
     start_vlan_delete,
+    why_not_started,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
+    from app.services.vlan_service import NumberHold
     from app.services.wiring_claim import ParkHolds, RemovalParks, WiringRowClaims
 
 logger = logging.getLogger(__name__)
@@ -3147,11 +3150,15 @@ async def _run_vlan_definition_op(
     allocation: VlanAssignment,
     ctx: UpstreamReader | ReleasePassReads,
     get_db_session,
+    hold: "NumberHold | None" = None,
 ) -> tuple[bool, int, str | None, bool]:
     """Drive one create_vlan/delete_vlan definition op of `allocation` on a switch (issue
     #442). Its start (`start_vlan_create`, `start_vlan_delete`) comes before the run and the
-    login: an allocation released since the caller read it gets no create, answered as
-    (False, 0, JOIN_LOST_ALLOCATION_RELEASED, False).
+    login: when nothing may be driven, the answer is (False, 0, the reason, False), which is
+    `why_not_started`'s: an allocation released since the caller read it, for one
+    (JOIN_LOST_ALLOCATION_RELEASED).
+    `hold`, for a delete, is the pass's hold on the number (WIRE-VLAN-14). When too little of it is
+    left after the login, the delete is not driven (`NumberHold.outlasts_one_call`).
 
     `ctx` is the event's UpstreamReader for a create, and the release pass's
     ReleasePassReads view for a delete (issue #1358); only get_device and
@@ -3183,7 +3190,6 @@ async def _run_vlan_definition_op(
         store_run_result,
         vlan_create_reported_created,
     )
-    from app.services.l2_membership_service import JOIN_LOST_ALLOCATION_RELEASED
 
     switch_uuid = uuid.UUID(switch_id)
     switch_data = await ctx.get_device(switch_id)
@@ -3197,14 +3203,12 @@ async def _run_vlan_definition_op(
     driver_id = uuid.UUID(switch_data["driver_id"])
     driver_sha256 = switch_data.get("driver_sha256", "unknown")
     driver_filename = switch_data.get("driver_filename", "driver.zip")
-    connection_type = switch_data.get("connection_type", "Layer 2 Switch")
+    kind = switch_data.get("connection_type", "Layer 2 Switch")
     context = build_context(switch_data, switch_uuid, WIRING_SYSTEM_USER, allocation.reservation_id)
     password_keys = extract_password_keys(template_data, context)
     async with get_db_session() as db:
         try:
-            driver_path = await load_driver(
-                db, driver_id, driver_sha256, driver_filename, connection_type
-            )
+            driver_path = await load_driver(db, driver_id, driver_sha256, driver_filename, kind)
         except Exception as exc:  # noqa: BLE001 - a load failure strands the op
             reason, load_attempts = _wiring_load_failure(exc, switch_id)
             return False, load_attempts, reason, False
@@ -3215,9 +3219,9 @@ async def _run_vlan_definition_op(
         if action == "create_vlan":
             step = await start_vlan_create(db, allocation.id, switch_id)
         else:
-            step = await start_vlan_delete(db, allocation.id, switch_id)
+            step = await start_vlan_delete(db, allocation.id, switch_id, hold)
         if step is None:
-            return False, 0, JOIN_LOST_ALLOCATION_RELEASED, False
+            return False, 0, await why_not_started(db, action, allocation.id, switch_id), False
         run = await create_execution_run(
             db,
             switch_uuid,
@@ -3245,15 +3249,17 @@ async def _run_vlan_definition_op(
                 completed_at=datetime.now(timezone.utc),
             )
             return False, login_attempts, err, False
-        ok, attempts, err, result = await _run_driver_with_retry(
-            driver_path,
-            action,
-            context,
-            password_keys,
-            method_kwargs=method_kwargs,
-            device_id=switch_uuid,
-            step=step,
-        )
+        ok, attempts, err, result = False, 0, DELETE_WITHOUT_A_HOLD, None
+        if hold is None or hold.outlasts_one_call():
+            ok, attempts, err, result = await _run_driver_with_retry(
+                driver_path,
+                action,
+                context,
+                password_keys,
+                method_kwargs=method_kwargs,
+                device_id=switch_uuid,
+                step=step,
+            )
         await store_run_result(
             db,
             run,
@@ -3298,11 +3304,7 @@ async def _undo_unrecorded_definition(
     the definition lingers, as with a release's failed delete. Anything else raised
     propagates, as from the create before it.
     """
-    from app.services.vlan_service import (
-        FabricResolver,
-        find_superseding_allocation,
-        trim_allocation_definitions,
-    )
+    from app.services.vlan_service import hold_released_number, settle_deletes
 
     if not created:
         logger.info(
@@ -3318,6 +3320,22 @@ async def _undo_unrecorded_definition(
             },
         )
         return
+    async with get_db_session() as db:
+        hold = await hold_released_number(db, row.id, switch_id)
+    if hold is None:
+        return
+    deleted = await _undo_definition(row, switch_id, ctx, get_db_session, hold)
+    async with get_db_session() as db:
+        await settle_deletes(db, row.id, deleted, hold)
+
+
+async def _undo_definition(
+    row: VlanAssignment, switch_id: str, ctx: UpstreamReader, get_db_session, hold: "NumberHold"
+) -> list[str]:
+    """The one delete of `_undo_unrecorded_definition`, under its hold: the switch when it
+    succeeded."""
+    from app.services.vlan_service import FabricResolver, find_superseding_allocation
+
     try:
         async with get_db_session() as db:
             winner = await find_superseding_allocation(db, row, [switch_id], FabricResolver())
@@ -3335,7 +3353,7 @@ async def _undo_unrecorded_definition(
                 "vlan_assignment_id": str(row.id),
             },
         )
-        return
+        return []
     if winner is not None:
         logger.warning(
             "Not undoing create_vlan for VLAN %d on switch %s: allocation %s has the "
@@ -3344,22 +3362,21 @@ async def _undo_unrecorded_definition(
             switch_id,
             winner,
         )
-        return
+        return []
     ok, _attempts, err, _created = await _run_vlan_definition_op(
-        switch_id, "delete_vlan", row, ctx, get_db_session
+        switch_id, "delete_vlan", row, ctx, get_db_session, hold
     )
     if ok:
-        async with get_db_session() as db:
-            await trim_allocation_definitions(db, row.id, [switch_id])
-    else:
-        logger.error(
-            "delete_vlan undoing VLAN %d on switch %s (allocation %s released meanwhile) "
-            "failed: %s; the empty VLAN definition lingers on the switch",
-            row.vlan_id,
-            switch_id,
-            row.id,
-            err,
-        )
+        return [switch_id]
+    logger.error(
+        "delete_vlan undoing VLAN %d on switch %s (allocation %s released meanwhile) "
+        "failed: %s; the empty VLAN definition lingers on the switch",
+        row.vlan_id,
+        switch_id,
+        row.id,
+        err,
+    )
+    return []
 
 
 async def _define_pending_for_allocations(
@@ -3598,6 +3615,94 @@ async def _log_kept_allocation(db, va_id: uuid.UUID) -> None:
     )
 
 
+async def _delete_freed_vlan(
+    row: VlanAssignment,
+    targets: list[str],
+    reads: ReleasePassReads,
+    resolver,
+    get_db_session,
+    hold: "NumberHold",
+) -> list[str]:
+    """Drive delete_vlan for the released allocation `row` on each of `targets`, under the
+    guards `_release_orphaned_allocations` names; the switches where it succeeded."""
+    from app.services.vlan_service import find_superseding_allocation
+
+    try:
+        async with get_db_session() as db:
+            winner = await find_superseding_allocation(db, row, targets, resolver)
+    except TransientUpstreamError as exc:
+        logger.error(
+            "Skipping delete_vlan for VLAN %d (allocation %s, reservation %s): "
+            "supersession could not be judged (%s); the definition lingers on "
+            "switches %s",
+            row.vlan_id,
+            row.id,
+            row.reservation_id,
+            exc,
+            targets,
+            extra={"action": "vlan_delete_unjudged"},
+        )
+        return []
+    if winner is not None:
+        logger.warning(
+            "Skipping delete_vlan for VLAN %d: the number was re-allocated in the "
+            "current component of switches %s, or a port on one of them is in it or "
+            "is still to be removed (allocation %s superseded by %s)",
+            row.vlan_id,
+            targets,
+            row.id,
+            winner,
+        )
+        return []
+
+    remaining: list[str] = []
+    for index, switch_id in enumerate(targets):
+        try:
+            ok, _attempts, err, _created = await _run_vlan_definition_op(
+                switch_id, "delete_vlan", row, reads, get_db_session, hold
+            )
+        except TransientUpstreamError as exc:
+            # Issue #1209: this allocation only. The switch read failed before any
+            # driver call, so this switch and the ones not yet tried keep their
+            # definition and stay listed; deletes that already succeeded are trimmed
+            # below. Class name only: the error text can carry upstream detail.
+            not_reached = targets[index:]
+            remaining.extend(not_reached)
+            logger.error(
+                "Skipping delete_vlan for VLAN %d on switches %s (allocation %s, "
+                "reservation %s): an upstream read failed (%s); the definition may "
+                "linger on those switches and nothing re-drives the delete",
+                row.vlan_id,
+                not_reached,
+                row.id,
+                row.reservation_id,
+                type(exc).__name__,
+                extra={
+                    "action": "vlan_delete_upstream_failed",
+                    "error_class": type(exc).__name__,
+                    "vlan_assignment_id": str(row.id),
+                    "reservation_id": str(row.reservation_id),
+                    "vlan_id": row.vlan_id,
+                    "switch_ids": not_reached,
+                },
+            )
+            break
+        if ok:
+            continue
+        remaining.append(switch_id)
+        logger.error(
+            "delete_vlan for VLAN %d failed on switch %s (allocation %s, "
+            "reservation %s): %s; the empty VLAN definition lingers on the switch "
+            "(log-and-continue, allocation already RELEASED)",
+            row.vlan_id,
+            switch_id,
+            row.id,
+            row.reservation_id,
+            err,
+        )
+    return [s for s in targets if s not in remaining]
+
+
 async def _release_orphaned_allocations(
     vlan_assignment_ids: Iterable[uuid.UUID],
     get_db_session,
@@ -3634,8 +3739,8 @@ async def _release_orphaned_allocations(
         on the current cabling graph through vlan_service.find_superseding_allocation,
         the rule allocation uses (issue #1065), never by comparing stored fabric ids. It
         answers too for another allocation of the number when a membership row on a delete
-        target is ACTIVE on it or owes its port's removal from it, whatever its status and
-        the switches it lists.
+        target keeps the number in use (`vlan_service._keeps_its_number_in_use`), whatever
+        switches it lists.
       - Unjudgeable: when cabling cannot answer a fabric lookup (TransientUpstreamError)
         supersession cannot be ruled out, so no delete runs for that allocation, its
         switches stay in defined_switch_ids, and the pass continues with the next
@@ -3673,9 +3778,10 @@ async def _release_orphaned_allocations(
     """
     from app.services.vlan_service import (
         FabricResolver,
-        find_superseding_allocation,
+        NumberHold,
+        delete_targets,
         release_allocation_if_orphaned,
-        trim_allocation_definitions,
+        settle_deletes,
     )
 
     resolver = FabricResolver()
@@ -3692,10 +3798,8 @@ async def _release_orphaned_allocations(
 
         # Issue #1769: delete only where HERD created the VLAN. A switch defined but not
         # created (the VLAN was already there, or the driver could not tell) keeps it.
-        created = {str(s) for s in (row.created_switch_ids or [])}
-        listed = [str(s) for s in (row.defined_switch_ids or [])]
-        targets = [s for s in listed if s in created]
-        left_in_place = [s for s in listed if s not in created]
+        targets = delete_targets(row)
+        left_in_place = [str(s) for s in (row.defined_switch_ids or []) if str(s) not in targets]
         if left_in_place:
             logger.info(
                 "Leaving VLAN %d on switches %s (allocation %s, reservation %s): HERD's "
@@ -3713,86 +3817,10 @@ async def _release_orphaned_allocations(
         if not targets:
             continue
 
-        try:
-            async with get_db_session() as db:
-                winner = await find_superseding_allocation(db, row, targets, resolver)
-        except TransientUpstreamError as exc:
-            logger.error(
-                "Skipping delete_vlan for VLAN %d (allocation %s, reservation %s): "
-                "supersession could not be judged (%s); the definition lingers on "
-                "switches %s",
-                row.vlan_id,
-                row.id,
-                row.reservation_id,
-                exc,
-                targets,
-                extra={"action": "vlan_delete_unjudged"},
-            )
-            continue
-        if winner is not None:
-            logger.warning(
-                "Skipping delete_vlan for VLAN %d: the number was re-allocated in the "
-                "current component of switches %s, or a port on one of them is in it or "
-                "is still to be removed (allocation %s superseded by %s)",
-                row.vlan_id,
-                targets,
-                row.id,
-                winner,
-            )
-            continue
-
-        remaining: list[str] = []
-        for index, switch_id in enumerate(targets):
-            try:
-                ok, _attempts, err, _created = await _run_vlan_definition_op(
-                    switch_id, "delete_vlan", row, reads, get_db_session
-                )
-            except TransientUpstreamError as exc:
-                # Issue #1209: this allocation only. The switch read failed before any
-                # driver call, so this switch and the ones not yet tried keep their
-                # definition and stay listed; deletes that already succeeded are trimmed
-                # below. Class name only: the error text can carry upstream detail.
-                not_reached = targets[index:]
-                remaining.extend(not_reached)
-                logger.error(
-                    "Skipping delete_vlan for VLAN %d on switches %s (allocation %s, "
-                    "reservation %s): an upstream read failed (%s); the definition may "
-                    "linger on those switches and nothing re-drives the delete",
-                    row.vlan_id,
-                    not_reached,
-                    row.id,
-                    row.reservation_id,
-                    type(exc).__name__,
-                    extra={
-                        "action": "vlan_delete_upstream_failed",
-                        "error_class": type(exc).__name__,
-                        "vlan_assignment_id": str(row.id),
-                        "reservation_id": str(row.reservation_id),
-                        "vlan_id": row.vlan_id,
-                        "switch_ids": not_reached,
-                    },
-                )
-                break
-            if ok:
-                continue
-            remaining.append(switch_id)
-            logger.error(
-                "delete_vlan for VLAN %d failed on switch %s (allocation %s, "
-                "reservation %s): %s; the empty VLAN definition lingers on the switch "
-                "(log-and-continue, allocation already RELEASED)",
-                row.vlan_id,
-                switch_id,
-                row.id,
-                row.reservation_id,
-                err,
-            )
-        if remaining != targets:
-            # Issue #1413: remove what was deleted from the list as it stands now, under
-            # the row lock, never overwrite it with this pass's copy.
-            async with get_db_session() as db:
-                await trim_allocation_definitions(
-                    db, row.id, [s for s in targets if s not in remaining]
-                )
+        hold = NumberHold.of_the_release(row)
+        deleted = await _delete_freed_vlan(row, targets, reads, resolver, get_db_session, hold)
+        async with get_db_session() as db:
+            await settle_deletes(db, row.id, deleted, hold)
 
 
 async def _release_reservation_orphaned_allocations(

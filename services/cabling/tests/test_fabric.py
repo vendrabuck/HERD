@@ -192,6 +192,7 @@ async def test_fabric_endpoint_same_component(admin_client):
     data_a = resp_a.json()
     assert data_a["device_id"] == str(a)
     assert data_a["component_size"] == 2
+    assert data_a["device_ids"] == sorted([str(a), str(b)])
 
     resp_b = await admin_client.get(
         "/fabric/internal",
@@ -234,6 +235,7 @@ async def test_fabric_endpoint_unknown_device(admin_client):
     assert resp.status_code == 200
     data = resp.json()
     assert data["component_size"] == 1
+    assert data["device_ids"] == [str(unknown)]
 
 
 @pytest.mark.asyncio

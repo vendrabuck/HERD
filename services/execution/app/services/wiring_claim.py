@@ -243,6 +243,13 @@ def claim_budget(driver_actions: int = ROW_DRIVER_ACTIONS) -> timedelta:
     return _next_whole_minute_after(max(_worst_case_ms(driver_actions), held_ms))
 
 
+def one_call_margin() -> timedelta:
+    """What must be left of a number's hold when a delete_vlan starts after its login
+    (WIRE-VLAN-14): one driver action's worst case, with its untimed allowance. A hold of
+    `claim_budget()` has that left after a login of any length its timeouts allow."""
+    return timedelta(milliseconds=_worst_case_ms(1, L3_ACTION_UNTIMED_OVERHEAD_ALLOWANCE_MS))
+
+
 def l3_call_margin() -> timedelta:
     """What must be left of an L3 pin's claim when its holder starts one more driver call; with
     less, the holder renews the claim first (`wiring_step.keep_l3_step`, WIRE-CLAIM-13).
