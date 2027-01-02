@@ -20,17 +20,19 @@ service and judges each argument of each log call, `extra` and its values includ
 
 The texts that a call of a function of `FORWARDERS` hands on to its log call are judged as a
 log call's arguments. So are those of a `raise`, by rule 4 alone: the message of an exception is
-in every traceback above it. Any other use of the name `logger` than a log call, and `print`,
-`traceback.print_*`, `warnings.warn`, and a write to `sys.stdout` or `sys.stderr`, is refused
-or listed in `LOGGER_PASSED`. An entry of a table that matches nothing is refused too.
+in every traceback above it. Any other use of the name `logger` than a log call is refused or
+listed in `LOGGER_PASSED`. `print`, `traceback.print_*`, `warnings.warn`, a write to
+`sys.stdout` or `sys.stderr`, and a logger bound to another name than `logger` or `log` are
+refused. An entry of a table that matches nothing is refused too.
 
 What it does not see. It goes by names and does not follow a value from one function into
-another: an id-like or plain name that a caller filled with a driver's text passes, and so
-does a value under a key `RESULT_KEYS` does not list. It believes the reasons of `REVIEWED`.
-It does not see that an exception was raised from another whose message is a driver's
-(`raise ... from exc`), nor what a library logs by itself, nor a logger under another name
-than `logger` or `log`. `services/execution/tests/test_no_driver_text_in_logs.py` covers the
-first two by running drivers and reading every record. It reads execution alone.
+another: an id-like or plain name that a caller filled with a driver's text passes. It
+believes the reasons of `REVIEWED`. Of a `raise` it reads the arguments of the call it raises,
+by rule 4 alone: it does not see the text of a caught exception in them (`str(exc)`), a value
+under a key `RESULT_KEYS` does not list, an exception that a name holds, or one raised from
+another (`raise ... from exc`). It does not see what a library or the interpreter writes by
+itself. `services/execution/tests/test_no_driver_text_in_logs.py` covers these by running
+drivers and reading every record. It reads execution alone.
 """
 
 import ast
@@ -45,7 +47,7 @@ APP = REPO / "services" / "execution" / "app"
 # These run in the driver's child process, which has no log of the service.
 IN_THE_CHILD = {"services/_runner.py", "services/_rlimits.py", "services/driver_transcript.py"}
 
-LOGGERS = {"logger", "log"}
+LOGGERS = {"logger", "log", "logging"}
 LEVELS = {"debug", "info", "warning", "warn", "error", "exception", "critical", "fatal", "log"}
 TRACEBACK = "a traceback"
 
@@ -398,6 +400,10 @@ def _leaves(node: ast.expr):
         yield from _leaves(kid)
 
 
+# A call of one of these on a name puts its arguments into what the name holds.
+_FILLERS = {"append", "add", "extend", "insert", "update", "setdefault"}
+
+
 def _bindings(function: ast.AST) -> dict[str, list[ast.expr | None]]:
     """Each name the function binds, with the values it binds it from; None is a binding
     whose value is not an expression this scan reads (a parameter, an exception)."""
@@ -422,6 +428,10 @@ def _bindings(function: ast.AST) -> dict[str, list[ast.expr | None]]:
             found.setdefault(node.name, []).append(None)
         elif isinstance(node, ast.arg):
             found.setdefault(node.arg, []).append(None)
+        elif isinstance(node, ast.Call) and _called(node) in _FILLERS:
+            if isinstance(node.func, ast.Attribute) and isinstance(node.func.value, ast.Name):
+                for value in [*node.args, *(keyword.value for keyword in node.keywords)]:
+                    bind(node.func.value, value)
     return found
 
 
@@ -496,7 +506,7 @@ def _is_log_call(node: ast.AST, aliases: set[str]) -> bool:
     return (
         isinstance(node.func, ast.Attribute)
         and node.func.attr in LEVELS
-        and _last(node.func.value) in LOGGERS
+        and (_last(node.func.value) in LOGGERS or _called(node.func.value) == "getLogger")
     )
 
 
@@ -542,6 +552,14 @@ def _other_output(node: ast.AST, aliases: set[str]) -> bool:
     )
 
 
+def _other_logger(node: ast.AST) -> bool:
+    """Whether `node` binds a logger to a name this scan does not follow."""
+    if not isinstance(node, ast.Assign | ast.AnnAssign) or _called(node.value) != "getLogger":
+        return False
+    targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+    return any(_last(target) not in ("logger", "log") for target in targets)
+
+
 def scan(source: str, module: str) -> tuple[Counter, Counter, list[str]]:
     """(the arguments rules 1 and 2 do not pass, by function; the other uses of `logger`, by
     function; what no table can allow)."""
@@ -570,6 +588,8 @@ def scan(source: str, module: str) -> tuple[Counter, Counter, list[str]]:
                             handed[module, function.name, f"raise {ast.unparse(leaf)}"] += 1
             elif _other_output(node, aliases):
                 refused.append(f"{module}:{node.lineno} writes past the logger")
+            elif _other_logger(node):
+                refused.append(f"{module}:{node.lineno} names a logger `logger` is not")
         for node in nodes:
             if not isinstance(node, ast.Name) or node.id != "logger" or id(node) in used:
                 continue
@@ -682,6 +702,11 @@ def _handed(body: str) -> set[str]:
         "traceback.print_exc()",
         'say = getattr(logger, "error")\nsay(result["output"])',
         'tell(logger, result["output"])',
+        'seen = []\nseen.append(result["output"])\nlogger.error("%s", seen)',
+        'extra = {}\nextra.update(result)\nlogger.error("failed", extra=extra)',
+        'logging.error("%s", result["output"])',
+        'logging.getLogger("x").error("%s", result["output"])',
+        'say = logging.getLogger("x")\nsay.error("%s", result["output"])',
     ],
 )
 def test_a_log_call_handed_driver_text_is_found(body):
@@ -704,6 +729,8 @@ def test_a_log_call_handed_driver_text_is_found(body):
         'logger.error("failed", exc_info=False)',
         'log = logger.info if run else logger.debug\nlog("tick")',
         'run = await store(run, result["output"])\nlogger.info("stored %s", run.id)',
+        'rows = []\nrows.append(run.id)\nlogger.info("%s", rows)',
+        'log = logging.getLogger("x")\nlog.info("%s", run.id)',
         'raise RuntimeError(f"no run {run.id}") from exc',
         "task.exception()",
         'await resp.write(result["output"])',

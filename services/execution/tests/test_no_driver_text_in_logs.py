@@ -106,6 +106,60 @@ def _assert_told(log: ServiceLog, case, run_id: str, *call: str) -> None:
     assert "an answer that is not JSON (" in case.told or run_id in lines[0]
 
 
+# --- the capture itself ------------------------------------------------------------------
+
+
+def _chained(how: str) -> Exception:
+    try:
+        try:
+            raise ValueError(MARKER)
+        except ValueError as exc:
+            raise RuntimeError("other") from (exc if how == "cause" else None)
+    except RuntimeError as raised:
+        if how == "context":
+            raised.__suppress_context__ = False
+        return raised
+
+
+@pytest.mark.parametrize(
+    "write",
+    [
+        lambda log: log.debug(MARKER),
+        lambda log: log.info("%s", MARKER),
+        lambda log: log.info("%.3s", MARKER),
+        lambda log: log.info("x", extra={"note": {"inner": [MARKER]}}),
+        lambda log: log.info("x", extra={"note": ValueError(MARKER)}),
+        lambda log: log.error("x", exc_info=ValueError(MARKER)),
+        lambda log: log.error("x", exc_info=_chained("cause")),
+        lambda log: log.error("x", exc_info=_chained("context")),
+        lambda log: log.error("%s", UnicodeDecodeError("utf-8", MARKER.encode(), 0, 1, "x")),
+    ],
+    ids=[
+        "message",
+        "argument",
+        "cut-argument",
+        "extra",
+        "extra-object",
+        "exception",
+        "cause",
+        "context",
+        "exception-object",
+    ],
+)
+@pytest.mark.parametrize("name", ["app.services.any", "herd_common.any", "uvicorn.error", "other"])
+def test_the_capture_sees_a_marker_that_is_logged(name, write):
+    """The other direction of every `log.holding(MARKER) == []` below: a marker that a
+    record does hold is found, in each part of it and under any logger."""
+    with ServiceLog() as log:
+        logging.getLogger(name).error("before")
+        assert log.holding(MARKER) == []
+        level = logging.getLogger(name).getEffectiveLevel()
+        write(logging.getLogger(name))
+    written = len(log.records) == 2
+    assert written is (level < logging.WARNING or "error" in write.__code__.co_names)
+    assert len(log.holding(MARKER)) == written
+
+
 # --- each place a text comes back, through each path that calls a driver ---------------
 
 
@@ -226,6 +280,11 @@ _PACKAGES = {
         "recipe.tar.gz",
         "OutsideDestinationError",
     ),
+    "a_file_name_of_no_known_kind": (
+        _zip({"driver.py": _RECIPE}),
+        f"{MARKER}.rar",
+        "(ValueError, 44 characters)",
+    ),
     "a_driver_that_does_not_parse": (
         _zip({"driver.py": f"# coding: {MARKER}\n".encode(), "driver_metadata.json": _METADATA}),
         "recipe.zip",
@@ -311,6 +370,8 @@ def test_a_package_under_validation_is_told_without_its_text(package, filename, 
     if told != "SyntaxError":
         # A syntax error is the report's own sentence and has no line of the log.
         assert log.telling("under validation", level=logging.WARNING)
+    if told is None and "metadata" not in str(report["policy"]["errors"]):
+        assert log.telling(".py file 1 of 2 in the package")
 
 
 @by_case
@@ -479,8 +540,21 @@ def test_a_failure_is_told_by_class_length_and_the_numbers_it_carries(exc, told)
             MARKER,
             "driver reported failure, its error has 12 characters",
         ),
+        (
+            {"success": True, "output": {"success": False, "error": {"note": MARKER}}},
+            json.dumps({"note": MARKER}),
+            "driver reported failure, its error has 24 characters",
+        ),
     ],
-    ids=["raised", "ended", "ended-beside-an-output", "no-error", "not-an-object", "its-own-error"],
+    ids=[
+        "raised",
+        "ended",
+        "ended-beside-an-output",
+        "no-error",
+        "not-an-object",
+        "its-own-error",
+        "its-own-error-an-object",
+    ],
 )
 def test_a_returned_failure_is_told_by_length_and_the_services_own_text_is_kept(
     result, error, told
