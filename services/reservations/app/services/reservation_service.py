@@ -3928,6 +3928,42 @@ async def end_fork_and_release_devices(
     )
 
 
+async def _stage_start(db: AsyncSession, reservation: Reservation) -> None:
+    """Stage, in the caller's transaction, the event of a booking that starts: the request
+    for its instances when it has any (ADR 0004), and their result then starts it, else
+    reservation.created. So the event exists iff the start committed (issue #21)."""
+    if reservation.dynamic_requests:
+        subject, build = "herd.reservations.provision_requested", _provision_requested_event
+    else:
+        subject, build = "herd.reservations.created", _reservation_created_event
+    await enqueue_event(db, OutboxEvent, subject, build(reservation))
+
+
+async def _start_stored_booking(db: AsyncSession, reservation: Reservation) -> bool:
+    """Start a booking stored PENDING_PROVISION once nothing it waited for is left: ACTIVE,
+    or still PENDING_PROVISION for its instances, with the event of its start in the same
+    transaction. False, with nothing done, when a cancel took the row first.
+
+    The transition is a compare-and-swap, the one into the same status too (issue #899): a
+    cancel that committed while the create waited never gets an event, a fork, or instances
+    requested for it.
+    """
+    target = (
+        ReservationStatus.PENDING_PROVISION
+        if reservation.dynamic_requests
+        else ReservationStatus.ACTIVE
+    )
+    if not await _claim_provision_transition(db, reservation.id, target):
+        return False
+    if target == ReservationStatus.ACTIVE:
+        # Re-read so the payload reflects the committed row (issue #899).
+        await db.refresh(reservation)
+    await _stage_start(db, reservation)
+    await db.commit()
+    await db.refresh(reservation)
+    return True
+
+
 async def _lost_activation_race(db: AsyncSession, reservation: Reservation) -> Reservation:
     """Clean loser path for create_reservation's status CAS (issue #899): no event, no fork,
     and the row as the winner left it.
@@ -4138,40 +4174,22 @@ async def create_reservation(
     # The cascaded reservation_devices rows flush in this same commit, so the
     # PENDING_PROVISION reservation and its device memberships become visible
     # together: exactly what _check_conflicts needs to reject a concurrent create.
-    if initial_status == ReservationStatus.ACTIVE:
-        # No exclusive devices, so the reservation is ACTIVE immediately with no
-        # inventory flip to come. Stage reservation.created in this same
-        # transaction (issue #21) so the event commits atomically with the ACTIVE
-        # row. flush() first to populate the python-side uuid default used in the
-        # payload and to materialize the device memberships.
-        await db.flush()
-        await enqueue_event(
-            db,
-            OutboxEvent,
-            "herd.reservations.created",
-            _reservation_created_event(reservation),
-        )
-    elif initial_status == ReservationStatus.PENDING_PROVISION and not exclusive_uuid_ids:
-        # Dynamic requests with no exclusive devices: there is no inventory flip
-        # to wait for, so stage provision_requested atomically with the booking.
-        # With exclusive devices the event is staged only after the flip below
-        # succeeds, so execution never creates instances for a booking that is
-        # about to land in FAILED.
+    if not is_future and not exclusive_uuid_ids:
+        # There is no inventory flip to wait for, so the start is staged atomically with
+        # the booking (issue #21). With exclusive devices it is staged only after the flip
+        # below succeeds, so execution never creates instances for a booking that is about
+        # to land in FAILED. flush() first to populate the python-side uuid default used in
+        # the payload and to materialize the device memberships.
         await db.flush()
         # A dynamic-only booking (empty device_ids) never populated the `devices`
         # collection in-memory, so refresh it before the payload builder reads the
         # device_ids association proxy: an unloaded selectin collection would
         # otherwise lazy-load in the sync builder and raise MissingGreenlet (#274).
-        # A booking with non-exclusive physical devices already has the collection
-        # materialized by `add_devices`, so it needs no refresh.
+        # A booking with physical devices already has the collection materialized by
+        # `add_devices`, so it needs no refresh.
         if not data.device_ids:
             await db.refresh(reservation)
-        await enqueue_event(
-            db,
-            OutboxEvent,
-            "herd.reservations.provision_requested",
-            _provision_requested_event(reservation),
-        )
+        await _stage_start(db, reservation)
     await db.commit()
     # expire_on_commit=False keeps the eager-loaded devices collection populated
     # across the commit; a full refresh reloads the scalar columns.
@@ -4213,45 +4231,8 @@ async def create_reservation(
                 return await _lost_activation_race(db, reservation)
             raise UpstreamUnavailable(INVENTORY_RESERVE_FAILED) from exc
 
-        if has_dynamic:
-            # Gated activation (ADR 0004): the exclusive devices are RESERVED,
-            # but the reservation stays PENDING_PROVISION until the execution
-            # service posts the provision result. Stage provision_requested now
-            # that the flip committed cleanly; the callback (or the timeout
-            # backstop) owns the next transition. The self-transition is a
-            # compare-and-swap guard (issue #899): it matches only while the row
-            # is still PENDING_PROVISION, so a cancel that won the flip window
-            # never gets instances requested for it.
-            if not await _claim_provision_transition(
-                db, reservation.id, ReservationStatus.PENDING_PROVISION
-            ):
-                return await _lost_activation_race(db, reservation)
-            await enqueue_event(
-                db,
-                OutboxEvent,
-                "herd.reservations.provision_requested",
-                _provision_requested_event(reservation),
-            )
-        else:
-            # Compare-and-swap into ACTIVE (issue #899): a cancel that committed
-            # during the flip window wins and this call stages no event and creates
-            # no fork.
-            if not await _claim_provision_transition(db, reservation.id, ReservationStatus.ACTIVE):
-                return await _lost_activation_race(db, reservation)
-            # Re-read so the payload reflects the committed row (issue #899).
-            await db.refresh(reservation)
-            # Stage reservation.created in the same transaction that lands the row
-            # in ACTIVE (issue #21), so the event exists iff provisioning
-            # committed. The old fire-and-forget post-commit publish could drop it
-            # if NATS was down.
-            await enqueue_event(
-                db,
-                OutboxEvent,
-                "herd.reservations.created",
-                _reservation_created_event(reservation),
-            )
-        await db.commit()
-        await db.refresh(reservation)
+        if not await _start_stored_booking(db, reservation):
+            return await _lost_activation_race(db, reservation)
 
     # 8. A started booking gets its fork in cabling.
     await _make_fork_of_started_booking(db, reservation)
