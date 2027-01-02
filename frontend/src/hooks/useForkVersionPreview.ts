@@ -9,6 +9,7 @@ import { rejectOnAbort, withClientTimeout } from "@/api/client";
 import {
   FORK_RESTORE_TIMEOUT_MS,
   fetchForkVersion,
+  fetchReservationFork,
   forkWriteMayBeStored,
   forkVersionKey,
   trackForkWrite,
@@ -41,6 +42,23 @@ export function restoreOfflineText(versionNumber: number): string {
   return `v${versionNumber} was not restored, because the browser is offline. Your canvas is unchanged. You can try the restore again once you are back online.`;
 }
 
+/** The draft a restore stored, with the instances the server drew in it. When it cannot be
+ * read, the version itself: the server has the instances all the same, and no Commit takes
+ * one off. */
+async function readRestoredDraft(
+  reservationId: string,
+  version: CanvasData | null,
+): Promise<CanvasData | null> {
+  try {
+    const fork = await withClientTimeout(FORK_RESTORE_TIMEOUT_MS, (bound) =>
+      Promise.race([fetchReservationFork(reservationId), rejectOnAbort(bound)]),
+    );
+    return fork.canvas_data;
+  } catch {
+    return version;
+  }
+}
+
 const NONE_HELD: readonly string[] = [];
 const readNoneHeld = () => Promise.resolve(NONE_HELD);
 
@@ -60,6 +78,9 @@ interface UseForkVersionPreviewParams {
   // The same set read for `canvas` before a restore puts it on screen for editing
   // (TOPO-UI-40); it rejects when the reservation cannot be read.
   readHeldDeviceIds?: (canvas: CanvasData | null) => Promise<readonly string[]>;
+  // The reservation booked dynamic instances. A restore then stores the version with those
+  // the version lacks (TOPO-INST-2), so the canvas to show is read back from the draft.
+  drawsInstances?: boolean;
   // A Commit is out. It carries the canvas it was pressed with, so a restore sent now
   // could be overwritten by it: none is sent until it has ended (issue #2289).
   isCommitting?: boolean;
@@ -133,6 +154,7 @@ export function useForkVersionPreview({
   loadCanvas,
   heldDeviceIds = NONE_HELD,
   readHeldDeviceIds = readNoneHeld,
+  drawsInstances = false,
   isCommitting = false,
   flushAutosave,
   onDraftReplaced,
@@ -345,7 +367,10 @@ export function useForkVersionPreview({
         if (forkWriteMayBeStored(err)) setUnsettledRestore(version.version_number);
         return;
       }
-      onDraftReplaced?.(splitProposalItems(detail.canvas_data, held).nodes);
+      const restored = drawsInstances
+        ? await readRestoredDraft(reservationId, detail.canvas_data)
+        : detail.canvas_data;
+      onDraftReplaced?.(splitProposalItems(restored, held).nodes);
       // Clear the history-view state directly (not via exit(), which would
       // load the stale preserved canvas onto the store first) so the ONLY
       // visible canvas write here is the restored version itself; a null
@@ -354,7 +379,7 @@ export function useForkVersionPreview({
       // inventory read is out left the version on screen as an ordinary, editable
       // canvas that a Commit sent (issue #2241).
       await hydrateAndLoadCanvas(
-        detail.canvas_data ?? { nodes: [], edges: [] },
+        restored ?? { nodes: [], edges: [] },
         (hydrated) => {
           flushSync(() => {
             clearHistoryView();
@@ -362,7 +387,7 @@ export function useForkVersionPreview({
             setUnsettledRestore(null);
             loadCanvas(hydrated);
           });
-          if (mountedRef.current) toastLeftOutProposal(detail.canvas_data, "reservation", held);
+          if (mountedRef.current) toastLeftOutProposal(restored, "reservation", held);
         },
         held,
       );
@@ -370,6 +395,7 @@ export function useForkVersionPreview({
     [
       queryClient,
       readHeldDeviceIds,
+      drawsInstances,
       restoreMutation,
       loadCanvas,
       flushAutosave,

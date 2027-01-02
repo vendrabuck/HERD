@@ -847,7 +847,7 @@ export function forkKey(reservationId: string): (string | undefined)[] {
   return ["reservations", reservationId, "fork"];
 }
 
-async function fetchReservationFork(reservationId: string): Promise<ReservationFork> {
+export async function fetchReservationFork(reservationId: string): Promise<ReservationFork> {
   const resp = await apiClient.get<ReservationFork>(`/reservations/${reservationId}/fork`);
   return resp.data;
 }

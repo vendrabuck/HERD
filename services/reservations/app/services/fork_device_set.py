@@ -46,6 +46,8 @@ class DeviceSet:
     # The topology version the reservation's fork is made from, None for the newest
     # (RES-TOPO-9). Never written after the booking, so it is the same on every try.
     booked_version_id: uuid.UUID | None
+    # Whether a dynamic request made any of the devices. Requests never change (DYN-REQ-3).
+    books_instances: bool = False
 
     def as_fields(self) -> dict:
         """What a call that is judged by the whole set sends of it."""
@@ -82,6 +84,7 @@ async def _read_under_the_lock(
                 Reservation.device_set_number,
                 Reservation.status,
                 Reservation.booked_topology_version_id,
+                Reservation.dynamic_requests.any().label("books_instances"),
             )
             .where(Reservation.id == reservation_id)
             .with_for_update()
@@ -107,7 +110,13 @@ async def _read_under_the_lock(
             )
         )
     ).scalars()
-    found = DeviceSet(number, tuple(device_ids), row.status, row.booked_topology_version_id)
+    found = DeviceSet(
+        number,
+        tuple(device_ids),
+        row.status,
+        row.booked_topology_version_id,
+        row.books_instances,
+    )
     await db.commit()
     return found
 
