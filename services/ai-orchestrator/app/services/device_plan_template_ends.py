@@ -78,6 +78,12 @@ TEMPLATE_UNREAD_TEXT = (
     f"{_AGAIN}"
 )
 
+# What the plan says beside its devices when the template did not stay as it was read back.
+TEMPLATE_CHANGED_MEANWHILE_TEXT = (
+    "Somebody changed, renamed, or deleted the new template while the devices were being created. "
+    "Some of them can be on another template of its name. Check the template and these devices."
+)
+
 # What the devices of the plan say when they were not tried because of their template.
 NO_TEMPLATE_TEXT = "The template was not created, so nothing was sent."
 TEMPLATE_NOT_KNOWN_TEXT = "HERD did not know whether the template was created, so nothing was sent."
@@ -199,6 +205,11 @@ def _difference(planned: PlannedTemplate, found: FoundTemplate) -> str | None:
     return TEMPLATE_CHANGED_TEXT if found.answer.get("modified_by") is not None else None
 
 
+def is_untouched(planned: PlannedTemplate, stored: Mapping[str, Any]) -> bool:
+    """Whether a stored template is as it was reviewed and nobody has changed it since."""
+    return is_as_planned(planned, stored) and stored.get("modified_by") is None
+
+
 def why_no_device(end: StepEnd) -> str | None:
     """Why no device may be created on the template, or None when it was read back and is as it
     was reviewed: the one condition a later step asks for."""
@@ -231,3 +242,10 @@ def template_now(plan: DevicePlan) -> TemplateNow | None:
     if row.outcome is RowOutcome.CREATED:
         reason = end.reason if end.ids or end.reason else TEMPLATE_UNREAD_TEXT
     return TemplateNow(row.outcome, reason, uuid.UUID(end.ids[ID]) if end.ids else None)
+
+
+def stored_template_id(plan: DevicePlan) -> uuid.UUID | None:
+    """The stored template the devices of a plan that is done are on: the one it was made on, or
+    the one its own confirm created and read back. None while HERD has not found that one."""
+    now = template_now(plan)
+    return plan.template_id if now is None else now.id

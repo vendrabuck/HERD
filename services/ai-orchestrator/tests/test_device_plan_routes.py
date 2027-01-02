@@ -84,6 +84,7 @@ def _refusal(resp) -> tuple[int, str]:
 ROUTES = [
     ("POST", "", {"template_id": TEMPLATE_ID, "topology_type": "CLOUD", "text": "x"}),
     ("POST", f"/{uuid.uuid4()}/refine", {"remark": "x"}),
+    ("POST", f"/{uuid.uuid4()}/devices", {"topology_type": "PHYSICAL", "text": "x"}),
     ("POST", f"/{uuid.uuid4()}/confirm", {"fingerprint": "x"}),
     ("POST", f"/{uuid.uuid4()}/again", None),
     ("POST", "/template/proposal", {"text": "x"}),
@@ -120,14 +121,15 @@ async def test_a_user_is_refused_on_every_route_and_a_superadmin_is_not(world, m
 
 
 async def test_only_drafting_and_refining_need_a_provider(world, monkeypatch):
-    plan = await world.plan()
+    plan, on_planned = await world.plan(), await world.plan_of_both()
     monkeypatch.setattr(config_module.settings, "ai_api_key", "")
     monkeypatch.setattr(config_module.settings, "ai_base_url", "")
     refine = await world.client.post(
         f"/admin/plans/{plan['id']}/refine", json={"remark": "x"}, headers=headers()
     )
-    for resp in (await world.draft(), refine):
+    for resp in (await world.draft(), refine, await world.draft_on(on_planned)):
         assert (resp.status_code, resp.json()["detail"]) == (503, AI_NOT_CONFIGURED_DETAIL)
+    assert (await world.confirm_all(on_planned)).status_code == 200
     assert (await world.confirm(plan)).status_code == 200
     assert (await world.get(plan)).status_code == 200
 
