@@ -2073,6 +2073,58 @@ def test_nightly_points_the_results_dir_into_the_workspace_and_uploads_it_on_eve
     assert pb.STATS_ARTIFACT == "nightly-load-stats" and pb.STATS_CSV == "load_stats.csv"
 
 
+# The condition of a nightly step that runs after the load test, passed or failed. A
+# condition with a status function in it replaces the `success()` GitHub adds to every other.
+AFTER_ANY_LOAD_RESULT = "${{ !cancelled() && steps.load_test.outcome != 'skipped' }}"
+
+
+def _hidden_by_a_red_load_test(job: dict) -> list[str]:
+    """The names of the steps after the load test that a failed load test would skip, or
+    that would run without it. A step whose condition asks for `always()`, `failure()`, or
+    the outcome of another step is not one of the test steps, and is left alone."""
+    steps = job["steps"]
+    load = next(i for i, s in enumerate(steps) if "make test-load" in str(s.get("run", "")))
+    if steps[load].get("id") != "load_test" or steps[load].get("continue-on-error"):
+        return [steps[load]["name"]]
+    return [
+        s["name"]
+        for s in steps[load + 1 :]
+        if s.get("if") != AFTER_ANY_LOAD_RESULT
+        and not any(
+            words in str(s.get("if"))
+            for words in ("always()", "failure()", "steps.manual_shots.outcome")
+        )
+    ]
+
+
+def test_a_red_load_test_skips_no_later_test_of_the_nightly():
+    job = _nightly_job()
+    after = [s["name"] for s in job["steps"] if s.get("if") == AFTER_ANY_LOAD_RESULT]
+    assert [name.split(" (")[0] for name in after] == [
+        "Manual screenshots check",
+        "Config Save and Restart",
+    ]
+    assert _hidden_by_a_red_load_test(job) == []
+
+
+@pytest.mark.parametrize(
+    "change, named",
+    [
+        (lambda by: by["Manual"].pop("if"), "Manual"),
+        (lambda by: by["Config"].pop("if"), "Config"),
+        (lambda by: by["Config"].update({"if": "success()"}), "Config"),
+        (lambda by: by["Config"].update({"if": "${{ !cancelled() }}"}), "Config"),
+        (lambda by: by["Load"].pop("id"), "Load"),
+        (lambda by: by["Load"].update({"continue-on-error": True}), "Load"),
+    ],
+    ids=["check", "config", "success", "without-the-load", "no-id", "load-never-red"],
+)
+def test_a_nightly_step_that_a_red_load_test_hides_is_named(change, named):
+    job = _nightly_job()
+    change({s["name"].split()[0]: s for s in job["steps"] if "name" in s})
+    assert [name.split()[0] for name in _hidden_by_a_red_load_test(job)] == [named]
+
+
 # --- Stable stats row names --------------------------------------------------------
 
 _REQUESTERS = {"_auth_get", "_auth_post", "_auth_put", "_auth_delete", "_auth_patch"}

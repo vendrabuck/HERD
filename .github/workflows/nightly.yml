@@ -225,8 +225,11 @@ jobs:
 
       # Fails on a request error and, since issue #1305, on a row of
       # tests/load/p95_budgets.json that recorded no requests, or at least 21 with a p95
-      # over its budget, or 5 to 20 with a median over it.
+      # over its budget, or 5 to 20 with a median over it. The two test steps after it run
+      # whether this step passed or failed, so one slow row does not hide what they find.
+      # When a step before this one failed, this step is skipped, and so are those two.
       - name: Load test (locust, headless)
+        id: load_test
         run: make test-load
 
       # The locust stats of both load runs (issue #1305), kept on EVERY run, green or
@@ -260,6 +263,7 @@ jobs:
       # the run after it.
       - name: Manual screenshots check (seed-manual, then manual-screenshots-check)
         id: manual_shots
+        if: ${{ !cancelled() && steps.load_test.outcome != 'skipped' }}
         continue-on-error: true
         run: |
           make seed-manual
@@ -283,6 +287,7 @@ jobs:
       # reads it from GET /api/config/apply/last when the answer is lost, so the
       # Restart Result panel appears either way (OPS-CONFIG-32, OPS-CONFIG-33).
       - name: Config Save and Restart (real restart path, runs last)
+        if: ${{ !cancelled() && steps.load_test.outcome != 'skipped' }}
         env:
           HERD_E2E_RESTART: "1"
         run: E2E_HOST_BASE_URL="$(make -s gateway-url)" uv run pytest tests/e2e/test_config_playwright.py::test_config_save_and_restart_gated -v --tb=short -p no:randomly
