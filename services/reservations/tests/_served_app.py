@@ -12,7 +12,9 @@ import uvicorn
 @asynccontextmanager
 async def served(app) -> AsyncIterator[str]:
     """Serve `app` and yield its address. Its lifespan is not run: no consumer, no sweep."""
-    config = uvicorn.Config(app, lifespan="off", log_level="warning", ws="none")
+    config = uvicorn.Config(
+        app, lifespan="off", log_level="warning", ws="none", timeout_graceful_shutdown=10
+    )
     server = uvicorn.Server(config)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))

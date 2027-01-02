@@ -247,4 +247,10 @@ async def booked_topology_bench(
                     transport=httpx.ASGITransport(app=app), base_url="http://test"
                 ) as booker,
             ):
-                yield Bench(ledger, cabling, editor, booker, inventory, questions)
+                try:
+                    yield Bench(ledger, cabling, editor, booker, inventory, questions)
+                finally:
+                    # A test that failed in between leaves a question held, and the server
+                    # would wait for it to end.
+                    if questions.hold is not None:
+                        questions.hold.go_on.set()
