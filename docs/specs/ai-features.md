@@ -4427,12 +4427,20 @@ plan yet.
   group of the name, one without a creator too, refuses it; with none it stays not known. A member
   that is not known is looked for in the group: one that is there is `created`, one that is not stays
   not known. Each look takes at most 30 seconds. `not_tried` says why: none of the group's devices
-  was created or found, the ids could not be read, the template changed or could not be read, the
-  group was not created, not known, or changed, or HERD stopped before. A device that was not created
-  is not tried as a member, and the others of its group are. A group that was refused or is not known
-  keeps no other group from being created, and nothing is rolled back. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_groups.py` (`end_of_create`, `settled_group`, `end_of_add`, `settled_members`, `why_not_tried`, `groups_now`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`look_again`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_each_end_of_a_group`, `test_each_end_of_the_members`, `test_a_refusal_names_a_device_and_not_its_id`, `test_a_member_not_known_is_looked_for_at_each_opening`, `test_a_group_not_known_is_looked_for_at_each_opening_and_never_filled_later`, `test_a_group_gets_the_devices_that_were_created`, `test_after_a_template_that_bears_no_device_nothing_is_tried`, `test_after_devices_that_were_not_created_no_group_is_tried`, `test_devices_that_are_not_known_are_in_no_group`, `test_ids_that_cannot_be_read_stop_the_groups`)
+  was created, was found, or is known to be created, the ids could not be read, the template changed
+  or could not be read, the group was not created, not known, or changed, or HERD stopped before. A
+  device that was not created is not tried as a member, and the others of its group are. Nor is one
+  without an id when the ids are read: `created` by then, HERD did not find it on its template; not
+  known by then, since its name could not be read or no device had it, HERD could not tell whether
+  it was created. What was known then is on record, so a later opening that learns of the device
+  gives no other reason. The reason of a group that was stopped ends with one sentence on how to
+  finish it: a created device is in `No Pool` until it is put in a group, and the group can be
+  finished on the Device Groups page. Stopped is a group that was not refused and of which a device
+  that is `created` or `not_known` is `not_tried` or `not_known` as a member; the sentence is gone
+  once no such device is left. A group that was refused or is not known keeps no other group from
+  being created, and nothing is rolled back. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_groups.py` (`end_of_create`, `settled_group`, `end_of_add`, `settled_members`, `without_id`, `why_not_tried`, `groups_now`, `FINISH_BY_HAND_TEXT`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`look_again`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_each_end_of_a_group`, `test_each_end_of_the_members`, `test_a_refusal_names_a_device_and_not_its_id`, `test_a_member_not_known_is_looked_for_at_each_opening`, `test_a_group_not_known_is_looked_for_at_each_opening_and_never_filled_later`, `test_another_admin_who_opens_the_plan_learns_the_same`, `test_a_group_gets_the_devices_that_were_created`, `test_after_a_template_that_bears_no_device_nothing_is_tried`, `test_after_devices_that_were_not_created_no_group_is_tried`, `test_devices_that_are_not_known_are_in_no_group`, `test_a_device_left_out_says_whether_it_was_not_found_or_not_known`, `test_a_group_that_was_stopped_says_how_to_finish_it`, `test_ids_that_cannot_be_read_stop_the_groups`)
 - **AI-NEW-31.** The step of a group and the step of its members have 90 seconds each, 60 for the
   request and 30 to look for what had no answer; in a plan with groups the devices' step has 210, the
   import's 120 and 90 to read what the groups need. A request ends by its step's time and is not sent
@@ -4447,9 +4455,11 @@ plan yet.
   `nothing_left` where only a group was refused. Devices that exist are put in a group on the Device
   Groups page. The groups are stored in `device_plans.new_groups` and counted in `group_count`; a
   plan stored before has none and reads as it did. Going back from that table deletes the open plans
-  with groups and refuses while a confirmed one is stored. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`Basis`, `rehearse_and_store`); `services/ai-orchestrator/app/models/device_plan.py` (`DevicePlan`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_refine_leaves_the_groups_out`, `test_devices_drafted_on_its_template_leave_the_groups_out`, `test_again_plans_devices_and_no_group`, `test_again_has_nothing_to_plan_when_only_a_group_was_refused`); `services/ai-orchestrator/tests/test_device_plan_groups_live_pg.py` (`test_plans_stored_before_a_plan_could_create_groups_stay_as_they_were`, `test_a_plan_a_release_before_this_one_stores_beside_it_creates_no_group`)
+  with groups and refuses while a confirmed one is stored. It locks the table before it counts them,
+  so a confirm that is under way then is waited for and counted; the migration before it, 0011, does
+  the same for plans that create a template. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`Basis`, `rehearse_and_store`); `services/ai-orchestrator/app/models/device_plan.py` (`DevicePlan`); `services/ai-orchestrator/migrations/versions/0012_device_plans_create_groups.py` (`downgrade`); `services/ai-orchestrator/migrations/versions/0011_device_plans_create_a_template.py` (`downgrade`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_refine_leaves_the_groups_out`, `test_devices_drafted_on_its_template_leave_the_groups_out`, `test_again_plans_devices_and_no_group`, `test_again_has_nothing_to_plan_when_only_a_group_was_refused`); `services/ai-orchestrator/tests/test_device_plan_groups_live_pg.py` (`test_plans_stored_before_a_plan_could_create_groups_stay_as_they_were`, `test_a_plan_a_release_before_this_one_stores_beside_it_creates_no_group`, `test_a_plan_confirmed_while_the_migration_goes_back_is_not_deleted`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_template_confirmed_while_its_migration_goes_back_is_not_deleted`)
 
 **Out of scope.** A stored device in a new group and a new device in a stored group, since either
 changes who sees what; user groups and access (slice 5 of #2589); a page (issue #2622); and filling

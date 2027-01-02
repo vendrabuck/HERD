@@ -107,11 +107,20 @@ def _named(name: str, devices="all", **parts) -> dict:
 
 
 def _ends(plan: dict) -> list:
-    """Each group's word, and the word of each of its members."""
-    return [
-        ((g["result"], g["reason"]), [(m["result"], m["reason"]) for m in g["members"]])
-        for g in plan["new_groups"]
-    ]
+    """Each group's word, and the word of each of its members. How to finish a group is taken off
+    its reason, after judging that exactly a group that was stopped says it."""
+    rows, ends = dict(enumerate(outcomes(plan), start=1)), []
+    for group in plan["new_groups"]:
+        members, reason = [(m["result"], m["reason"]) for m in group["members"]], group["reason"]
+        may_be_left = any(
+            rows[member["row"]][0] in ("created", "not_known")
+            and member["result"] in ("not_tried", "not_known")
+            for member in group["members"]
+        )
+        told, by_hand, rest = (reason or "").partition(groups.FINISH_BY_HAND_TEXT)
+        assert bool(by_hand) is (may_be_left and group["result"] != "refused") and not rest
+        ends.append(((group["result"], told.strip() or None if by_hand else reason), members))
+    return ends
 
 
 def _member_requests(world) -> list[tuple[str, list[str]]]:
@@ -673,23 +682,16 @@ class TestTheIds:
         assert second[0] == ("created" if is_member else "not_tried")
         assert (await world.get(made)).json() == done
 
-    @pytest.mark.parametrize(
-        ("first", "second", "why"),
-        [
-            ("missing", "missing", groups.NO_DEVICE_FOUND_TEXT),
-            ("unread", "missing", groups.NO_DEVICE_FOUND_TEXT),
-            ("unread", "unread", groups.NO_DEVICE_KNOWN_TEXT),
-        ],
-    )
-    @pytest.mark.parametrize("has_another", [False, True])
+    @pytest.mark.parametrize("first", ["missing", "unread"])
+    @pytest.mark.parametrize("second", ["missing", "unread"])
+    @pytest.mark.parametrize("grouped", [[[1, 2, 3]], [[1, 2], [3]], [[1], [2], [3]]])
     async def test_a_device_left_out_says_whether_it_was_not_found_or_not_known(
-        self, world, first, second, why, has_another
+        self, world, first, second, grouped
     ):
         """One that was created and is gone, and one whose answer was lost and whose name could not
         be read before the ids were. A later opening learns of the second and not another reason."""
         plan = await _plan(world, devices=3)
-        given = [_named("Leaves")] if has_another else [_named("Leaves", [1, 2]), _named("S", [3])]
-        made = await world.grouped(plan, *given)
+        made = await world.grouped(plan, *(_named(f"G{rows}", rows) for rows in grouped))
         ends, reads = (first, second, "created"), []
 
         def answered(_sent, honest):
@@ -713,11 +715,18 @@ class TestTheIds:
         assert [outcome for outcome, _ in outcomes(done)] == [known[end] for end in ends]
         third = world.inventory.devices["leaf-03"]["id"]
         assert [ids for _, ids in _member_requests(world)] == [[third]]
-        texts = {"missing": groups.DEVICE_NOT_FOUND_TEXT, "unread": groups.DEVICE_NOT_KNOWN_TEXT}
-        left_out = [("not_tried", texts[end]) for end in (first, second)]
-        no_group = [("not_tried", groups.NO_GROUP_TEXT)] * 2
-        wanted = [(("not_tried", why), no_group), (CREATED, [CREATED])]
-        assert _ends(done) == ([(CREATED, [*left_out, CREATED])] if has_another else wanted)
+        alone = {"missing": groups.DEVICE_NOT_FOUND_TEXT, "unread": groups.DEVICE_NOT_KNOWN_TEXT}
+        wanted = []
+        for its in ([ends[row - 1] for row in rows] for rows in grouped):
+            if "created" in its:
+                members = [("not_tried", alone[end]) if end in alone else CREATED for end in its]
+                wanted.append((CREATED, members))
+                continue
+            is_missing = "missing" in its
+            why = groups.NO_DEVICE_FOUND_TEXT if is_missing else groups.NO_DEVICE_KNOWN_TEXT
+            no_group = ("not_tried", groups.NO_GROUP_TEXT)
+            wanted.append((("not_tried", why), [no_group] * len(its)))
+        assert _ends(done) == wanted
         world.inventory.on_search = None
         later = (await world.get(made)).json()
         assert outcomes(later) == [CREATED] * 3 and _ends(later) == _ends(done)
@@ -836,6 +845,40 @@ class TestTheEnds:
         done = (await world.confirm_all(made)).json()
         assert _ends(done) == [(CREATED, [member, member])]
         assert (await world.get(made)).json() == done and _sent(world).count("members") == 1
+
+    @pytest.mark.parametrize(
+        ("hook", "end", "reason"),
+        [
+            (None, None, None),
+            ("on_group", "lost", f"{groups.LOST_GROUP_TEXT} {groups.FINISH_BY_HAND_TEXT}"),
+            ("on_group", "not sent", f"{NOT_SENT_TEXT} {groups.FINISH_BY_HAND_TEXT}"),
+            ("on_group", "refused", "no"),
+            ("on_members", "lost", groups.FINISH_BY_HAND_TEXT),
+            ("on_members", "not sent", groups.FINISH_BY_HAND_TEXT),
+            ("on_members", "refused", None),
+            ("on_list", "lost", f"{groups.DEVICES_NOT_READ_TEXT} {groups.FINISH_BY_HAND_TEXT}"),
+            ("on_import", "refused", groups.NO_DEVICE_CREATED_TEXT),
+            ("on_import", "not sent", groups.NO_DEVICE_CREATED_TEXT),
+        ],
+    )
+    async def test_a_group_that_was_stopped_says_how_to_finish_it(self, world, hook, end, reason):
+        """And no other group says it: one that is whole, one that inventory refused, or one
+        without a device."""
+        made = await world.grouped(await _plan(world))
+
+        def answered(*_):
+            world.inventory.groups.clear()
+            return {
+                "lost": httpx.ReadTimeout("x"),
+                "not sent": httpx.ConnectError("x"),
+                "refused": httpx.Response(403, json={"detail": "no"}),
+            }[end]
+
+        if hook is not None:
+            setattr(world.inventory, hook, answered)
+        done = (await world.confirm_all(made)).json()
+        assert done["new_groups"][0]["reason"] == reason
+        assert (await world.get(made)).json()["new_groups"] == done["new_groups"]
 
     async def test_a_refusal_names_a_device_and_not_its_id(self, world):
         made = await world.grouped(await _plan(world, devices=3))

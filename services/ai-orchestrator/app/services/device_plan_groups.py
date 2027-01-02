@@ -101,6 +101,12 @@ NO_DEVICE_KNOWN_TEXT = (
     "nothing was sent."
 )
 
+# After the reason of a group that was stopped.
+FINISH_BY_HAND_TEXT = (
+    "A device that was created is in No Pool until it is put in a group, and you can finish this "
+    "group on the Device Groups page."
+)
+
 # What a member says when it was not tried.
 DEVICE_NOT_CREATED_TEXT = "The device was not created, so it was not put in the group."
 DEVICE_NOT_FOUND_TEXT = (
@@ -474,13 +480,29 @@ def _group_now(number: int, group: PlannedGroup, results: Results, steps: Steps)
     if step is None:
         why = why_not_tried(group, results, steps) or GROUP_NOT_REACHED_TEXT
         not_tried = RowResult(RowOutcome.NOT_TRIED, why)
-        return GroupNow(not_tried, None, _members_now(number, group, results, steps, None))
+        members = _members_now(number, group, results, steps, None)
+        return GroupNow(_told(not_tried, results, members), None, members)
     end = step.end or StepEnd(Outcome.NOT_KNOWN)
     row = _group_row(end)
     if row.outcome is RowOutcome.CREATED:
         row = replace(row, reason=end.reason)
     made = uuid.UUID(end.ids[ID]) if end.ids else None
-    return GroupNow(row, made, _members_now(number, group, results, steps, end))
+    members = _members_now(number, group, results, steps, end)
+    return GroupNow(_told(row, results, members), made, members)
+
+
+def _told(group: RowResult, results: Results, members: Results) -> RowResult:
+    """The word of a group, with how to finish one that was stopped: a device of it that may exist
+    was not tried as a member, or is not known to be one. A refusal is an answer and no stop."""
+    is_stopped = group.outcome is not RowOutcome.REFUSED and any(
+        results[row].outcome not in _NOT_CREATED
+        and member.outcome in (RowOutcome.NOT_TRIED, RowOutcome.NOT_KNOWN)
+        for row, member in members.items()
+    )
+    if not is_stopped:
+        return group
+    told = (group.reason, FINISH_BY_HAND_TEXT)
+    return replace(group, reason=" ".join(text for text in told if text))
 
 
 def _members_now(
