@@ -11,6 +11,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, s
 from fastapi.responses import JSONResponse, Response
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from herd_common.column_text import ColumnText
+from herd_common.fork_canvas_origin import CanvasOrigin
 from herd_common.fork_device_set import FORK_DEVICE_SET_CHANGED_ERROR
 from herd_common.fork_write_order import FORK_WRITE_EXPIRED_ERROR, WriteOrder
 from herd_common.internal_auth import internal_token_matches
@@ -1350,19 +1351,30 @@ _WIRING_RETRY_ALLOWED_STATUSES = frozenset(
 )
 
 
-class ForkCanvasBody(BaseModel):
-    """Body for PUT /{id}/fork/canvas: the loose draft canvas (matches cabling).
+class ForkWriteBody(BaseModel):
+    """What a draft, a save, and a restore may say of the canvas they write. It is passed on
+    to cabling and read by nothing here.
 
-    `write_order`, here and on the save and the restore, is the place of this canvas among
-    those one page session sends (TOPO-ORDER-1). It is passed on to cabling and read by
-    nothing here; a body without it is stored as the last writer's.
+    `write_order` is the place of this canvas among those one page session sends
+    (TOPO-ORDER-1); without it the canvas is stored as the last writer's. `made_from` is the
+    version it was made from (TOPO-ORDER-4); a save without it is never refused for a newer
+    version, so it can release what another editor committed.
     """
 
-    canvas_data: dict[str, Any]
     write_order: WriteOrder | None = None
+    made_from: CanvasOrigin | None = None
+
+    def as_fields(self) -> dict:
+        return self.model_dump(mode="json", include={"write_order", "made_from"}, exclude_none=True)
 
 
-class ForkSaveBody(BaseModel):
+class ForkCanvasBody(ForkWriteBody):
+    """Body for PUT /{id}/fork/canvas: the loose draft canvas (matches cabling)."""
+
+    canvas_data: dict[str, Any]
+
+
+class ForkSaveBody(ForkWriteBody):
     """Body for POST /{id}/fork/save: the canvas to reconcile (matches cabling).
 
     created_by is not accepted from the client; reservations stamps it with the
@@ -1370,13 +1382,10 @@ class ForkSaveBody(BaseModel):
     """
 
     canvas_data: dict[str, Any]
-    write_order: WriteOrder | None = None
 
 
-class ForkRestoreBody(BaseModel):
+class ForkRestoreBody(ForkWriteBody):
     """Optional body for POST /{id}/fork/versions/{version_id}/restore."""
-
-    write_order: WriteOrder | None = None
 
 
 async def _load_owned_or_admin(
@@ -1447,22 +1456,20 @@ async def _cabling_canvas_write(
     path: str,
     json_body: dict,
     *,
-    write_order: WriteOrder | None,
+    body: ForkWriteBody | None,
     apply_within: float,
 ) -> httpx.Response:
     """Forward one write of a fork's canvas, THE way a draft, a save, and a restore reach
     cabling (issue #2425, RES-FORK-26).
 
-    It carries the caller's `write_order`, when there is one, and `apply_by`, the moment
+    It carries what the caller said of the canvas (`ForkWriteBody`) and `apply_by`, the moment
     its commit must start by, and this service waits `FORK_WRITE_MARGIN_SECONDS` longer
     than that. So a write that is answered here as failed for running out of time is not
     stored afterwards, unless its commit, or a difference between the two services'
     clocks, uses up that margin.
     """
     apply_by = datetime.now(timezone.utc) + timedelta(seconds=apply_within)
-    limits: dict[str, Any] = {"apply_by": apply_by.isoformat()}
-    if write_order is not None:
-        limits["write_order"] = write_order.model_dump(mode="json")
+    limits = {"apply_by": apply_by.isoformat(), **(body.as_fields() if body else {})}
     return await _cabling_fork_call(
         method,
         path,
@@ -1699,7 +1706,7 @@ async def update_reservation_fork_canvas(
             "PUT",
             f"/internal/forks/{reservation_id}/canvas",
             {"canvas_data": body.canvas_data},
-            write_order=body.write_order,
+            body=body,
             apply_within=FORK_DRAFT_APPLY_SECONDS,
         )
     except RuntimeError as exc:
@@ -1846,7 +1853,7 @@ async def _forward_fork_save(
                 "created_by": str(user_id),
                 **devices.as_fields(),
             },
-            write_order=body.write_order,
+            body=body,
             apply_within=max(FORK_SAVE_APPLY_SECONDS - (now - began), 0.0),
         )
 
@@ -2078,7 +2085,7 @@ async def restore_reservation_fork_version(
             "POST",
             f"/internal/forks/{reservation_id}/versions/{version_id}/restore",
             {},
-            write_order=body.write_order if body else None,
+            body=body,
             apply_within=FORK_DRAFT_APPLY_SECONDS,
         )
     except RuntimeError as exc:

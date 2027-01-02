@@ -4,6 +4,7 @@ import {
   forkL3ConfigUnavailableDetail,
   forkL3IntentInvalidDetail,
   forkL3IntentMalformedDetail,
+  forkVersionChangedDetail,
   forkWriteMayBeStored,
 } from "@/api/reservations";
 import { errorDetail } from "@/lib/errors";
@@ -13,10 +14,13 @@ import type {
   ForkL3ConfigUnavailableDetail,
   ForkL3IntentInvalidDetail,
   ForkL3IntentMalformedDetail,
+  ForkVersionChangedDetail,
 } from "@/types/reservation.types";
 
 /** What a failed fork save came to, and what its answer says of it. */
 export interface ForkSaveRefusalDetails {
+  /** The wiring was committed again since this canvas was made (TOPO-ORDER-4). */
+  "newer version": ForkVersionChangedDetail;
   /** Another reservation holds a port the canvas needs (ADR 0006 Decision 4). */
   "port claimed": ForkConflictDetail;
   /** The canvas draws a device the reservation does not hold (issue #701). */
@@ -49,6 +53,7 @@ const reads =
 // The first that reads the answer names the refusal. "may be stored" comes after the ones
 // it would take in: a 503 that says the routes were not checked stored nothing.
 const KINDS = [
+  reads("newer version", forkVersionChangedDetail),
   reads("port claimed", forkConflictDetail),
   reads("device not booked", forkDeviceNotMemberDetail),
   reads("routes refused", forkL3IntentInvalidDetail),

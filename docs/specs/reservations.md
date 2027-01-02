@@ -2932,11 +2932,15 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   ahead, each write has that much less time. In the compose deployment they share one host's
   clock. A connection that breaks before `apply_by` is answered at once, and the write may
   still be stored within its time. The body's optional `write_order` is checked for its
-  shape (422) and passed on as it is (TOPO-ORDER-1); an `apply_by` in the caller's body is
-  ignored. A cabling from before this rule ignores both fields and takes the write as it
-  arrives, and so does this one from a reservations service that sends neither. \
-  Enforced in: `services/reservations/app/routers/reservations.py` (`_cabling_canvas_write`, `_relay_cabling_fork_response`, `ForkCanvasBody`, `ForkSaveBody`, `ForkRestoreBody`); `services/reservations/app/services/reservation_service.py` (`FORK_SAVE_APPLY_SECONDS`, `FORK_DRAFT_APPLY_SECONDS`, `FORK_WRITE_MARGIN_SECONDS`) \
-  Pinned by: `services/reservations/tests/test_fork_write_order.py` (`test_the_order_is_passed_on_and_the_wait_outlasts_the_time_the_write_has`, `test_a_caller_that_names_no_session_is_forwarded_without_an_order`, `test_a_restore_with_no_body_at_all_is_still_forwarded`, `test_the_callers_own_apply_by_is_not_passed_on`, `test_an_order_out_of_shape_is_422_and_nothing_is_forwarded`, `test_a_write_cabling_gave_up_as_too_late_is_503_with_its_words`, `test_a_canvas_older_than_the_stored_one_stays_a_409`); `tests/unit/test_fork_write_time_limits.py` (`test_a_save_has_more_time_than_cablings_routing_pass`, `test_the_page_waits_for_a_restore_longer_than_reservations_does`)
+  shape (422) and passed on as it is (TOPO-ORDER-1), and so is its optional `made_from`, the
+  version the canvas was made from (TOPO-ORDER-4): cabling's 409 `fork_version_changed` to a
+  save is relayed as it is, and nothing is staged. A save that names no version is forwarded
+  without one and can release what another editor committed since its canvas was read. An
+  `apply_by` in the caller's body is ignored. A cabling from before this rule ignores these
+  fields and takes the write as it arrives, and so does this one from a reservations service
+  that sends none. \
+  Enforced in: `services/reservations/app/routers/reservations.py` (`_cabling_canvas_write`, `_relay_cabling_fork_response`, `ForkWriteBody`, `ForkCanvasBody`, `ForkSaveBody`, `ForkRestoreBody`); `services/reservations/app/services/reservation_service.py` (`FORK_SAVE_APPLY_SECONDS`, `FORK_DRAFT_APPLY_SECONDS`, `FORK_WRITE_MARGIN_SECONDS`) \
+  Pinned by: `services/reservations/tests/test_fork_write_order.py` (`test_the_order_is_passed_on_and_the_wait_outlasts_the_time_the_write_has`, `test_a_caller_that_names_no_session_is_forwarded_without_an_order`, `test_a_restore_with_no_body_at_all_is_still_forwarded`, `test_the_callers_own_apply_by_is_not_passed_on`, `test_an_order_out_of_shape_is_422_and_nothing_is_forwarded`, `test_a_write_cabling_gave_up_as_too_late_is_503_with_its_words`, `test_a_canvas_older_than_the_stored_one_stays_a_409`, `test_the_version_the_canvas_was_made_from_is_passed_on`, `test_a_caller_that_names_no_version_is_forwarded_without_one`, `test_a_version_out_of_shape_is_422_and_nothing_is_forwarded`, `test_a_save_refused_for_a_newer_version_is_relayed_whole_and_stages_nothing`); `tests/unit/test_fork_write_time_limits.py` (`test_a_save_has_more_time_than_cablings_routing_pass`, `test_the_page_waits_for_a_restore_longer_than_reservations_does`)
 - **RES-FORK-25.** The owner is told once when a refusal clears. A clear of a stored
   refusal (RES-FORK-21) that writes the row stages `reservation.wiring_unblocked` on
   `herd.reservations.wiring_unblocked` in the same transaction as the write, when the

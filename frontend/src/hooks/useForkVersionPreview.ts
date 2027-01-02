@@ -24,6 +24,7 @@ import { splitProposalItems } from "@/lib/canvasNodes";
 import { previewCanvasOf } from "@/lib/canvasPersist";
 import { toastLeftOutProposal } from "@/lib/leftOutProposal";
 import { errorDetail } from "@/lib/errors";
+import { forkVersionSeen } from "@/lib/forkCanvasOrigin";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 
 export type ForkHistoryViewMode = "idle" | "preview" | "diff";
@@ -61,6 +62,15 @@ async function readRestoredDraft(
 
 const NONE_HELD: readonly string[] = [];
 const readNoneHeld = () => Promise.resolve(NONE_HELD);
+
+/** What a restore needs to know of the version. */
+export type VersionToRestore = Pick<ForkVersionSummary, "id" | "version_number">;
+
+/**
+ * What became of a restore: its canvas is on screen; or nothing changed; or no answer says,
+ * and the canvas held here may not be sent (TOPO-UIFORK-15).
+ */
+export type RestoreOutcome = "restored" | "not restored" | "unknown";
 
 interface UseForkVersionPreviewParams {
   reservationId: string | null;
@@ -120,7 +130,8 @@ export interface UseForkVersionPreviewResult {
   // Exits either preview or diff, restoring the live draft untouched.
   exit: () => void;
 
-  restoreVersion: (version: ForkVersionSummary) => Promise<void>;
+  // Never rejects. `doneText` is said in place of the usual words once it is stored.
+  restoreVersion: (version: VersionToRestore, doneText?: string) => Promise<RestoreOutcome>;
   // True from a restore's confirm until the restored canvas is on screen or the
   // restore has failed, its inventory read included. The canvas on screen for that
   // time is about to be replaced, so callers lock editing and Commit on this. Each
@@ -311,7 +322,11 @@ export function useForkVersionPreview({
   }, [previewErrored, diffErrored]);
 
   const runRestore = useCallback(
-    async (reservationId: string, version: ForkVersionSummary) => {
+    async (
+      reservationId: string,
+      version: VersionToRestore,
+      doneText?: string,
+    ): Promise<RestoreOutcome> => {
       setIsRestoring(true);
       // An edit not yet sent is stored first, and every draft already sent is
       // answered before the restore goes out: one that reached the server after it
@@ -357,16 +372,18 @@ export function useForkVersionPreview({
         if (!onlineManager.isOnline()) toastErrorUntilDismissed(restoreOfflineText(number));
         else if (isCancel(err)) toastErrorUntilDismissed(restoreNotSentText(number));
         else toast.error(errorDetail(err, "Failed to restore version"));
-        return;
+        return "not restored";
       }
       try {
-        await restoreMutation.mutateAsync(version.id);
+        await restoreMutation.mutateAsync({ versionId: version.id, doneText });
       } catch (err: unknown) {
         // `useRestoreForkVersion`'s onError has shown the failure, by the same rule.
         setIsRestoring(false);
-        if (forkWriteMayBeStored(err)) setUnsettledRestore(version.version_number);
-        return;
+        if (!forkWriteMayBeStored(err)) return "not restored";
+        setUnsettledRestore(version.version_number);
+        return "unknown";
       }
+      forkVersionSeen(reservationId, version.version_number);
       const restored = drawsInstances
         ? await readRestoredDraft(reservationId, detail.canvas_data)
         : detail.canvas_data;
@@ -391,6 +408,7 @@ export function useForkVersionPreview({
         },
         held,
       );
+      return "restored";
     },
     [
       queryClient,
@@ -404,10 +422,10 @@ export function useForkVersionPreview({
     ],
   );
   const restoreVersion = useCallback(
-    async (version: ForkVersionSummary) => {
+    async (version: VersionToRestore, doneText?: string): Promise<RestoreOutcome> => {
       // The panel offers no Restore during a Commit and says why.
-      if (!reservationId || isCommitting) return;
-      await trackForkWrite(reservationId, runRestore(reservationId, version));
+      if (!reservationId || isCommitting) return "not restored";
+      return trackForkWrite(reservationId, runRestore(reservationId, version, doneText));
     },
     [reservationId, isCommitting, runRestore],
   );

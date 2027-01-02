@@ -257,6 +257,16 @@
       ],
       "type": "object"
     },
+    "CanvasOrigin": {
+      "properties": {
+        "canvas_id": "anyOf",
+        "version": "integer"
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
     "ConnectionBulkCreate": {
       "properties": {
         "items": "array"
@@ -396,6 +406,7 @@
       "properties": {
         "apply_by": "anyOf",
         "canvas_data": "object",
+        "made_from": "anyOf",
         "write_order": "anyOf"
       },
       "required": [
@@ -489,6 +500,7 @@
         "canvas_data": "anyOf",
         "connections": "array",
         "created_at": "string",
+        "draft_from_version": "integer",
         "draft_restored_from_id": "anyOf",
         "id": "string",
         "l3_routes": "array",
@@ -503,6 +515,7 @@
       "required": [
         "connections",
         "created_at",
+        "draft_from_version",
         "id",
         "reservation_id",
         "status",
@@ -572,6 +585,7 @@
     "ForkRestoreRequest": {
       "properties": {
         "apply_by": "anyOf",
+        "made_from": "anyOf",
         "write_order": "anyOf"
       },
       "required": [],
@@ -597,6 +611,7 @@
         "canvas_data": "object",
         "created_by": "anyOf",
         "device_set_number": "anyOf",
+        "made_from": "anyOf",
         "member_device_ids": "array",
         "write_order": "anyOf"
       },

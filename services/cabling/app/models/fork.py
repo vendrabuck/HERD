@@ -119,6 +119,11 @@ class ReservationFork(Base):
         ),
         nullable=True,
     )
+    # The newest version whose wiring the person who drew the draft had seen (TOPO-ORDER-4,
+    # issue #2387). 1 when that is not known: no canvas of a fork is older than its first.
+    draft_from_version: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=1, server_default="1"
+    )
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
@@ -204,6 +209,9 @@ class ForkVersion(Base):
         ForeignKey(_fork_version_fk, ondelete="SET NULL"),
         nullable=True,
     )
+    # Which canvas of which page it was saved from (`CanvasOrigin.canvas_id`, TOPO-ORDER-4).
+    # NULL for a version no page saved.
+    canvas_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
 
 

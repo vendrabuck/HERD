@@ -303,6 +303,7 @@ function startLab({ booked, draft, saved, someoneElses = false }: LabStart = {})
       expect(body).toEqual({
         canvas_data: canvasOnScreen(),
         write_order: { session_id: expect.any(String), number: expect.any(Number) },
+        made_from: { version: expect.any(Number), canvas_id: expect.any(String) },
       });
       const answer = await at("save", () => {
         lab.versions.push(body.canvas_data);

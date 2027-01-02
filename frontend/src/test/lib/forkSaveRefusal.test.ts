@@ -10,9 +10,20 @@ const answered = (status: number, detail?: unknown) =>
 
 const conflicts = [{ reservation_id: "r", device_id: "a", port: "eth1" }];
 const route = { node_id: "n", device_id: "a", index: 0, reason: "l3_bad_destination", detail: null };
+const line = { device_a_id: "a", port_a: "1", device_b_id: "b", port_b: null };
+const newer = {
+  error: "fork_version_changed",
+  message: "A newer version was committed",
+  current_version: 3,
+  current_version_id: "v-3",
+  released_lines: [line],
+  released_routes: [{ device_id: "a", destination: "10.0.0.0/24" }],
+};
 
 describe("forkSaveRefusal", () => {
   it.each<[string, number, Record<string, unknown>, ForkSaveRefusalKind]>([
+    ["a newer version", 409, newer, "newer version"],
+    ["a newer version of which nothing is released", 409, { ...newer, released_lines: [], released_routes: [] }, "newer version"],
     ["a port claim", 409, { message: "m", conflicts }, "port claimed"],
     ["a port claim that names devices too", 409, { error: "fork_device_not_member", device_ids: ["a"], conflicts }, "port claimed"],
     ["devices not booked", 409, { error: "fork_device_not_member", device_ids: ["a"] }, "device not booked"],
@@ -30,6 +41,23 @@ describe("forkSaveRefusal", () => {
     ["a 504 that names routes not checked", answered(504, { error: "l3_config_unavailable" })],
   ])("%s may be stored", (_name, err) => {
     expect(forkSaveRefusal(err)).toEqual({ kind: "may be stored", detail: true });
+  });
+
+  // The dialog reads each of these fields, so one of another shape is told in words.
+  it.each([
+    { current_version: "3" },
+    { current_version: 2.5 },
+    { current_version_id: undefined },
+    { released_lines: undefined },
+    { released_lines: [{ ...line, device_a_id: null }] },
+    { released_lines: [{ ...line, port_a: undefined }] },
+    { released_routes: undefined },
+    { released_routes: [{ device_id: "a" }] },
+  ])("a newer version that is not in shape is told by its message: %j", (wrong) => {
+    expect(forkSaveRefusal(answered(409, { ...newer, ...wrong }))).toEqual({
+      kind: "refused",
+      detail: newer.message,
+    });
   });
 
   it.each<[string, unknown, string]>([

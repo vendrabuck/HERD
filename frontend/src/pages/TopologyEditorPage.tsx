@@ -109,6 +109,7 @@ import {
   type ResolvedRouteProblem,
 } from "@/lib/l3";
 import { bookingDiffers, isReservableAsSaved } from "@/lib/bookedCanvas";
+import { forkCanvasOpened } from "@/lib/forkCanvasOrigin";
 import { canvasHasUnsavedEdits } from "@/lib/forkDiff";
 import {
   cloneNameOf,
@@ -155,9 +156,11 @@ import {
 } from "@/components/topology-editor/LiveEditBar";
 import { AsBuiltBar } from "@/components/topology-editor/AsBuiltBar";
 import { forkSaveDeviceLabels } from "@/lib/forkSaveResult";
+import { reloadedText } from "@/lib/forkVersionConflict";
 import { TemplateSavedToast } from "@/components/topology-editor/TemplateSavedToast";
 import { TEMPLATE_SAVED_TOAST_MS } from "@/lib/topologyTemplateLinks";
 import { ForkConflictDialog } from "@/components/topology-editor/ForkConflictDialog";
+import { ForkVersionChangedDialog } from "@/components/topology-editor/ForkVersionChangedDialog";
 import { ForkHistoryPanel } from "@/components/topology-editor/ForkHistoryPanel";
 import { ForkVersionPreviewBar } from "@/components/topology-editor/ForkVersionPreviewBar";
 import { HistoryPanel } from "@/components/topology-editor/HistoryPanel";
@@ -588,6 +591,7 @@ function TopologyEditorInner() {
     flushAutosave,
     onDraftReplaced: handleDraftReplaced,
   });
+  const forkPreviewRef = useRef(forkPreview);
   const isHistoryViewActive = forkPreview.isActive;
   // A restore is replacing the stored draft, or may have replaced it and no answer said
   // so: nothing of the canvas held here may be sent over it. The server would take it as
@@ -1149,6 +1153,8 @@ function TopologyEditorInner() {
             applyLoad(held).finally(() => {
               if (!isCurrent()) return;
               ownedTokenRef.current = token;
+              // A cabling from before the field says nothing: no canvas is older than v1.
+              forkCanvasOpened(reservationId!, fork.draft_from_version ?? 1);
               setForkLoaded(true);
               setCanvasReady(true);
             }),
@@ -1189,7 +1195,7 @@ function TopologyEditorInner() {
         });
       }
     }
-  }, [isLiveEdit, fork, topology, loadCanvas, clearTopology, readHeldDeviceIds, heldReadFailure, canvasDevicesHeld]);
+  }, [isLiveEdit, reservationId, fork, topology, loadCanvas, clearTopology, readHeldDeviceIds, heldReadFailure, canvasDevicesHeld]);
 
   // Debounced fork-draft autosave: PUTs the loose canvas a couple of seconds
   // after edits pause and flushes on unmount. Enabled only for an editable
@@ -1989,6 +1995,9 @@ function TopologyEditorInner() {
     commit: commitToReservation,
     saveConflict,
     closeSaveConflict,
+    versionConflict,
+    overwrite: overwriteVersion,
+    closeVersionConflict,
   } = useLiveEditCommit({
     reservationId,
     reservation: liveReservation,
@@ -2007,7 +2016,25 @@ function TopologyEditorInner() {
     setDraftOfVersion,
     setRouteProblems,
     setServerEdgeProblems,
+    // Of the render it is called in: a version may have been opened since the press.
+    endHistoryView: () => forkPreviewRef.current.exit(),
   });
+  // The newest version in place of this canvas: a restore of it, which also stores it as the
+  // draft, draws every instance, and holds the canvas meanwhile (TOPO-UIFORK-20).
+  const handleVersionReload = async () => {
+    if (!versionConflict) return;
+    const { current_version_id: versionId, current_version: number } = versionConflict.detail;
+    const outcome = await forkPreview.restoreVersion(
+      { id: versionId, version_number: number },
+      reloadedText(number),
+    );
+    if (outcome === "not restored") return;
+    if (outcome === "restored") {
+      canvasDevicesHeld.reloaded();
+      setDraftOfVersion(number);
+    }
+    closeVersionConflict();
+  };
 
   // A rename and a route's row write to the canvas when their field loses the focus. A
   // click that moves none (`element.click()`) leaves the field open, so a Commit, a fork
@@ -2021,7 +2048,6 @@ function TopologyEditorInner() {
     }
   }, []);
   const commitRef = useRef(commitToReservation);
-  const forkPreviewRef = useRef(forkPreview);
   useLayoutEffect(() => {
     commitRef.current = commitToReservation;
     forkPreviewRef.current = forkPreview;
@@ -2965,6 +2991,14 @@ function TopologyEditorInner() {
           open={!!saveConflict}
           detail={saveConflict}
           onClose={closeSaveConflict}
+        />
+
+        <ForkVersionChangedDialog
+          conflict={versionConflict}
+          busy={isCommitting || forkPreview.isRestoring}
+          onReload={() => void handleVersionReload()}
+          onOverwrite={() => void trackForkWrite(reservationId!, overwriteVersion())}
+          onKeepEditing={closeVersionConflict}
         />
 
         {diffPair && id && (

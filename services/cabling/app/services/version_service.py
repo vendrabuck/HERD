@@ -49,6 +49,7 @@ async def _commit_with_new_version(
     reapply_pending: Callable[[], Any],
     scope_label: str,
     apply_by: datetime | None = None,
+    numbered: Callable[[int], None] | None = None,
 ) -> None:
     """Allocate ``max+1`` under a unique constraint and commit, with bounded retry.
 
@@ -63,7 +64,8 @@ async def _commit_with_new_version(
     constraint; the loser rolls back, recomputes ``max+1`` against the now-committed
     rows, and retries up to ``_MAX_ALLOCATE_RETRIES``. Past the cap the IntegrityError
     propagates rather than corrupting the version sequence. ``apply_by`` is the moment the
-    commit must start by (``commit_in_time``); past it nothing is committed.
+    commit must start by (``commit_in_time``); past it nothing is committed. ``numbered``
+    is told the number of each try, so the owner row can keep it in the same transaction.
     """
     for attempt in range(_MAX_ALLOCATE_RETRIES):
         max_number = (
@@ -71,6 +73,8 @@ async def _commit_with_new_version(
         ).scalar() or 0
         snapshot.version_number = max_number + 1
         db.add(snapshot)
+        if numbered is not None:
+            numbered(snapshot.version_number)
         try:
             await commit_in_time(db, scope_id, apply_by)
             return
@@ -258,6 +262,7 @@ async def commit_fork_with_new_version(
     snapshot: ForkVersion,
     reconcile: Callable[[], Any] | None = None,
     apply_by: datetime | None = None,
+    numbered: Callable[[int], None] | None = None,
 ) -> None:
     """Commit a fork mutation together with a freshly numbered fork_versions snapshot.
 
@@ -311,4 +316,5 @@ async def commit_fork_with_new_version(
         reapply_pending=_reapply,
         scope_label="fork",
         apply_by=apply_by,
+        numbered=numbered,
     )
