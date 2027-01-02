@@ -106,11 +106,12 @@ class PlanContent:
     from_plan_id: str | None
     source_table: dict[str, Any] | None = None
     new_template: dict[str, Any] | None = None
+    new_groups: list[dict[str, Any]] | None = None
 
 
 # The parts only some plans have. One that is null is left out of the fingerprint, so a plan
 # stored before the part existed keeps the one it was stored with.
-_OPTIONAL_PARTS = ("source_table", "new_template")
+_OPTIONAL_PARTS = ("source_table", "new_template", "new_groups")
 
 
 def fingerprint(content: PlanContent) -> str:
