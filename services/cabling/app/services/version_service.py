@@ -178,6 +178,29 @@ async def read_stored_topology(db: AsyncSession, topology_id: uuid.UUID) -> Row 
     ).one_or_none()
 
 
+async def hold_topology_for_delete(db: AsyncSession, topology_id: uuid.UUID) -> bool:
+    """Lock the topology's row against every other writer until the caller's transaction
+    ends (TOPO-DEL-4). False when it is no longer stored: another request deleted it while
+    this one waited for the lock."""
+    row = select(Topology.id).where(Topology.id == topology_id).with_for_update()
+    return (await db.execute(row)).scalar_one_or_none() is not None
+
+
+async def topology_stays_stored(db: AsyncSession, topology_id: uuid.UUID) -> bool:
+    """Whether the topology is stored once no delete of it is under way (TOPO-DEL-5).
+
+    Waits for one that holds the row (`hold_topology_for_delete`), until it has deleted or
+    given up. ``FOR KEY SHARE`` is the one row lock that waits for a delete and not for a
+    save, which changes no key. SQLite, the unit tests' database, takes no lock.
+    """
+    row = (
+        select(Topology.id)
+        .where(Topology.id == topology_id)
+        .with_for_update(read=True, key_share=True)
+    )
+    return (await db.execute(row)).scalar_one_or_none() is not None
+
+
 class TopologySaveRefused(Exception):
     """A topology save's compare-and-swap matched no row (issue #1813, TOPO-EDIT-7).
 

@@ -13,6 +13,7 @@ httpx.AsyncClient boundary so the strict parser runs for real. One ASGI test
 pins the 409 body as FastAPI serializes it.
 """
 
+import asyncio
 import json
 import uuid
 from unittest.mock import AsyncMock, MagicMock, patch
@@ -291,3 +292,80 @@ async def test_http_409_body_shape():
         app.dependency_overrides.clear()
     assert resp.status_code == 409
     assert resp.json() == {"detail": {"error": "topology_in_use", "reservation_ids": [rid]}}
+
+
+# --- the topology is held while the delete asks (issue #2669) --------------------------------
+
+
+async def _is_stored(topology_id, token="a-token"):
+    """The internal route's answer, over ASGI."""
+
+    async def _get_db():
+        async with TestSession() as db:
+            yield db
+
+    app.dependency_overrides[get_db] = _get_db
+    try:
+        async with AsyncClient(transport=ASGITransport(app=app), base_url="http://test") as client:
+            return await client.get(
+                f"/topologies/{topology_id}/stored/internal", headers={"X-Internal-Token": token}
+            )
+    finally:
+        app.dependency_overrides.pop(get_db)
+
+
+async def test_the_internal_read_says_whether_the_topology_is_stored(monkeypatch):
+    monkeypatch.setattr(reservation_guard.settings, "internal_api_token", "a-token")
+    tid = await _make_topology()
+    there = await _is_stored(tid)
+    assert (there.status_code, there.json()) == (200, {"topology_id": str(tid)})
+    assert (await _is_stored(tid, token="another")).status_code == 403
+    gone = await _is_stored(uuid.uuid4())
+    assert (gone.status_code, gone.json()) == (404, {"detail": "Topology not found"})
+
+
+@pytest.mark.parametrize(
+    ("rows", "answer"), [(["ACTIVE"], 409), (None, 503)], ids=["in use", "no answer"]
+)
+async def test_a_delete_that_did_not_delete_leaves_the_topology_bookable(monkeypatch, rows, answer):
+    monkeypatch.setattr(reservation_guard.settings, "internal_api_token", "a-token")
+    tid = await _make_topology()
+    body = None if rows is None else [_row(tid, status) for status in rows]
+    factory, _ = _reservations(body=body)
+    with patch.object(reservation_guard.httpx, "AsyncClient", factory):
+        with pytest.raises(HTTPException) as exc_info:
+            await _delete(tid)
+    assert exc_info.value.status_code == answer
+    assert (await _is_stored(tid)).status_code == 200
+
+
+async def test_a_topology_another_delete_took_first_is_404_without_asking_reservations():
+    """Two deletes at once: the second one waits for the row, and finds none."""
+    tid = await _make_topology()
+    factory, client = _reservations(body=[])
+    with (
+        patch.object(reservation_guard.httpx, "AsyncClient", factory),
+        patch("app.routes.topologies.hold_topology_for_delete", AsyncMock(return_value=False)),
+        pytest.raises(HTTPException) as exc_info,
+    ):
+        await _delete(tid)
+    assert (exc_info.value.status_code, exc_info.value.detail) == (404, "Topology not found")
+    assert client.get.call_count == 0
+
+
+async def test_the_question_ends_in_the_time_a_booking_waits_for(monkeypatch):
+    """An answer that comes in pieces passes httpx's own timeouts. The check ends all the
+    same, and the row it holds is let go."""
+    monkeypatch.setattr(reservation_guard, "TOPOLOGY_DELETE_CHECK_SECONDS", 0.05)
+    tid = await _make_topology()
+    factory, client = _reservations(body=[])
+
+    async def never(*_args, **_kwargs):
+        await asyncio.sleep(30)
+
+    client.get = never
+    with patch.object(reservation_guard.httpx, "AsyncClient", factory):
+        with pytest.raises(HTTPException) as exc_info:
+            await asyncio.wait_for(_delete(tid), timeout=10)
+    assert exc_info.value.status_code == 503
+    assert await _exists(tid)

@@ -1,3 +1,4 @@
+import asyncio
 import logging
 import uuid
 
@@ -112,13 +113,17 @@ async def blocking_reservations_for_caller(
 # in the expected shape is a 503 and nothing is deleted. The edit-lock callers
 # keep their fail-open behavior unchanged.
 #
-# KNOWN LIMIT (documented, not closed): a reservation created between this
-# check and the delete's commit still lands on a deleted topology. Reservation
-# create validates the topology over HTTP and commits in its own database, so
-# closing the window would need cross-service coordination; the window is the
-# reservation's validate-to-commit time, well under a second.
+# A reservation stored after this check has answered cannot be seen by it. The delete
+# therefore holds the topology's row from before the check to its end, and reservations
+# asks, once the row of a booking is committed, whether the topology is still stored, which
+# waits for that lock (TOPO-DEL-4, TOPO-DEL-5). The booking is refused when it is not.
 
 TOPOLOGY_DELETE_UNVERIFIABLE_DETAIL = "Could not verify topology is not in use"
+
+# The longest the check may take in all, since the topology's row is locked meanwhile. Less
+# than reservations waits for the answer a booking gets after that lock
+# (`TOPOLOGY_STORED_TIMEOUT_SECONDS` in its `reservation_service.py`).
+TOPOLOGY_DELETE_CHECK_SECONDS = 5.0
 
 # Every status the reservations service can report. A status outside this set
 # reads as unverifiable rather than as terminal, so a status added later cannot
@@ -143,7 +148,10 @@ async def find_blocking_reservations_strict(topology_id: uuid.UUID) -> list[str]
     url = f"{settings.reservations_service_url.rstrip('/')}/internal/by-topology/{topology_id}"
     headers = {"X-Internal-Token": settings.internal_api_token}
     try:
-        async with httpx.AsyncClient(timeout=5.0) as client:
+        async with (
+            asyncio.timeout(TOPOLOGY_DELETE_CHECK_SECONDS),
+            httpx.AsyncClient(timeout=TOPOLOGY_DELETE_CHECK_SECONDS) as client,
+        ):
             resp = await client.get(url, headers=headers)
     except Exception as exc:
         logger.error(

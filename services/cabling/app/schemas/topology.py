@@ -225,6 +225,13 @@ class TopologyValidationResponse(BaseModel):
     invalid_routes: list[InvalidRoute] = Field(default_factory=list)
 
 
+class TopologyStoredResponse(BaseModel):
+    """What the internal read of a topology that is stored answers (TOPO-DEL-5). It names
+    the topology, so that the caller can tell the answer from any other 200."""
+
+    topology_id: UUIDStr
+
+
 class StoredTopologyValidationResponse(TopologyValidationResponse):
     """What the internal validate answers: the judgment, and which stored state of the
     topology it judged, all read by one statement (`read_stored_topology`), so that a

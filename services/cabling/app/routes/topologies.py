@@ -20,6 +20,7 @@ from app.schemas.topology import (
     TopologyClone,
     TopologyCreate,
     TopologyDetail,
+    TopologyStoredResponse,
     TopologyUpdate,
     TopologyValidationResponse,
 )
@@ -38,8 +39,10 @@ from app.services.topology_validation import run_full_topology_validation
 from app.services.version_service import (
     TopologySaveRefused,
     commit_topology_save,
+    hold_topology_for_delete,
     read_stored_topology,
     read_topology_version,
+    topology_stays_stored,
 )
 from app.services.visible_devices import resolve_caller_visibility
 
@@ -472,6 +475,25 @@ async def validate_topology_internal(
     )
 
 
+@router.get("/{topology_id}/stored/internal", response_model=TopologyStoredResponse)
+async def read_topology_is_stored(
+    topology_id: uuid.UUID,
+    x_internal_token: str = Header(..., alias="X-Internal-Token"),
+    db: AsyncSession = Depends(get_db),
+):
+    """Service-to-service, X-Internal-Token only: whether the topology is there to stay for a
+    reservation that names it and is stored already (TOPO-DEL-5).
+
+    A delete under way is waited for. So the answer is final: a delete that asks reservations
+    after this one finds the reservation and is refused (TOPO-DEL-2).
+    """
+    if not internal_token_matches(x_internal_token, settings.internal_api_token):
+        raise HTTPException(status_code=403, detail="Invalid internal token")
+    if not await topology_stays_stored(db, topology_id):
+        raise HTTPException(status_code=404, detail="Topology not found")
+    return TopologyStoredResponse(topology_id=topology_id)
+
+
 @router.post("/{topology_id}/validate", response_model=TopologyValidationResponse)
 async def validate_topology(
     topology_id: uuid.UUID,
@@ -539,7 +561,16 @@ async def delete_topology(
     # Issue #977: refuse while a live reservation references the topology (409
     # topology_in_use; 503 when reservations cannot answer). Runs after the 404
     # and the 403 so an unauthorized caller learns nothing about reservations.
-    await assert_topology_deletable(topology_id)
+    # The row is held from before the question until the delete commits or is refused, so a
+    # reservation stored after the answer learns from `read_topology_is_stored` which of the
+    # two it was (TOPO-DEL-4).
+    if not await hold_topology_for_delete(db, topology_id):
+        raise HTTPException(status_code=404, detail="Topology not found")
+    try:
+        await assert_topology_deletable(topology_id)
+    except HTTPException:
+        await db.rollback()
+        raise
 
     await db.delete(topology)
     await db.commit()
