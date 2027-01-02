@@ -19,7 +19,7 @@ which is the living source.
 | Machine | A dynamic instance: what a recipe creates for one reservation, and its device in inventory |
 | Card | A network card of a machine. In HERD it is a port of the machine's device |
 | Host | The hypervisor seen as a switch: the virtual bridge its machines are plugged into |
-| Uplink | A real network port of the hypervisor, cabled into the lab |
+| Uplink | A real network port of the hypervisor, cabled to a Layer 2 switch of the lab. A port cabled to a firewall is a spare port and no uplink |
 | Line | What a person draws in the editor |
 | Link | What exists on the equipment because of a line |
 
@@ -169,8 +169,9 @@ What it costs:
 **What the host's driver must do.** HERD cannot check these:
 
 - a card is created joined to nothing, and a card that left its VLAN is joined to nothing again;
-- a removal touches only the VLAN it names, and succeeds for a card that no longer exists
-  (WIRE-L2-3);
+- a removal touches only the VLAN it names (WIRE-L2-3), and succeeds for a card that no longer
+  exists. `docs/DRIVERS.md` asks for success when a port is not in the VLAN, and does not speak of
+  a port that is gone, so slice 1 adds that;
 - each call ends within `EXECUTION_TIMEOUT_SECONDS`, 30 seconds by default, and not within the 300
   a recipe step has;
 - it honors `untagged` (D5).
@@ -262,8 +263,9 @@ Not taken:
 
 The sentence is "`<name>` has no network port HERD can connect.", the same for a drag and for
 "Connect selected". Most of this is on main since #2657 (TOPO-INST-6). Missing are the machine's
-name in the sentence, and a word when a drag ends on a machine. The sentence stays true later for
-a machine whose recipe reports no cards (D14).
+name in the sentence, and a word when a drag ends on a machine (by the drawing library's rule for
+a closed connection point; not tried in a browser). The sentence stays true later for a machine
+whose recipe reports no cards (D14).
 
 Not taken:
 
@@ -356,13 +358,13 @@ has applied the fork version in which the machine's lines are gone. What waits i
 looked at again, so a stop in between loses nothing.
 
 **When a step fails.** A link that cannot be removed stays owed and is tried again
-(WIRE-TEARDOWN-4). It does not hold up the destroy: a driver must answer success for a port that
-no longer exists, so the owed removal can still finish (RAN). A machine that cannot be destroyed
-keeps its ledger row, its cables, and its device. #2585 asks for the page and the retry, and that
-retry must do the same steps in the same order.
+(WIRE-TEARDOWN-4). It does not hold up the destroy: the host's driver must answer success for a
+card that no longer exists (D3), so the owed removal can still finish (RAN with a mock that does).
+A machine that cannot be destroyed keeps its ledger row, its cables, and its device. #2585 asks for
+the page and the retry, and that retry must do the same steps in the same order.
 
-Taking a machine off stays an act of its own, in Edit Resources. A Commit never does it
-(TOPO-INST-4).
+Taking a machine off stays an act of its own, in Edit Resources, which then asks first and names
+the machine. Today it does not ask (READ). A Commit never takes one off (TOPO-INST-4).
 
 Not taken: A, the machine first. RAN with a pass between the two steps: it left a failed row,
 "recorded hop unresolvable", and the firewall's port still in the VLAN, until the next pass
@@ -385,18 +387,26 @@ Not taken:
 The owner was not asked about these. They follow from the decisions and from what was run, and the
 owner may change them.
 
-1. **A hypervisor is no way through** (DIW-12). A line goes through a hypervisor only when it ends
-   on a machine of it. Otherwise a line between two physical devices could depend on a hypervisor
-   that has nothing to do with it.
+1. **A hypervisor is no way through** (DIW-12). A line goes through a hypervisor only when one of
+   its two ends is cabled to that hypervisor. Otherwise a line between two physical devices could
+   depend on a hypervisor that has nothing to do with it. A firewall on a hypervisor's spare port,
+   or one that is a virtual machine registered by hand (D3, setups 2 and 3), is reached on that
+   port only through the hypervisor, so a line from a lab device to it is built, as today (RAN).
 2. **A request nobody began is asked for again, and fails after a second limit.** D11's clock
    starts when execution begins. A request whose event was lost would never begin, and so never
-   end.
+   end. The second limit counts only time in which execution reports nothing of any other machine.
+   Execution makes one machine at a time, so a request that waits behind others is late for no
+   fault of its own, and by D11 that wait does not count.
 3. **A machine is made only for a request that reservations holds** (DIW-7). Today the event is
    checked against the reservation's status alone, a stated limit of
    `docs/specs/dynamic-resources.md`. That status lasts minutes for a booking and days for a
    running reservation.
 4. **The order of D13 is part of slice 1**, not of a later slice, because from slice 1 on a
    machine has links.
+5. **The route for a machine's cable does not ask the device-group boundary** (D2). Only HERD's own
+   services can call it, and only for a machine and the host its hypervisor names.
+6. **The plain or marked setting is refused a change while a wiring row holds an end of the cable**
+   (D5). The other way is to drive the port again with the new setting.
 
 ## The invariants
 
@@ -410,13 +420,13 @@ one.
 | DIW-3 | Nothing of a machine outlives its reservation unseen: wherever a create or a removal stops, what may exist is recorded, its device included, and can be retried. | Nothing of a machine is removed while its reservation holds it, unless a person took it off. |
 | DIW-4 | A Commit, a restore, or a draft never destroys a machine. | A machine a person took off is destroyed, whatever the canvas draws. |
 | DIW-5 | An added machine that fails or is late never ends a running reservation and never changes its links. | The end of the reservation always ends its added machines, those being made included. |
-| DIW-6 | Links go before the machine, the machine before its cables, and the cables before its device. | On the way up, the device and its cables exist before a line can use them. |
+| DIW-6 | Links go before the machine, the machine before its cables, and the cables before its device. A link whose removal was tried and refused stays recorded as owed and holds up none of them. | On the way up, the device and its cables exist before a line can use them. |
 | DIW-7 | One request makes at most one machine, however often its event arrives, and only a request that reservations holds makes one. | One machine belongs to exactly one request of one reservation. |
 | DIW-8 | HERD never changes the hypervisor's uplink, or the lab switch port it is cabled to, when that cable is `shared`. | An uplink whose cable is not `shared` serves one reservation at a time. |
 | DIW-9 | A cable HERD made for a machine is removed only by HERD. | HERD removes no cable a person recorded. |
 | DIW-10 | A machine made or removed does not change which switches HERD takes to be joined, also for a pass that runs meanwhile. | A cable between switches still does. |
 | DIW-11 | A cloud device that HERD did not make is never joined to a physical device. | A machine with a port is never refused for its type alone. |
-| DIW-12 | No line goes through a hypervisor unless it ends on a machine of it. | The line of a machine always goes through the machine's own host. |
+| DIW-12 | No line goes through a hypervisor unless one of its ends is cabled to it. | A line with an end that is cabled to a hypervisor is not refused for going through it, and the line of a machine always goes through the machine's own host. |
 
 ## Slices
 
@@ -508,9 +518,10 @@ Harder: an administrator who wants this describes the hypervisor twice, once as 
 machines and once as a switch. Cabling holds rows that live for hours. Reservations holds a second
 set of states, beside its own.
 
-Rules that change, each in the pull request that builds it: DYN-REQ-3, DYN-UI-10, DYN-CREATE-21,
-DYN-CREATE-24, DYN-CREATE-25, DYN-DESTROY-2, DYN-DESTROY-6, INV-DYN-1, TOPO-CONN-11,
-TOPO-FABRIC-1, TOPO-PCHOICE-1, TOPO-UI-5, TOPO-INST-6, WIRE-L2-1, WIRE-L2-3, WIRE-GATE-1, and the
+Rules that change, each in the pull request that builds it, and perhaps others: DYN-REQ-3,
+DYN-UI-10, DYN-CREATE-1, DYN-CREATE-21, DYN-CREATE-24, DYN-CREATE-25, DYN-CREATE-26, DYN-DESTROY-2,
+DYN-DESTROY-6, INV-DYN-1, RES-CONFLICT-4, TOPO-CONN-11, TOPO-CONN-15, TOPO-FABRIC-1,
+TOPO-PCHOICE-1, TOPO-UI-5, TOPO-UIFORK-2, TOPO-INST-6, WIRE-L2-1, WIRE-L2-3, WIRE-GATE-1, and the
 "Topology separation" section of `docs/ARCHITECTURE.md`.
 
 ## Alternatives considered as a whole
