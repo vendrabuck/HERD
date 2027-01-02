@@ -18,6 +18,7 @@ from fastapi.responses import Response
 from herd_common.bulk_work import run_bulk_work
 from herd_common.rehearsal import while_client_waits
 from herd_common.validation_errors import body_too_large_error, extends_body_limit
+from pydantic import AwareDatetime
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -32,6 +33,7 @@ from app.services.bulk_service import (
     DEVICE_CSV_TEXT_COLUMNS,
     TEMPLATE_CSV_COLUMNS,
     TEMPLATE_CSV_TEXT_COLUMNS,
+    TemplateRead,
     device_to_record,
     exportable_device_records,
     import_devices,
@@ -157,6 +159,25 @@ async def export_devices(
     )
 
 
+TEMPLATE_READ_HALF_DETAIL = (
+    "template_id and template_updated_at name one state of a template: give both, or neither"
+)
+
+
+def _template_read(
+    template_id: uuid.UUID | None, template_updated_at: AwareDatetime | None
+) -> TemplateRead | None:
+    """The template a device import says it was made from, None when it does not say. Half of
+    it is refused, so a sender never takes the file for judged when it is not."""
+    if template_id is None and template_updated_at is None:
+        return None
+    if template_id is None or template_updated_at is None:
+        raise HTTPException(
+            status_code=status.HTTP_422_UNPROCESSABLE_CONTENT, detail=TEMPLATE_READ_HALF_DETAIL
+        )
+    return TemplateRead(template_id, template_updated_at)
+
+
 @router.post("/devices/import", response_model=BulkImportReport)
 @extends_body_limit(lambda: IMPORT_UPLOAD_BYTES)
 async def import_devices_endpoint(
@@ -165,6 +186,8 @@ async def import_devices_endpoint(
     format: str = Query("json", pattern="^(csv|json)$"),
     dry_run: bool = Query(False),
     create_only: bool = Query(False),
+    template_id: uuid.UUID | None = Query(None),
+    template_updated_at: AwareDatetime | None = Query(None),
     db: AsyncSession = Depends(get_db),
     payload: dict = Depends(require_admin),
 ):
@@ -175,11 +198,17 @@ async def import_devices_endpoint(
     written and the full create/update/skip/reject report is returned. With
     create_only=true a row whose name a stored device has is rejected and changes
     nothing, in a dry run and a commit alike; without it, it updates that device.
+    With template_id and template_updated_at, the two values as GET /templates/{id}
+    answered them, a row is written only on that template and only while it has not
+    changed since; any other row is rejected with the reason.
     """
+    template_read = _template_read(template_id, template_updated_at)
     raw = await _read_capped(file, IMPORT_UPLOAD_BYTES)
     actor_id = uuid.UUID(payload["sub"])
     actor_name = payload.get("username", "")
-    work = import_devices(db, raw, format, dry_run, actor_id, actor_name, create_only)
+    work = import_devices(
+        db, raw, format, dry_run, actor_id, actor_name, create_only, template_read
+    )
     return await (while_client_waits(request, work) if dry_run else work)
 
 
