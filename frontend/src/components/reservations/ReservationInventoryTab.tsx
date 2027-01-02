@@ -4,16 +4,22 @@ import { useDevice } from "@/api/inventory";
 import { CableFarEnds } from "@/components/devices/CableFarEnds";
 import { cableFarEndsByPort } from "@/lib/cableFarEnds";
 import { reservationDeviceLabel, usableName, type DeviceNameState } from "@/lib/deviceLabels";
+import { opensDevicePage } from "@/lib/devicePage";
 import { isAdminRole } from "@/lib/roles";
+import { rowClick } from "@/lib/rowNavigation";
 import { useAuthStore } from "@/stores/authStore";
 import { usePorts } from "@/api/ports";
 import { useDeviceConnections } from "@/api/connections";
 import { LoadError, LoadErrorNotice } from "@/components/ui/LoadError";
 import { loadState, noEntries } from "@/lib/loadState";
 import { ownValue } from "@/lib/ownValue";
+import type { ReservationStatus } from "@/types/reservation.types";
+import { ReservedDeviceName } from "./ReservedDeviceName";
 
 interface Props {
   deviceIds: string[];
+  /** The reservation's status, which says whether its instances still exist. */
+  status: ReservationStatus;
   /** The names the reservation kept (`Reservation.device_names`), for a row's own device only. */
   keptNames?: Readonly<Record<string, string>>;
 }
@@ -134,17 +140,33 @@ function rowNameState(query: ReturnType<typeof useDevice>): DeviceNameState {
     return name === undefined ? { kind: "unnamed" } : { kind: "named", name };
   }
   if (query.isPending) return { kind: "pending" };
-  if (isAxiosError(query.error) && query.error.response?.status === 404) return { kind: "withheld" };
-  return { kind: "failed" };
+  return { kind: answeredNotFound(query) ? "withheld" : "failed" };
 }
 
-function DeviceRow({ deviceId, keptName }: { deviceId: string; keptName: string | undefined }) {
+/** The last read answered 404, also over a device an earlier read returned. */
+function answeredNotFound(query: ReturnType<typeof useDevice>): boolean {
+  return isAxiosError(query.error) && query.error.response?.status === 404;
+}
+
+interface DeviceRowProps {
+  deviceId: string;
+  keptName: string | undefined;
+  reservationStatus: ReservationStatus;
+}
+
+function DeviceRow({ deviceId, keptName, reservationStatus }: DeviceRowProps) {
   const [expanded, setExpanded] = useState(false);
   const panelId = useId();
   const deviceQuery = useDevice(deviceId);
   const device = deviceQuery.data;
   const isAdmin = isAdminRole(useAuthStore((s) => s.user?.role));
   const nameLabel = reservationDeviceLabel(rowNameState(deviceQuery), isAdmin, keptName);
+  // The row's read is the one the device's page makes, so what it answers opens there.
+  const opens = opensDevicePage(
+    answeredNotFound(deviceQuery) ? undefined : device,
+    reservationStatus,
+  );
+  const toggle = () => setExpanded((open) => !open);
   const templateName = device?.template_name ?? "-";
   const status = device?.status ?? "-";
 
@@ -155,29 +177,36 @@ function DeviceRow({ deviceId, keptName }: { deviceId: string; keptName: string 
     MAINTENANCE: "bg-red-100 text-red-700",
   };
 
-  // The header is a disclosure button (issue #1405), the same shape as the
-  // login page's administrator sign-in: aria-expanded carries the state and
-  // aria-controls names a panel that stays mounted while its content does not.
+  // The chevron is a disclosure button (issue #1405): aria-expanded carries the
+  // state and aria-controls names a panel that stays mounted while its content
+  // does not. It stands beside the name, which is a link of its own (issue #2582);
+  // a mouse click anywhere else on the header toggles the ports too.
   return (
     <div className="border-b border-gray-100 last:border-b-0">
-      <button
-        type="button"
-        aria-expanded={expanded}
-        aria-controls={panelId}
-        className="w-full flex items-center gap-3 px-4 py-2.5 text-left cursor-pointer hover:bg-gray-50 focus:outline-none focus:ring-2 focus:ring-inset focus:ring-blue-500"
-        onClick={() => setExpanded((open) => !open)}
+      <div
+        className="flex items-center gap-2 px-3 py-1.5 cursor-pointer hover:bg-gray-50"
+        onClick={rowClick(toggle)}
       >
-        <ChevronIcon expanded={expanded} />
+        <button
+          type="button"
+          aria-expanded={expanded}
+          aria-controls={panelId}
+          aria-label={`${nameLabel.text}, ports`}
+          className="p-1 rounded focus:outline-none focus:ring-2 focus:ring-blue-500"
+          onClick={toggle}
+        >
+          <ChevronIcon expanded={expanded} />
+        </button>
         <span
           className={`text-sm font-medium flex-1 ${nameLabel.named ? "text-gray-800" : "text-gray-500"}`}
         >
-          {nameLabel.text}
+          <ReservedDeviceName deviceId={deviceId} text={nameLabel.text} opens={opens} />
         </span>
         <span className="text-xs text-gray-400">{templateName}</span>
         <span className={`text-xs px-1.5 py-0.5 rounded font-medium ${ownValue(statusColor, status) ?? "bg-gray-100 text-gray-600"}`}>
           {status}
         </span>
-      </button>
+      </div>
       <div id={panelId} className={expanded ? "pl-7 pb-2" : undefined}>
         {expanded && (
           <DevicePortsDetail deviceId={deviceId} />
@@ -187,7 +216,7 @@ function DeviceRow({ deviceId, keptName }: { deviceId: string; keptName: string 
   );
 }
 
-export function ReservationInventoryTab({ deviceIds, keptNames }: Props) {
+export function ReservationInventoryTab({ deviceIds, status, keptNames }: Props) {
   if (deviceIds.length === 0) {
     return <p className="text-sm text-gray-400 text-center py-8">No devices in this reservation.</p>;
   }
@@ -201,7 +230,12 @@ export function ReservationInventoryTab({ deviceIds, keptNames }: Props) {
         </h4>
         <div className="border border-gray-200 rounded overflow-hidden">
           {deviceIds.map((id) => (
-            <DeviceRow key={id} deviceId={id} keptName={keptNames && ownValue(keptNames, id)} />
+            <DeviceRow
+              key={id}
+              deviceId={id}
+              keptName={keptNames && ownValue(keptNames, id)}
+              reservationStatus={status}
+            />
           ))}
         </div>
       </div>

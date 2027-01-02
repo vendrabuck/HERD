@@ -732,9 +732,11 @@ reservation, which is why its numbering starts at DYN-DEVICE-9.
   new device (`inventory.md`, INV-DYN-6), and its visibility is also granted through the
   reservation that holds it: a non-admin sees it, and may name it in a reservation edit
   (RES-PATCH-7), while one of their own `PENDING_PROVISION` or `ACTIVE` reservations holds
-  it, whatever their permission on "No Pool" (`inventory.md`, INV-VIS-9; issue #1030). \
+  it, whatever their permission on "No Pool" (`inventory.md`, INV-VIS-9; issue #1030).
+  Their device list still leaves it out (INV-VIS-4); they open its page from the
+  reservation's dialog (`reservations.md`, RES-VIEW-12; issue #2582). \
   Enforced in: `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`, `_instance_devices_held_by`); `services/reservations/app/routers/reservations.py` (`list_devices_held_by_user`, `update_reservation_by_id`) \
-  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`)
+  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_who_may_read_the_page_of_each_device_of_a_reservation`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`); `tests/e2e/test_reservation_device_pages_playwright.py` (`test_the_holder_opens_their_instances_page_and_an_ended_reservation_offers_none`)
 - **DYN-DEVICE-11.** Reservations treats an instance device like any exclusive device
   when the reservation ends or the device is removed: it is set `AVAILABLE`
   (RES-HOLD-5, RES-PATCH-10) independently of execution's delete, so it is `AVAILABLE`
