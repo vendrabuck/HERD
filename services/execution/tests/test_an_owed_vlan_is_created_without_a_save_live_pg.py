@@ -249,29 +249,41 @@ async def test_a_delete_that_comes_to_a_create_under_way_leaves_the_vlan(session
 
 
 async def test_a_create_and_a_delete_of_one_vlan_never_meet_on_a_switch(sessions):
+    """In every other round the scope gains the switch right after the release asked whether the
+    number is in use, so the delete is driven, and the ticks come to it at some step of it."""
     rng = random.Random("a delete")
-    waited = 0
+    deleted = 0
     for round_ in range(ROUNDS):
         stage = PathStage(sessions)
         stage.rng = rng
         wires = ((stage.s1, P3), (stage.t2, P1))
         await stage.seed_n1()
         await stage.seed_row(P1)
-        beside = []
+        beside, asked = [], asyncio.Event()
+
+        async def _at(step):
+            if step == "after the question":
+                asked.set()
 
         async def _gains_the_switch():
+            if round_ % 2:
+                await asked.wait()
             beside.append(await _another_reservation_on(stage, stage.s1))
-            for _ in range(3):
+            for _ in range(4):
+                await asyncio.sleep(rng.random() * 0.02)
                 await stage.tick_beside(*wires)
 
-        with stage.stand_ins():
+        with stage.stopped(_at), stage.stand_ins():
             await _all_at_once(rng, stage.save_beside(), _gains_the_switch())
         assert stage.meetings == [], round_
-        waited += bool(await _owes(stage, beside[0]))
+        drove = (stage.s1, "delete_vlan") in stage.calls
+        assert drove or not round_ % 2, round_
+        deleted += drove
         await stage.tick(*wires)
         assert await _owes(stage, beside[0]) == [], round_
         assert (stage.s1, stage.vlan) in stage.vlans, round_
         await _let_go(stage, beside[0])
+    assert deleted >= ROUNDS // 2
 
 
 async def test_a_tick_of_a_healthy_lab_sends_one_statement_more(stage, sessions):
