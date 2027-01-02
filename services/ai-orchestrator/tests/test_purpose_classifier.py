@@ -186,3 +186,25 @@ async def test_classify_purpose_passes_categories_and_signals_through():
     )
     assert ai.calls[0]["categories"] == CATEGORIES
     assert ai.calls[0]["signals_block"] == "<purpose_text>demo</purpose_text>"
+
+
+@pytest.mark.parametrize(
+    "entry",
+    [
+        pytest.param({"category": ["other"], "probability": 1.0}, id="category-is-a-list"),
+        pytest.param({"category": {"name": "other"}, "probability": 1.0}, id="category-object"),
+        pytest.param({"category": "other", "probability": float("inf")}, id="infinite"),
+        pytest.param({"category": "other", "probability": 10**400}, id="past-a-float"),
+    ],
+)
+def test_an_entry_that_cannot_be_scored_is_no_answer(entry):
+    """Each is an answer the model can give, and none raises out of the classifier: alone it
+    is nothing usable."""
+    assert normalize_distribution({"distribution": [entry]}, CATEGORIES) is None
+
+
+def test_an_entry_that_names_no_category_leaves_the_others_as_they_are():
+    good = {"category": "other", "probability": 0.5}
+    bad = {"category": ["other"], "probability": 0.5}
+    alone = normalize_distribution({"distribution": [good]}, CATEGORIES)
+    assert normalize_distribution({"distribution": [bad, good]}, CATEGORIES) == alone

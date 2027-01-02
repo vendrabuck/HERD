@@ -20,6 +20,7 @@ from app.services import vlan_service
 from app.services.vlan_service import (
     VLAN_MAX,
     VLAN_MIN,
+    Fabric,
     FabricResolver,
     VlanAllocationContended,
     _derive_vlan_id,
@@ -80,14 +81,59 @@ def _resp(status_code: int, payload=None):
 
 @pytest.mark.asyncio
 async def test_fetch_fabric_id_success(monkeypatch):
-    fabric_id = uuid.uuid4()
-    monkeypatch.setattr(
-        vlan_service.httpx,
-        "AsyncClient",
-        lambda *a, **kw: _FakeClient(resp=_resp(200, {"fabric_id": str(fabric_id)})),
+    """The id and the members; a cabling that does not say the members names none."""
+    fabric_id, member = uuid.uuid4(), str(uuid.uuid4())
+    for named, members in (({}, set()), ({"device_ids": [member]}, {member})):
+        answer = {"fabric_id": str(fabric_id), **named}
+        monkeypatch.setattr(
+            vlan_service.httpx,
+            "AsyncClient",
+            lambda *a, _answer=answer, **kw: _FakeClient(resp=_resp(200, _answer)),
+        )
+        assert await fetch_fabric_id(str(uuid.uuid4())) == Fabric(fabric_id, frozenset(members))
+
+
+async def test_one_answer_stands_for_every_member_it_names():
+    """A switch that an answer names is not looked up again, and the id a switch was looked up
+    with is never replaced by a later one."""
+    other, apart = str(uuid.uuid4()), str(uuid.uuid4())
+    asked: list[str] = []
+
+    async def _fetch(device_id):
+        asked.append(device_id)
+        members = {device_id} if device_id == apart else {SWITCH, other}
+        return Fabric(uuid.uuid4(), frozenset(members | {SWITCH}))
+
+    resolver = FabricResolver(_fetch)
+    first = await resolver.fabric_of(SWITCH)
+    assert await resolver.fabric_of(other) == first
+    assert await resolver.fabric_of(apart) != first
+    assert await resolver.fabric_of(SWITCH) == first
+    assert asked == [SWITCH, apart]
+
+
+async def test_a_number_held_on_a_joined_switch_is_found_by_one_answer(db):
+    """An allocation on another switch of the component keeps its number counted with one
+    lookup, whatever id it was stored with."""
+    other = str(uuid.uuid4())
+    db.add(
+        VlanAssignment(
+            reservation_id=uuid.uuid4(),
+            fabric_id=uuid.uuid4(),
+            vlan_id=_derive_vlan_id(str(FABRIC)),
+            switch_device_ids=[other],
+            status="ACTIVE",
+        )
     )
-    result = await fetch_fabric_id(str(uuid.uuid4()))
-    assert result == fabric_id
+    await db.commit()
+
+    async def _fetch(device_id):
+        return Fabric(uuid.uuid4(), frozenset({SWITCH, other}))
+
+    resolver = FabricResolver(_fetch)
+    fabric = await resolver.fabric_of(SWITCH)
+    number = await find_or_assign_vlan(db, str(FABRIC), fabric, [SWITCH], resolver)
+    assert number != _derive_vlan_id(str(FABRIC))
 
 
 @pytest.mark.parametrize("status", [403, 404, 500, 503])

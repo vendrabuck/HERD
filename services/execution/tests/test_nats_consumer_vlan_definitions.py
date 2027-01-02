@@ -1656,7 +1656,7 @@ async def test_record_allocation_defined_appends_to_the_row_as_it_stands_not_a_s
 
 
 async def test_trim_removes_only_the_deleted_switches_from_the_row_as_it_stands():
-    from app.services.vlan_service import trim_allocation_definitions
+    from app.services.vlan_service import NumberHold, settle_deletes
 
     alloc = await _seed_allocation(RES_ID, FABRIC, 100, [SW_L2], [SW_L2, SW_MID])
     async with TestSessionLocal() as stale:
@@ -1667,23 +1667,24 @@ async def test_trim_removes_only_the_deleted_switches_from_the_row_as_it_stands(
                 update(VlanAssignment)
                 .where(VlanAssignment.id == alloc)
                 .values(
+                    status="RELEASED",
                     defined_switch_ids=[SW_L2, SW_MID, SW_L2_B],
                     created_switch_ids=[SW_L2, SW_MID, SW_L2_B],
                 )
             )
             await other.commit()
         assert copy.defined_switch_ids == [SW_L2, SW_MID], "the copy from before"
-        await trim_allocation_definitions(stale, alloc, [SW_L2])
+        await settle_deletes(stale, alloc, [SW_L2], NumberHold(None))
     row = (await _allocations_by_id([alloc]))[alloc]
     assert row.defined_switch_ids == [SW_MID, SW_L2_B]
     assert row.created_switch_ids == [SW_MID, SW_L2_B]
 
 
 async def test_trim_of_an_absent_allocation_is_a_no_op():
-    from app.services.vlan_service import trim_allocation_definitions
+    from app.services.vlan_service import NumberHold, settle_deletes
 
     async with TestSessionLocal() as s:
-        await trim_allocation_definitions(s, uuid.uuid4(), [SW_L2])
+        await settle_deletes(s, uuid.uuid4(), [SW_L2], NumberHold(None))
 
 
 async def test_release_trim_keeps_a_switch_listed_after_the_winners_re_read():

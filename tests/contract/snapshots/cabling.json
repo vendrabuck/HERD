@@ -382,11 +382,13 @@
       "properties": {
         "component_size": "integer",
         "device_id": "string",
+        "device_ids": "array",
         "fabric_id": "string"
       },
       "required": [
         "component_size",
         "device_id",
+        "device_ids",
         "fabric_id"
       ],
       "type": "object"

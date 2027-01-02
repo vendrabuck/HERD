@@ -26,6 +26,8 @@ export const PURPOSE_CLASSIFY_OUTCOME_MESSAGES: Record<
   transient:
     "The AI orchestrator could not take the request right now. Check its status, then try again.",
   failed: "Classification failed. Check the AI orchestrator logs, then try again.",
+  unusable:
+    "The AI's answer could not be used, so there is no suggestion. Try again. If it keeps happening, check the AI orchestrator logs: the answer may be cut off at AI_MAX_TOKENS.",
   forbidden:
     "The AI orchestrator refused the request. Check that its internal token matches this service.",
 };

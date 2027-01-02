@@ -474,9 +474,9 @@ class PurposeBackfillResponse(BaseModel):
 class PurposeClassifyTriggerResponse(BaseModel):
     """Body of POST /admin/purpose-review/{id}/classify (issue #808).
 
-    outcome is the reconciler's own outcome vocabulary
-    (app.services.purpose_service.classify_purpose_one): "ok", "timeout",
-    "transient", "failed", or "forbidden". A non-"ok" outcome still answers
+    outcome is the reconciler's outcome vocabulary as
+    app.services.purpose_service.outcome_for_classify_now answers it: "ok", "timeout",
+    "transient", "failed", "unusable", or "forbidden". A non-"ok" outcome still answers
     200: the request itself succeeded, the classification attempt did not,
     and outcome says why. purpose_suggestion is the stored suggestion after
     this call (only "ok" ever sets one) or null.
