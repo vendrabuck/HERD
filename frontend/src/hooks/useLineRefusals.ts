@@ -69,15 +69,20 @@ export function useLineRefusals(nodes: Node<CanvasNodeData>[], takesLines: boole
     [nodes],
   );
 
+  const clickedFrom = useRef<string | null>(null);
+
   // A drag: the node whose handle React Flow took, else the one under the pointer.
   const onConnectEnd: OnConnectEnd = useCallback(
-    (event, { fromNode, toNode }) => refuseInstance(fromNode?.id, toNode?.id ?? nodeIdUnder(event)),
+    (event, { fromNode, toNode }) => {
+      clickedFrom.current = null;
+      refuseInstance(fromNode?.id, toNode?.id ?? nodeIdUnder(event));
+    },
     [refuseInstance],
   );
 
-  // Two clicks: one on a handle starts a line, and the next on an instance is
-  // answered as its end. Only once, so that later clicks select it in silence.
-  const clickedFrom = useRef<string | null>(null);
+  // Two clicks: one on a handle starts a line, and the next on another node is its end.
+  // An instance answers it. Any other node, or a drag since, ends the wait, so that a later
+  // click selects an instance in silence.
   const onClickConnectStart: OnConnectStart = useCallback((_event, { nodeId }) => {
     clickedFrom.current = nodeId;
   }, []);
@@ -86,7 +91,8 @@ export function useLineRefusals(nodes: Node<CanvasNodeData>[], takesLines: boole
   }, []);
   const onNodeClick: NodeMouseHandler<Node<CanvasNodeData>> = useCallback(
     (_event, node) => {
-      if (!isInstanceNode(node)) return;
+      // The click on the handle reaches the handle's own node too.
+      if (node.id === clickedFrom.current) return;
       refuseInstance(clickedFrom.current, node.id);
       clickedFrom.current = null;
     },

@@ -119,12 +119,22 @@ describe("two clicks, a handle and then a node", () => {
     const { result } = hook();
     start(result, "fw");
     click(result, "fw");
-    click(result, "fw2");
     expect(toastError).not.toHaveBeenCalled();
     click(result, "vm");
     click(result, "vm2");
     click(result, "vm");
     expect(toastError.mock.calls).toEqual(REFUSED);
+  });
+
+  it.each([
+    ["a click on another node", (result: Hook) => click(result, "fw2")],
+    ["a drag", (result: Hook) => endDrag(result, "fw", "fw2", true)],
+  ])("say nothing on an instance after %s in between", (_what, between) => {
+    const { result } = hook();
+    start(result, "fw");
+    between(result);
+    click(result, "vm");
+    expect(toastError).not.toHaveBeenCalled();
   });
 
   it("say nothing on an instance when no line was started, or when it was finished", () => {
