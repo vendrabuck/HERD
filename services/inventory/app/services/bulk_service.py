@@ -1066,8 +1066,7 @@ async def import_templates(
 def _template_update(
     raw_row: dict[str, Any],
     stored_type: str,
-    driver_id: uuid.UUID | None,
-    hypervisor_id: uuid.UUID | None,
+    references: Mapping[str, uuid.UUID | None],
     sections: Any,
     poll: int | None,
 ) -> TemplateUpdate:
@@ -1089,11 +1088,7 @@ def _template_update(
             raise _RowReasonError(
                 TEMPLATE_OF_ANOTHER_TYPE_REASON.format(stored=stored_type, named=named_type)
             )
-    update_kwargs: dict[str, Any] = {}
-    if driver_id is not None:
-        update_kwargs["driver_id"] = driver_id
-    if hypervisor_id is not None:
-        update_kwargs["hypervisor_id"] = hypervisor_id
+    update_kwargs: dict[str, Any] = {k: v for k, v in references.items() if v is not None}
     if _given_cell(raw_row, "exclusive") is not None:
         update_kwargs["exclusive"] = _coerce_bool(raw_row["exclusive"], True)
     for field in ("icon", "description", "vendor", "model", "part_number"):
@@ -1113,13 +1108,34 @@ async def _template_named(db: AsyncSession, name: str) -> DeviceTemplate | None:
     return (await db.execute(stmt)).scalar_one_or_none()
 
 
+# What a template row names by name, with the field of the template each fills.
+TEMPLATE_REFERENCES = {
+    "driver_name": ("driver", "driver_id"),
+    "hypervisor_name": ("hypervisor", "hypervisor_id"),
+}
+
+
+def _template_references(
+    raw_row: dict[str, Any], ids_by_name: Mapping[str, Mapping[str, uuid.UUID]]
+) -> tuple[dict[str, uuid.UUID | None], str | None]:
+    """The ids of what the row names, None for a cell it does not give, by the template's
+    field; and the reason the row is rejected for, when a name it gives is not stored."""
+    references: dict[str, uuid.UUID | None] = {}
+    for column, (kind, field) in TEMPLATE_REFERENCES.items():
+        stored = ids_by_name[column]
+        named = _reference_cell(raw_row, column, stored)
+        if named and named not in stored:
+            return {}, f"{kind} not found by name: {named!r}"
+        references[field] = stored[named] if named else None
+    return references, None
+
+
 async def _import_template_row(
     db: AsyncSession,
     index: int,
     raw_row: dict[str, Any],
     name: str,
-    driver_ids_by_name: Mapping[str, uuid.UUID],
-    hypervisor_ids_by_name: Mapping[str, uuid.UUID],
+    ids_by_name: Mapping[str, Mapping[str, uuid.UUID]],
     actor_id: uuid.UUID,
     create_only: bool,
 ) -> RowResult:
@@ -1131,14 +1147,9 @@ async def _import_template_row(
     if refused is not None:
         return refused
 
-    driver_name = _reference_cell(raw_row, "driver_name", driver_ids_by_name)
-    driver_id = driver_ids_by_name.get(driver_name) if driver_name else None
-    if driver_name and driver_id is None:
-        return _rejected(index, name, f"driver not found by name: {driver_name!r}")
-    hypervisor_name = _reference_cell(raw_row, "hypervisor_name", hypervisor_ids_by_name)
-    hypervisor_id = hypervisor_ids_by_name.get(hypervisor_name) if hypervisor_name else None
-    if hypervisor_name and hypervisor_id is None:
-        return _rejected(index, name, f"hypervisor not found by name: {hypervisor_name!r}")
+    references, unknown = _template_references(raw_row, ids_by_name)
+    if unknown is not None:
+        return _rejected(index, name, unknown)
 
     sections = _coerce_json_cell(raw_row.get("sections"), [])
     poll = _coerce_int(raw_row.get("poll_interval_seconds"))
@@ -1152,8 +1163,7 @@ async def _import_template_row(
         create = TemplateCreate(
             name=name,
             template_type="device" if template_type is None else template_type,
-            driver_id=driver_id,
-            hypervisor_id=hypervisor_id,
+            **references,
             exclusive=exclusive,
             icon=_given_cell(raw_row, "icon"),
             description=_given_cell(raw_row, "description"),
@@ -1166,9 +1176,7 @@ async def _import_template_row(
         await create_template(db, create, created_by=actor_id)
         return RowResult(row=index, action="create", identity=name)
 
-    update = _template_update(
-        raw_row, existing.template_type, driver_id, hypervisor_id, sections, poll
-    )
+    update = _template_update(raw_row, existing.template_type, references, sections, poll)
     updated = await update_template(db, existing.id, update, modified_by=actor_id)
     if updated is None:
         # Another request deleted the template after the lookup above: the row is refused
@@ -1192,10 +1200,10 @@ async def _import_template_rows(
     # cached ORM object on a later row would trigger an async lazy-refresh and
     # raise. Only the id is needed downstream.
     driver_rows = (await db.execute(select(DriverPackage))).scalars().all()
-    driver_ids_by_name = {d.name: d.id for d in driver_rows}
+    ids_by_name = {"driver_name": {d.name: d.id for d in driver_rows}}
     # issue #1024: a dynamic template's hypervisor resolves by name the same way.
     hypervisor_rows = (await db.execute(select(Hypervisor.name, Hypervisor.id))).all()
-    hypervisor_ids_by_name = {hv_name: hv_id for hv_name, hv_id in hypervisor_rows}
+    ids_by_name["hypervisor_name"] = {hv_name: hv_id for hv_name, hv_id in hypervisor_rows}
 
     for index, raw_row in enumerate(rows):
         shape_reason = _row_shape_reason(raw_row)
@@ -1209,8 +1217,7 @@ async def _import_template_rows(
                 index,
                 raw_row,
                 name,
-                driver_ids_by_name,
-                hypervisor_ids_by_name,
+                ids_by_name,
                 actor_id,
                 create_only,
             )
