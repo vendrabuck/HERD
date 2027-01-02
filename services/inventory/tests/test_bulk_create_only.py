@@ -488,7 +488,7 @@ async def test_the_mode_leaves_every_column_of_a_template_that_an_import_writes(
         "Y ": DEVICE_TEMPLATE,
         "  ": DEVICE_TEMPLATE,
         "Port": PORT_TEMPLATE,
-        "Dynamic": DYNAMIC_TEMPLATE,
+        "Dynamic": {**DYNAMIC_TEMPLATE, "port_template_name": "Port"},
     }
     body = _file("templates", [{"name": name, **row} for name, row in rows.items()], fmt)
     before = await _stored_templates()

@@ -23,28 +23,28 @@ from app.services.hypervisor_switch import (
 )
 from app.services.live_ledger import HYPERVISOR_SWITCH_LIVE_ROWS_DETAIL, LIVE_ROWS_UNKNOWN_DETAIL
 from fastapi import HTTPException
-from sqlalchemy import select
+from sqlalchemy import event, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._machine_lab import INTERNAL, L2, OTHER_TYPES, USER, open_lab
 
-engine = create_async_engine("sqlite+aiosqlite:///:memory:", echo=False)
-SessionLocal = async_sessionmaker(engine, expire_on_commit=False)
-
 
 @pytest.fixture
 async def lab():
+    engine = create_async_engine("sqlite+aiosqlite:///:memory:")
+
+    @event.listens_for(engine.sync_engine, "connect")
+    def _enforce_foreign_keys(dbapi_connection, _record):
+        cursor = dbapi_connection.cursor()
+        cursor.execute("PRAGMA foreign_keys=ON")
+        cursor.close()
+
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-        # SQLite checks no foreign key unless it is told to.
-        await conn.exec_driver_sql("PRAGMA foreign_keys=ON")
-    secret = AsyncMock()
-    with patch("app.services.hypervisor_service.validate_secret_exists", secret):
-        async with open_lab(SessionLocal) as made:
+    with patch("app.services.hypervisor_service.validate_secret_exists", AsyncMock()):
+        async with open_lab(async_sessionmaker(engine, expire_on_commit=False)) as made:
             yield made
-    async with engine.begin() as conn:
-        await conn.exec_driver_sql("PRAGMA foreign_keys=OFF")
-        await conn.run_sync(Base.metadata.drop_all)
+    await engine.dispose()
 
 
 def _body(name: str, switch: str | None) -> dict:
@@ -57,8 +57,8 @@ def _body(name: str, switch: str | None) -> dict:
     }
 
 
-async def _named() -> dict[str, str | None]:
-    async with SessionLocal() as db:
+async def _named(lab) -> dict[str, str | None]:
+    async with lab.sessions() as db:
         rows = await db.execute(select(Hypervisor.name, Hypervisor.switch_device_id))
         return {name: device and str(device) for name, device in rows}
 
@@ -76,7 +76,7 @@ async def test_a_hypervisor_names_its_switch_device_on_every_read(lab):
     lab.caller = dict(USER)
     for method, target in (("GET", path), ("GET", "/hypervisors"), ("PUT", path)):
         await lab.send(method, target, 403, json={"switch_device_id": None})
-    assert await _named() == {"h": device["id"]}
+    assert await _named(lab) == {"h": device["id"]}
 
 
 @pytest.mark.parametrize("way", ["create", "update"])
@@ -93,19 +93,19 @@ async def test_only_a_layer_2_switch_can_be_named(lab, way, what):
         wanted = (await lab.ports(machine["id"]))[0]["id"]
     else:
         wanted = (await lab.device("d", what))["id"]
-    before = await _named()
+    before = await _named(lab)
     if way == "create":
         resp = await lab.send("POST", "/hypervisors", 422, json=_body("new", wanted))
     else:
         path = f"/hypervisors/{await lab.hypervisor('h')}"
-        before = await _named()
+        before = await _named(lab)
         body = {"switch_device_id": wanted, "description": "x"}
         resp = await lab.send("PUT", path, 422, json=body)
         assert (await lab.send("GET", path, 200)).json()["description"] is None
     unknown = what in ("no device", "a port's id")
     expected = SWITCH_DEVICE_UNKNOWN_DETAIL if unknown else SWITCH_DEVICE_TYPE_DETAIL
     assert resp.json()["detail"] == expected
-    assert await _named() == before
+    assert await _named(lab) == before
 
 
 @pytest.mark.parametrize("way", ["create", "update"])
@@ -118,7 +118,7 @@ async def test_a_device_stands_for_one_hypervisor(lab, way):
         path = f"/hypervisors/{await lab.hypervisor('second')}"
         resp = await lab.send("PUT", path, 409, json={"switch_device_id": device["id"]})
     assert resp.json()["detail"] == ("Hypervisor 'first' already names this device as its switch")
-    assert {n: d for n, d in (await _named()).items() if d} == {"first": device["id"]}
+    assert {n: d for n, d in (await _named(lab)).items() if d} == {"first": device["id"]}
     # A taken name is still a taken name.
     other = await lab.device("other")
     resp = await lab.send("POST", "/hypervisors", 409, json=_body("first", other["id"]))
@@ -178,10 +178,10 @@ async def test_a_named_device_is_given_up_only_while_no_instance_lives(
             else (503, LIVE_ROWS_UNKNOWN_DETAIL)
         )
         assert (resp.status_code, resp.json()["detail"]) == (status, detail)
-        assert await _named() == {"h": ids[stored]}
+        assert await _named(lab) == {"h": ids[stored]}
     else:
         assert resp.status_code == 200, resp.text
-        assert await _named() == {"h": ids[stored if sent is ... else sent]}
+        assert await _named(lab) == {"h": ids[stored if sent is ... else sent]}
 
 
 async def test_a_hypervisor_deleted_while_its_row_is_waited_for_is_unknown(lab):
@@ -191,7 +191,7 @@ async def test_a_hypervisor_deleted_while_its_row_is_waited_for_is_unknown(lab):
     with patch("app.services.hypervisor_service._lock_hypervisor_row", gone):
         resp = await lab.send("PUT", path, 404, json={"switch_device_id": device})
     assert resp.json()["detail"] == "Hypervisor not found"
-    assert await _named() == {"h": None}
+    assert await _named(lab) == {"h": None}
 
 
 async def test_a_named_device_is_not_deleted_until_it_is_taken_off(lab):
@@ -217,7 +217,7 @@ async def test_a_deleted_hypervisor_lets_its_device_go(lab):
     hypervisor = await lab.hypervisor("h", switch_device_id=uuid.UUID(device))
     await lab.send("DELETE", f"/hypervisors/{hypervisor}", 204)
     await lab.send("POST", "/hypervisors", 201, json=_body("next", device))
-    assert await _named() == {"next": device}
+    assert await _named(lab) == {"next": device}
 
 
 @pytest.mark.parametrize("named", [True, False])
@@ -270,7 +270,7 @@ async def test_other_edits_of_a_named_device_its_template_and_its_driver_go_on(l
     await lab.send("PUT", path, 200, json={"vendor": "w", "driver_id": device["driver_id"]})
     body = {"name": "other", "connection_type": L2}
     await lab.send("PUT", f"/drivers/{device['driver_id']}", 200, json=body)
-    async with SessionLocal() as db:
+    async with lab.sessions() as db:
         assert (await db.get(Device, uuid.UUID(device["id"]))).name == "renamed"
 
 

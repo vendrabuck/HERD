@@ -788,6 +788,7 @@ async def test_app_shutdown_cancels_queued_storage_calls_and_does_not_wait_for_r
         with (
             patch.object(main, "create_all_and_stamp", AsyncMock()),
             patch.object(main, "_seed_no_pool", AsyncMock()),
+            patch.object(main, "ensure_network_card_template", AsyncMock()),
             patch.object(main, "init_storage", lambda: None),
             # No broker here (issue #1945): the connect fails at once, and the relay
             # is a stand-in that returns.

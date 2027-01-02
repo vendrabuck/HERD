@@ -1352,6 +1352,7 @@ _TEMPLATE_CELLS = {
         "hypervisor not found by name: 'Nope'",
         _needs("row: Value error, Dynamic templates must have a hypervisor"),
     ),
+    "port_template_name": ("eth-other", "Nope", "port template not found by name: 'Nope'", None),
     "exclusive": (False, "banana", _NOT_A_BOOLEAN_REASON, True),
     "icon": ("new", "a\0b", f"icon: {_NUL_REASON}", None),
     "description": ("new", "a\0b", f"description: {_NUL_REASON}", None),
@@ -1397,10 +1398,20 @@ async def test_a_template_row_and_the_template_then_stored_agree_for_every_colum
         await add_driver(client, name, kind)
     for name in ("hv", "hv-other"):
         await add_hypervisor(TestSessionLocal, name)
+    ports = [
+        {"name": name, "template_type": "port", "sections": _one_field_section("old")}
+        for name in ("eth", "eth-other")
+    ]
+    assert await _import_templates(client, ports, "json", False) == [
+        ("eth", "create", None),
+        ("eth-other", "create", None),
+    ]
+    port_records = await _template_records(client)
     device = {
         "template_type": "device",
         "driver_name": "Mgmt",
         "hypervisor_name": None,
+        "port_template_name": None,
         "exclusive": True,
         "icon": "old",
         "description": "old",
@@ -1415,10 +1426,11 @@ async def test_a_template_row_and_the_template_then_stored_agree_for_every_colum
         "template_type": "dynamic",
         "driver_name": "Recipe",
         "hypervisor_name": "hv",
+        "port_template_name": "eth",
     }
     seeded, items, expected, held = [], [], [], {}
     for column, (fits, unfit, reason, default) in _TEMPLATE_CELLS.items():
-        base = dynamic if column == "hypervisor_name" else device
+        base = dynamic if column in ("hypervisor_name", "port_template_name") else device
         for case in ("fits", "unfit", "empty", "absent"):
             name = f"{column} {case}"
             full = {"name": name, **base}
@@ -1446,7 +1458,7 @@ async def test_a_template_row_and_the_template_then_stored_agree_for_every_colum
         made = await _import_templates(client, seeded, "json", False)
         assert made == [(row["name"], "create", None) for row in seeded]
     assert await _import_templates(client, items, fmt, dry_run) == expected
-    assert await _template_records(client) == held
+    assert await _template_records(client) == held | port_records
 
 
 @pytest.mark.asyncio

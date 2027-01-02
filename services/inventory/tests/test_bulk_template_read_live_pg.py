@@ -297,8 +297,9 @@ async def test_every_write_of_a_template_moves_its_version(client, sessions):
         "exclusive": False,
         "poll_interval_seconds": 77,
     }
-    # A device template has no hypervisor, so no update of one can change it.
-    assert set(values) == set(TemplateUpdate.model_fields) - {"hypervisor_id"}
+    # A device template has no hypervisor and no port template, so no update of one can
+    # change either.
+    assert set(values) == set(TemplateUpdate.model_fields) - {"hypervisor_id", "port_template_id"}
     template = await _template(client, sessions)
     for n, (key, value) in enumerate(values.items()):
         resp = await client.put(f"/templates/{template['id']}", json={key: value})
