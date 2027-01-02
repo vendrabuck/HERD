@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from herd_common.outbox import enqueue_event
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import Row, and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -23,7 +23,16 @@ from app.models.reservation import (
 )
 from app.services import owed_release
 from app.services.fork_instances import forget_instances_told, instances_drawn
-from app.services.purpose_service import classify_purpose_one, stamp_purpose_classify_requested
+from app.services.purpose_service import (
+    OWNER_QUOTA_SPENT,
+    PROVIDER_ANSWERED_OUTCOMES,
+    PURPOSE_CLASSIFY_ROW_OUTCOMES,
+    REQUEST_REFUSED,
+    classify_purpose_one,
+    send_to_back_of_queue,
+    settle_refused_requests,
+    stamp_purpose_classify_requested,
+)
 from app.services.reservation_service import (
     DeviceStatusWriteFailed,
     _archive_reservation_fork_best_effort,
@@ -1236,46 +1245,58 @@ async def _run_pending_prune_reconcile() -> None:
         await _prune_removed_devices_from_fork_best_effort(row.id, device_ids, attempts=1)
 
 
-# Outcomes that end the WHOLE tick immediately without touching any row,
-# including ones later in the batch (issue #706): all three mean "this is not
-# a per-row problem", so there is no point spending N more round trips
-# confirming the same condition, and none of them should count as a consumed
-# attempt on the rows they never got to. "timeout" (2026-09-05 amendment) is
-# deliberately NOT in this set: a per-call timeout is per-row evidence, not a
-# provider-wide outage, so it counts an attempt on its own row and the loop
-# continues to the next candidate instead of ending the tick.
-_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES = frozenset({"feature_off", "transient", "forbidden"})
+async def _next_to_classify(asked: set[uuid.UUID], over_quota: set[uuid.UUID]) -> Row | None:
+    """The id and owner of the row the purpose sweep asks for next, or None: the oldest
+    eligible one this tick has not `asked` for, of no owner it has just seen `over_quota`."""
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Reservation.id, Reservation.user_id)
+            .where(
+                and_(
+                    Reservation.purpose_classify_requested_at.is_not(None),
+                    Reservation.purpose_suggestion.is_(None),
+                    Reservation.purpose_classify_attempts < settings.purpose_classify_max_attempts,
+                    Reservation.id.not_in(asked),
+                    Reservation.user_id.not_in(over_quota),
+                )
+            )
+            .order_by(Reservation.purpose_classify_requested_at)
+            .limit(1)
+        )
+        return result.one_or_none()
 
 
 async def _run_purpose_classify_reconcile() -> None:
     """End-of-reservation background purpose classification (issue #646 phase 2,
     ADR 0013 point 8's second pass; issue #706 amendment).
 
-    Each tick selects up to `purpose_classify_batch_size` rows where
+    Each tick takes, one after the other, up to `purpose_classify_batch_size` rows where
     purpose_classify_requested_at is set, purpose_suggestion is still null, and
     purpose_classify_attempts is under the cap, oldest requested first (so a
     backfill of old rows drains before newer terminal reservations queue
     behind it), and classifies each in turn via
     app.services.purpose_service.classify_purpose_one. The attempt cap is
-    enforced HERE, in this function's SELECT, not inside classify_purpose_one
+    enforced HERE, in `_next_to_classify`'s SELECT, not inside classify_purpose_one
     itself (issue #808): the admin per-reservation trigger
     (POST /admin/purpose-review/{id}/classify) calls classify_purpose_one
     directly and deliberately bypasses this cap, since it is the operator's
     way to retry one exhausted row without running the global backfill.
 
-    A "feature_off" outcome (403 carrying the disabled marker, or 404), a
-    "transient" outcome (429/502/503/504, or a transport error OTHER than a
-    timeout), or a "forbidden" outcome (403 without the disabled marker, most
-    likely a bad internal token) ends the WHOLE tick immediately without
-    touching any row, including ones later in the batch: none of these are
-    per-row problems, so there is no point spending N more round trips
-    confirming the same condition, and none of them should count as a
-    consumed attempt. A "timeout" outcome (2026-09-05 amendment) is
-    different: it is per-row evidence, not provider-wide evidence, so it
-    bumps that row's own attempt count and the loop continues to the next
-    candidate rather than ending the tick. Any other failure (an ordinary
-    per-row rejection) also only affects its own row; the loop continues to
-    the next candidate. Every per-row failure is caught inside
+    One row never stands in the way of the rows behind it (issue #2648). An
+    outcome of PURPOSE_CLASSIFY_ROW_OUTCOMES belongs to the row: it has
+    counted an attempt of that row, and the loop goes on, so a row has at most
+    purpose_classify_max_attempts of them. OWNER_QUOTA_SPENT belongs to the
+    owner: no attempt is counted, the tick asks for no other row of that owner,
+    and the refused row takes none of the tick's places, so however many rows an
+    owner over the quota has waiting, the others' are reached. REQUEST_REFUSED
+    is the row's own only when the provider answered for another row of the
+    tick, which is known at its end (settle_refused_requests). Any other outcome
+    but "ok" ends the WHOLE tick and counts no attempt, since an outage must not
+    burn the attempts of the rows it meets and N more round trips would only
+    confirm it. It can be that one row's own at every tick all the same (a model
+    endpoint that fails on its prompt), so unless the feature is off, a tick that
+    ends before the provider answered for any row sends the row it ended on to the
+    back of the queue (send_to_back_of_queue). Every per-row failure is caught inside
     app.services.purpose_service.classify_purpose_one, a 200 whose body is not a
     usable suggestion included (issues #1543 and #1577: one nested past the JSON
     decoder's recursion limit used to raise RecursionError out of it, which ended
@@ -1287,24 +1308,24 @@ async def _run_purpose_classify_reconcile() -> None:
     evidence: it ends the tick at purpose_classify_loop's catch, counts no attempt,
     and the rows after it wait for the next tick.
     """
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(
-            select(Reservation.id)
-            .where(
-                and_(
-                    Reservation.purpose_classify_requested_at.is_not(None),
-                    Reservation.purpose_suggestion.is_(None),
-                    Reservation.purpose_classify_attempts < settings.purpose_classify_max_attempts,
-                )
-            )
-            .order_by(Reservation.purpose_classify_requested_at)
-            .limit(settings.purpose_classify_batch_size)
-        )
-        reservation_ids = [row[0] for row in result.all()]
-
-    for reservation_id in reservation_ids:
-        outcome = await classify_purpose_one(reservation_id)
-        if outcome in _PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES:
+    asked: set[uuid.UUID] = set()
+    over_quota: set[uuid.UUID] = set()
+    refused: list[uuid.UUID] = []
+    provider_answered = False
+    while len(asked) < settings.purpose_classify_batch_size:
+        row = await _next_to_classify(asked, over_quota)
+        if row is None:
+            break
+        outcome = await classify_purpose_one(row.id)
+        if outcome == OWNER_QUOTA_SPENT:
+            over_quota.add(row.user_id)
+            continue
+        asked.add(row.id)
+        if outcome == REQUEST_REFUSED:
+            refused.append(row.id)
+            continue
+        provider_answered = provider_answered or outcome in PROVIDER_ANSWERED_OUTCOMES
+        if outcome != "ok" and outcome not in PURPOSE_CLASSIFY_ROW_OUTCOMES:
             # classify_purpose_one already logged the specific reason; this
             # is just the tick-level "stopped here" note.
             logger.info(
@@ -1312,7 +1333,16 @@ async def _run_purpose_classify_reconcile() -> None:
                 outcome,
                 extra={"action": "purpose_classify_tick_end", "outcome": outcome},
             )
+            # Not when the provider answered before it: then the tick got somewhere, and the
+            # row is asked first in the next one, as a row that met a rate limit should be.
+            if outcome != "feature_off" and not provider_answered:
+                await send_to_back_of_queue([row.id])
             break
+    await settle_refused_requests(
+        refused,
+        provider_answered=provider_answered,
+        tick_was_full=len(asked) >= settings.purpose_classify_batch_size,
+    )
 
 
 async def expiration_loop(interval_seconds: int = 60) -> None:

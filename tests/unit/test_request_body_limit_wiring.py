@@ -718,7 +718,7 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ),
     (
         "services/reservations/app/services/purpose_service.py",
-        "classify_purpose_one",
+        "_ask_for_suggestion",
         "call_service POST /internal/classify-purpose",
     ): ("bounded", (40000, "a purpose of at most 2,000 characters, 250 ids, 50 dynamic requests")),
     (

@@ -368,6 +368,7 @@ async def test_fabric_handler_valid_token():
             result = await get_fabric_internal(device_id=a, x_internal_token="tok", db=db)
     assert result.device_id == a
     assert result.component_size == 2
+    assert set(result.device_ids) == {a, b}
 
 
 @pytest.mark.asyncio

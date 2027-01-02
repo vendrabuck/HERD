@@ -464,7 +464,7 @@ membership row on one of them keeps the number in use through another allocation
 cabling cannot answer; one switch's delete can also fail or be stopped by an inventory read.
 The VLAN then stays defined there, and nothing asks again
 (`docs/specs/provisioning-and-wiring.md`, WIRE-VLAN-11, WIRE-VLAN-12, and section 13). It holds
-nothing: the number can be assigned, and a later reservation given it joins its ports to the
+nothing once the release's deletes are over (WIRE-VLAN-14): the number can be assigned, and a later reservation given it joins its ports to the
 VLAN as it is and leaves it defined at its own end. It stays until someone removes it.
 
 To list the VLANs HERD recorded that it created and has no delete of, where nothing uses the
@@ -475,6 +475,7 @@ SELECT a.vlan_id, s.switch_id, max(a.released_at) AS released_at
 FROM execution.vlan_assignments AS a
 CROSS JOIN LATERAL json_array_elements_text(a.created_switch_ids) AS s(switch_id)
 WHERE a.status = 'RELEASED'
+  AND (a.number_held_until IS NULL OR a.number_held_until <= now())
   AND NOT EXISTS (
     SELECT 1 FROM execution.vlan_assignments AS b
     WHERE b.vlan_id = a.vlan_id AND b.status = 'ACTIVE'
