@@ -69,6 +69,7 @@ from app.services.canvas_shape import (
     require_readable_canvas,
     stored_canvas_problem,
 )
+from app.services.fork_canvas_origin import version_seen
 from app.services.fork_device_set import take_device_set
 from app.services.fork_instances import draw_instances
 from app.services.fork_save_service import (
@@ -136,15 +137,18 @@ async def _saved_canvas_in_its_place(latest: ForkVersion | None) -> dict | None:
 
 async def _answered_draft(
     db: AsyncSession, fork: ReservationFork, latest: ForkVersion | None
-) -> dict | None:
-    """The canvas the fork read answers: the draft when it has the shape; when it
-    does not, ``_saved_canvas_in_its_place`` (TOPO-SHAPE-8), with the instances that
-    version may lack. No canvas stays none, also then: it says the draft is unreadable."""
+) -> tuple[dict | None, int]:
+    """The canvas the fork read answers, and the version it was made from (TOPO-ORDER-4):
+    the draft when it has the shape; when it does not, ``_saved_canvas_in_its_place``
+    (TOPO-SHAPE-8), with the instances that version may lack. No canvas stays none, also
+    then: it says the draft is unreadable."""
     draft = await readable_canvas_or_none(fork.canvas_data, kind="fork", row_id=fork.id)
     if draft is not None or fork.canvas_data is None:
-        return draft
+        return draft, fork.draft_from_version
     saved = await _saved_canvas_in_its_place(latest)
-    return None if saved is None else await draw_instances(db, fork.id, saved)
+    if latest is None or saved is None:
+        return None, fork.draft_from_version
+    return await draw_instances(db, fork.id, saved), latest.version_number
 
 
 async def _latest_fork_version(db: AsyncSession, fork: ReservationFork) -> ForkVersion | None:
@@ -639,6 +643,13 @@ async def get_fork_internal(
         .all()
     )
 
+    # A draft that fails the shape check is answered by the latest saved version's
+    # canvas, or as null, never refused: the wiring, versions, and routes beside it are
+    # what execution reads (TOPO-SHAPE-8).
+    answered, draft_from_version = await _answered_draft(
+        db, fork, versions[0] if versions else None
+    )
+
     # Read-side strip (belt and braces, see routes/topologies.py's
     # get_topology): never mutates fork.canvas_data itself, only the value
     # handed to the response.
@@ -648,12 +659,8 @@ async def get_fork_internal(
         parent_topology_id=fork.parent_topology_id,
         parent_version_id=fork.parent_version_id,
         status=fork.status,
-        # A draft that fails the shape check is answered by the latest saved
-        # version's canvas, or as null, never refused: the wiring, versions, and
-        # routes beside it are what execution reads (TOPO-SHAPE-8).
-        canvas_data=strip_device_nodes(
-            await _answered_draft(db, fork, versions[0] if versions else None)
-        ),
+        canvas_data=strip_device_nodes(answered),
+        draft_from_version=draft_from_version,
         draft_restored_from_id=fork.draft_restored_from_id,
         created_at=fork.created_at,
         updated_at=fork.updated_at,
@@ -766,6 +773,11 @@ async def restore_fork_version_internal(
     restored_canvas = await draw_instances(db, fork.id, strip_device_nodes(version.canvas_data))
     fork.canvas_data = restored_canvas
     fork.draft_restored_from_id = version.id
+    # Restored over a canvas made from a newer version, it is still the newer one that the
+    # person has seen; over an older one, or by a caller that names none, it is this one.
+    fork.draft_from_version = max(
+        version.version_number, await version_seen(db, fork.id, limits.made_from) or 1
+    )
     # Same validation the loose canvas PUT runs, on the same terms: reported, not
     # gated on. This also mirrors that endpoint in appending no version and not
     # touching fork_connections.
@@ -823,6 +835,7 @@ async def update_fork_canvas_internal(
 
     stripped_canvas = await draw_instances(db, fork.id, strip_device_nodes(body.canvas_data))
     fork.canvas_data = stripped_canvas
+    fork.draft_from_version = await version_seen(db, fork.id, body.made_from) or 1
     edge_validation = await validate_canvas_edges(stripped_canvas, db)
     fork_id = fork.id
     await commit_in_time(db, fork_id, body.apply_by)
@@ -990,6 +1003,7 @@ async def save_fork_internal(
                 write_order=body.write_order,
                 apply_by=body.apply_by,
                 device_set_number=body.device_set_number,
+                made_from=body.made_from,
             )
             break
         except RestartPathChoice as restart:

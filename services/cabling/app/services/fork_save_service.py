@@ -73,6 +73,7 @@ from typing import Callable, TypeVar
 
 from fastapi import HTTPException
 from herd_common import advisory_lock
+from herd_common.fork_canvas_origin import CanvasOrigin
 from herd_common.fork_write_order import WriteOrder
 from sqlalchemy import or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
@@ -108,6 +109,7 @@ from app.services.device_types import (
     DeviceTypesUnavailable,
     fetch_device_types,
 )
+from app.services.fork_canvas_origin import refuse_unseen_wiring
 from app.services.fork_device_set import take_device_set
 from app.services.fork_instances import (
     draw_instances,
@@ -1568,6 +1570,7 @@ async def save_fork(
     write_order: WriteOrder | None = None,
     apply_by: datetime | None = None,
     device_set_number: int | None = None,
+    made_from: CanvasOrigin | None = None,
 ) -> ForkSaveResult:
     """Reconcile a fork's wiring against a submitted canvas and append a version.
 
@@ -1613,6 +1616,8 @@ async def save_fork(
     ``reconcile()``: a version-race retry rolled it back and gave up the row lock, and a
     newer canvas may have been stored since. ``device_set_number``, the number of the set
     ``member_device_ids`` is, is taken there for the same reason (``fork_device_set``).
+    ``made_from`` is judged right after it (``fork_canvas_origin``), before anything else of
+    the canvas: one made before somebody else's version is answered as that.
     """
     # Capture the id up front: a version-race rollback expires ``fork``, and a later
     # lazy ``fork.id`` read inside the reconcile closure would attempt synchronous IO
@@ -1624,11 +1629,14 @@ async def save_fork(
 
     result: dict = {}
     snapshot = ForkVersion(
-        fork_id=fork_id, link_paths=link_paths_to_json(wiring_resolution.link_paths)
+        fork_id=fork_id,
+        link_paths=link_paths_to_json(wiring_resolution.link_paths),
+        canvas_id=made_from.canvas_id if made_from is not None else None,
     )
 
     async def reconcile() -> None:
         await take_device_set(db, reservation_id, device_set_number)
+        await refuse_unseen_wiring(db, fork_id, made_from, canvas_data, member_device_ids)
         assert_endpoints_are_members(canvas_data, member_device_ids)
         await take_turn(db, fork_id, write_order, apply_by)
         # Under the row lock: an instance may have been drawn since the canvas was sent.
@@ -1703,7 +1711,15 @@ async def save_fork(
     # retry, so a retry cannot resurrect the pre-clear marker).
     snapshot.restored_from_id = fork.draft_restored_from_id
     fork.draft_restored_from_id = None
-    await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile, apply_by=apply_by)
+    await commit_fork_with_new_version(
+        db,
+        fork,
+        snapshot,
+        reconcile=reconcile,
+        apply_by=apply_by,
+        # The draft is this version's canvas now (TOPO-ORDER-4).
+        numbered=lambda number: setattr(fork, "draft_from_version", number),
+    )
 
     return ForkSaveResult(
         fork_id=fork_id,

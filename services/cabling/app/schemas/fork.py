@@ -7,6 +7,7 @@ from app.schemas._types import OptionalUUIDStr, UUIDStr, UUIDStrList
 from app.schemas.topology import InvalidEdge
 from app.services.canvas_shape import CanvasData
 from herd_common.column_text import column_text
+from herd_common.fork_canvas_origin import CanvasOrigin
 from herd_common.fork_device_set import MAX_DEVICE_SET_NUMBER
 from herd_common.fork_write_order import WriteOrder
 from pydantic import AwareDatetime, BaseModel, Field
@@ -184,6 +185,8 @@ class ForkDetailResponse(BaseModel):
     # once a save consumes it, or when the draft was never restored. Lets the
     # frontend label the draft "restored from version N, unsaved".
     draft_restored_from_id: OptionalUUIDStr = None
+    # The version `canvas_data` was made from, which a Commit of it names (TOPO-ORDER-4).
+    draft_from_version: int
     created_at: datetime
     updated_at: datetime
     connections: list[ForkConnectionResponse]
@@ -199,9 +202,10 @@ class ForkDetailResponse(BaseModel):
 
 
 class ForkWriteLimits(BaseModel):
-    """What orders a write of a fork's draft and bounds it in time (TOPO-ORDER-1,
-    TOPO-ORDER-2). Each may be left out: a write with no order is taken after whatever is
-    stored, and one with no `apply_by` has no time limit.
+    """What orders a write of a fork's canvas, bounds it in time, and says what it was made
+    from (TOPO-ORDER-1, TOPO-ORDER-2, TOPO-ORDER-4). Each may be left out: a write with no
+    order is taken after whatever is stored, one with no `apply_by` has no time limit, and a
+    save with no `made_from` is not compared with a newer version.
     """
 
     write_order: WriteOrder | None = None
@@ -209,6 +213,7 @@ class ForkWriteLimits(BaseModel):
     # seconds: a process that was stopped before it read the request would start counting
     # only when it went on.
     apply_by: AwareDatetime | None = None
+    made_from: CanvasOrigin | None = None
 
 
 class ForkRestoreRequest(ForkWriteLimits):

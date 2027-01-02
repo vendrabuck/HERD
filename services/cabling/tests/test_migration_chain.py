@@ -59,8 +59,9 @@ def test_chain_is_linear_and_walks_to_base():
     )
 
 
-def test_head_is_0020_fork_instances():
-    """The current head is 0020 (fork_instances, TOPO-INST-1), which follows 0019
+def test_head_is_0021_fork_canvas_origin():
+    """The current head is 0021 (what a draft was made from, TOPO-ORDER-4), which follows
+    0020 (fork_instances, TOPO-INST-1), 0019
     (fork_device_sets, TOPO-ORDER-3), 0018
     (issues #2425 and #2426's fork_canvas_marks), 0017 (ADR 0019 phase 1's
     fork_versions.link_paths), 0016
@@ -69,7 +70,8 @@ def test_head_is_0020_fork_instances():
     models build), 0013 (the device-node-allowlist scrub), and 0012 (issue #758's
     route_key String(400) to Text widen)."""
     script = _script_directory()
-    assert script.get_heads() == ["0020"]
+    assert script.get_heads() == ["0021"]
+    assert script.get_revision("0021").down_revision == "0020"
     assert script.get_revision("0020").down_revision == "0019"
     assert script.get_revision("0019").down_revision == "0018"
     assert script.get_revision("0018").down_revision == "0017"
