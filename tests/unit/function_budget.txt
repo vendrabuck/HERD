@@ -54,9 +54,9 @@ services/common/herd_common/l3_validation.py::validate_one_route 55 22 28e297cb
 
 services/common/herd_common/outbox.py::run_outbox_relay 95 25 43f66b70
 
-services/execution/app/services/driver_sandbox.py::execute_driver_method 165 30 adc6eb91
+services/execution/app/services/driver_sandbox.py::execute_driver_method 154 28 e9704c2c
 
-services/execution/app/services/execution_service.py::_drive_run 161 25 5dccfb74
+services/execution/app/services/execution_service.py::_drive_run 145 22 2a40087c
 
 services/execution/app/services/health_scheduler.py::fire_poll 146 27 95cc6667
 

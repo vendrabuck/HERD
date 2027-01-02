@@ -1153,6 +1153,30 @@ async def _store_transcript(db: AsyncSession, run: ExecutionRun, transcript: lis
         )
 
 
+def _log_failed_call(run: ExecutionRun, result: dict, error_msg: str) -> None:
+    """Log what a driver call that failed in its child left behind, with the run's id."""
+    exception_class = result.get("exception_class")
+    if not exception_class and result.get("stderr"):
+        # The child failed with no failure answer: `error_msg` is fixed text.
+        logger.error(
+            "Driver process failed on run %s (%s): %s", run.id, error_msg, result["stderr"]
+        )
+    if exception_class:
+        # The driver call, its instantiation, or the load in the child raised (issue
+        # #840): `error_msg` is the class-name-only text the run stores.
+        logger.error(
+            "Driver call raised %s on run %s: %s",
+            exception_class,
+            run.id,
+            result.get("exception_message"),
+            extra={
+                "run_id": str(run.id),
+                "exception_class": exception_class,
+                "exception_message": result.get("exception_message"),
+            },
+        )
+
+
 async def _drive_run(
     db: AsyncSession,
     run: ExecutionRun,
@@ -1332,41 +1356,7 @@ async def _drive_run(
         )
     else:
         error_msg = result.get("error", "Unknown error")
-        exception_class = result.get("exception_class")
-        if not exception_class and result.get("stderr"):
-            # The child failed without a structured line (issue #840): 'error'
-            # is a pinned string, and the unstructured output is logged here
-            # and goes no further. Logged in the MESSAGE, not `extra`: raw
-            # driver output can carry a secret inside a VALUE, which the
-            # formatter's key-name redaction cannot see, and a message line is
-            # the one place this deliberately-raw text is kept (issue #872).
-            logger.error(
-                "Driver process failed on run %s (%s): %s", run.id, error_msg, result["stderr"]
-            )
-        if exception_class:
-            # The driver call (or its instantiation, or driver loading inside
-            # the sandbox) raised (issue #840). error_msg is already the safe,
-            # class-name-only string (driver_sandbox.py builds it); the full
-            # exception text is logged here, where run_id is known, and goes
-            # no further than this log record: never into the run row or an
-            # API response, since it can carry hosts, paths, or
-            # credential-adjacent text.
-            # The text also goes in the MESSAGE, so the diagnosis reads in one
-            # line under any formatter. herd_common's JSONFormatter emits
-            # every extra key as well (issue #872), redacting only by key
-            # NAME, so it cannot see a secret inside this raw text; this
-            # record is the one place the raw text is deliberately kept.
-            logger.error(
-                "Driver call raised %s on run %s: %s",
-                exception_class,
-                run.id,
-                result.get("exception_message"),
-                extra={
-                    "run_id": str(run.id),
-                    "exception_class": exception_class,
-                    "exception_message": result.get("exception_message"),
-                },
-            )
+        _log_failed_call(run, result, error_msg)
         is_timeout = "timed out" in (error_msg or "")
         run = await store_run_result(
             db,

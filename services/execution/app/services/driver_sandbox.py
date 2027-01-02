@@ -876,33 +876,9 @@ def execute_driver_method(
                     "transcript": transcript,
                 }
             if result.returncode == 0:
-                # stdout is the answer channel and carries only the runner's
-                # one JSON document (issue #1701): stray driver output went to
-                # stderr in the child (_runner._claim_answer_channel). An exit 0
-                # whose stdout is empty (a driver that called sys.exit(0) or
-                # os._exit(0) before the runner answered) or is not one JSON
-                # document (something other than the runner wrote to the answer
-                # channel, or a failure answer that is not whole) is a failed
-                # run with a fixed error. The answer text
-                # goes to this log line only, and the child's stderr rides on
-                # the 'stderr' key for the caller to log, as on the unstructured
-                # failure below.
-                answer_error = None
-                if not result.stdout.strip(_JSON_WHITESPACE):
-                    answer_error = ANSWER_MISSING_ERROR
-                else:
-                    try:
-                        output = json.loads(result.stdout)
-                    except (ValueError, RecursionError):
-                        # Not one JSON document, or one this process cannot read: an
-                        # integer past the digit limit (a driver can lift its own with
-                        # sys.set_int_max_str_digits(0)) or nesting past the recursion
-                        # limit. Either way the answer is unusable, never a raise here.
-                        answer_error = ANSWER_UNPARSABLE_ERROR
-                        logger.error(
-                            "Driver child exited 0 with an answer that is not JSON: %r",
-                            result.stdout[:_LOGGED_ANSWER_CHARS],
-                        )
+                # A failed answer's stderr rides on the 'stderr' key for the caller to
+                # log, as on the unstructured failure below.
+                output, answer_error = _read_answer(result.stdout)
                 if answer_error is not None:
                     return {
                         "success": False,
@@ -979,6 +955,34 @@ def execute_driver_method(
             }
     finally:
         _remove_call_files(call_files)
+
+
+def _read_answer(stdout: str) -> tuple[object, str | None]:
+    """The value a child that exited 0 answered with, and the fixed error of an answer
+    that is missing or cannot be read (None when it is read).
+
+    stdout is the answer channel and carries only the runner's one JSON document (issue
+    #1701): stray driver output went to stderr in the child
+    (`_runner._claim_answer_channel`). An exit 0 whose stdout is empty (a driver that
+    called sys.exit(0) or os._exit(0) before the runner answered) or is not one JSON
+    document (something other than the runner wrote to the answer channel, or a failure
+    answer that is not whole) is a failed run with a fixed error. The answer text goes
+    to this function's log line only.
+    """
+    if not stdout.strip(_JSON_WHITESPACE):
+        return None, ANSWER_MISSING_ERROR
+    try:
+        return json.loads(stdout), None
+    except (ValueError, RecursionError):
+        # Not one JSON document, or one this process cannot read: an integer past the
+        # digit limit (a driver can lift its own with sys.set_int_max_str_digits(0)) or
+        # nesting past the recursion limit. Either way the answer is unusable, never a
+        # raise here.
+        logger.error(
+            "Driver child exited 0 with an answer that is not JSON: %r",
+            stdout[:_LOGGED_ANSWER_CHARS],
+        )
+        return None, ANSWER_UNPARSABLE_ERROR
 
 
 def _remove_call_files(paths: list[str]) -> None:
