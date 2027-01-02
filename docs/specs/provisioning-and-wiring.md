@@ -4919,6 +4919,11 @@ driver call or request is added, and no answer changes.
     repairs that by itself (WIRE-CLAIM-13). A second execution host whose clock is ahead by more
     than the margin without one call's worst case, 91.6 seconds at the defaults, can take a pin in
     the same way while its holder waits for a call that keeps to its timeouts.
+  - Nothing renews the claim of a retry's removal from a VLAN either. When the process is paused,
+    or the call waits for a free worker thread, past the end of the claim, a save may turn the
+    same row into the join of that port and record it. The removal then lands last, and its
+    record releases the row: the port the fork asks for is out of its VLAN, the version is
+    stamped, and no row waits for it. The next Commit joins it again.
   - The reconcile parks a stale row only when it reaches the row (#1823), so a pass
     that ends before that leaves the row FAILED intended `ACTIVE` with its attempts.
     The redelivered reconcile settles it again, and so does a retry's intent
