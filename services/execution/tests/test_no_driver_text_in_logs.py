@@ -146,7 +146,9 @@ def _chained(how: str) -> Exception:
         "exception-object",
     ],
 )
-@pytest.mark.parametrize("name", ["app.services.any", "herd_common.any", "uvicorn.error", "other"])
+@pytest.mark.parametrize(
+    "name", ["app.services.nats_consumer", "herd_common.jetstream", "uvicorn.error", "other"]
+)
 def test_the_capture_sees_a_marker_that_is_logged(name, write):
     """The other direction of every `log.holding(MARKER) == []` below: a marker that a
     record does hold is found, in each part of it and under any logger."""
