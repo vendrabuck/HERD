@@ -6,11 +6,8 @@ is the switch asked. From that commit until the row is RELEASED the ledger says 
 the port may hold, whatever becomes of the pass, and the allocation stays assigned
 (`vlan_service.named_by_an_unreleased_membership`).
 
-A row in that state is a STARTED join (`l2_port_drive.is_started_join`). It is its
-holder's until the holder records the outcome or the claim ends: no other pass writes,
-parks, releases, or drives it. The terminal teardown alone changes it, and only its
-direction (`owe_a_started_join`), so the retry removes the port once the claim has ended,
-whether or not the holder lives to record anything.
+This is the start of a step (`wiring_step`, WIRE-STEP-1) that also picks its allocation: the
+row, its claim, and who may act on it are as that module says.
 """
 
 from __future__ import annotations
@@ -18,8 +15,6 @@ from __future__ import annotations
 import logging
 import uuid
 
-from sqlalchemy import update
-from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.l2_port_assignment import L2PortAssignment
@@ -27,8 +22,6 @@ from app.services._uuid_utils import as_uuid
 from app.services.l1_assignment_service import hold_wiring_state
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
-    JOIN_STARTED,
-    TEARDOWN_PENDING_VLAN_REMOVAL,
     _log_moved_join_parked,
     _park_moved_join,
     _pending_join_elsewhere,
@@ -38,19 +31,25 @@ from app.services.l2_port_drive import another_pass_drives, live_rows_of_port
 from app.services.ledger_live_key import (
     LIVE_ROW_ROUNDS,
     LiveRowWriteRefused,
-    insert_live_row,
-    lose_round_on_unique_refusal,
 )
 from app.services.vlan_service import hold_active_allocation
 from app.services.wiring_claim import (
+    ROW_DRIVER_ACTIONS,
     ParkHolds,
     WiringRowClaims,
-    join_claim_until,
+    claim_budget,
 )
+from app.services.wiring_due import JOIN_STARTED
+from app.services.wiring_step import StartedStep, commit_start
 
 logger = logging.getLogger(__name__)
 
 _ROUND_LOST = object()
+
+# What a join's claim is sized for: one more driver action than a row's own, for the undo a
+# lost join may drive (issue #1413). 7 minutes at the defaults. A call's wait for a free worker
+# thread is not in it.
+JOIN_DRIVER_ACTIONS = ROW_DRIVER_ACTIONS + 1
 
 
 async def _may_start(
@@ -99,7 +98,7 @@ async def _retried_row(
 
 async def _start_once(
     db: AsyncSession, res, va, switch, port: str, row_id, claims: WiringRowClaims, holds
-) -> uuid.UUID | None | object:
+) -> StartedStep | None | object:
     """One round of `start_l2_join`: its answer, or `_ROUND_LOST` when a unique index refused
     the write. The caller holds the wiring state and the allocation; every path ends the
     transaction."""
@@ -124,44 +123,24 @@ async def _start_once(
             await db.rollback()
             return _ROUND_LOST
         row = None
-    stamp = join_claim_until()
-    started = {
-        "vlan_assignment_id": va,
-        "intended": "ACTIVE",
-        "last_error": JOIN_STARTED,
-        "claimed_until": stamp,
-    }
-    started_id = row.id if row is not None else uuid.uuid4()
-    if row is None:
-        row = L2PortAssignment(
-            id=started_id,
-            reservation_id=res,
-            switch_device_id=switch,
-            port=port,
-            status="FAILED",
-            attempts=0,
-            **started,
-        )
-        if not await insert_live_row(db, row, f"L2 started join of switch {switch}"):
-            return _ROUND_LOST
-        if parked_on is not None:
-            _log_moved_join_parked(row, parked_on)
-    else:
-        try:
-            result = await db.execute(
-                update(L2PortAssignment)
-                .where(L2PortAssignment.id == started_id, L2PortAssignment.status == "FAILED")
-                .values(**started)
-            )
-        except IntegrityError as exc:
-            await lose_round_on_unique_refusal(db, exc)
-            return _ROUND_LOST
-        if result.rowcount != 1:  # no row lock on SQLite: it moved since it was read
-            await db.rollback()
-            return _ROUND_LOST
-        await db.commit()
-    claims.hold(started_id, stamp, "ACTIVE")
-    return started_id
+    fresh = L2PortAssignment(reservation_id=res, switch_device_id=switch, port=port, attempts=0)
+    step = await commit_start(
+        db,
+        row,
+        fresh,
+        {"vlan_assignment_id": va, "last_error": JOIN_STARTED},
+        intended="ACTIVE",
+        budget=claim_budget(JOIN_DRIVER_ACTIONS),
+        claims=claims,
+        holds=holds,
+        device_id=switch,
+        ports=frozenset({port}),
+    )
+    if step is None:
+        return _ROUND_LOST
+    if parked_on is not None:
+        _log_moved_join_parked(fresh, parked_on)
+    return step
 
 
 async def start_l2_join(
@@ -174,9 +153,9 @@ async def start_l2_join(
     claims: WiringRowClaims,
     row_id: uuid.UUID | None = None,
     holds: ParkHolds | None = None,
-) -> uuid.UUID | None:
+) -> StartedStep | None:
     """Record the join of `port` on the allocation and claim its row, in one commit, before
-    add_to_vlan is driven. The row's id, or None when the add must not be driven; a database
+    add_to_vlan is driven. The started step, or None when the add must not be driven; a database
     error is raised, and then it must not be driven either.
 
     The transaction holds the reservation's wiring state (an ended reservation starts no
@@ -192,9 +171,8 @@ async def start_l2_join(
     port may be in the number, which the terminal teardown must see to. With `row_id`, a
     retry's row, that row alone is written.
 
-    The claim ends at `wiring_claim.join_claim_until()` and is held in `claims`, so the outcome
-    is recorded by row id under it. It outlives a cancellation of the pass on purpose, in no
-    `ParkHolds`: the driver call may still be running on its worker thread. `holds` is the
+    The claim is for `JOIN_DRIVER_ACTIONS` and is held in `claims`, so the outcome
+    is recorded by row id under it. `holds` is the
     ledger of a save, told of another pass's drive of this port that is not this join
     (`l2_port_drive.another_pass_drives`)."""
     res, va, switch = map(as_uuid, (reservation_id, vlan_assignment_id, switch_device_id))
@@ -222,20 +200,3 @@ async def start_l2_join(
         if answer is not _ROUND_LOST:
             return answer
     raise LiveRowWriteRefused("L2 join start lost to a concurrent writer on every round")
-
-
-async def owe_a_started_join(db: AsyncSession, row_id: uuid.UUID) -> None:
-    """The terminal teardown's word on a join another pass has started: the row owes the
-    removal from now on, attempts 0, its claim kept. Its holder still records the outcome
-    under that claim, and the retry removes the port once the claim has ended."""
-    await db.execute(
-        update(L2PortAssignment)
-        .where(
-            L2PortAssignment.id == row_id,
-            L2PortAssignment.status == "FAILED",
-            L2PortAssignment.intended == "ACTIVE",
-        )
-        .values(intended="RELEASED", attempts=0, last_error=TEARDOWN_PENDING_VLAN_REMOVAL)
-        .execution_options(synchronize_session=False)
-    )
-    await db.commit()

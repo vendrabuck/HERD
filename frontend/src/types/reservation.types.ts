@@ -581,8 +581,9 @@ export interface WiringConnectionStatus {
   attempts: number;
   last_error: string | null;
   retryable: boolean;
-  // True while HERD is joining this row's port to its VLAN: the row is FAILED until the
-  // switch has answered, and has not failed. Absent from a server older than the field.
+  // True while HERD is asking the switch for this row's change, in the direction of
+  // `intended`: the row is FAILED until the switch has answered, and has not failed. Absent
+  // from a server older than the field.
   in_progress?: boolean;
   created_at: string | null;
   released_at: string | null;

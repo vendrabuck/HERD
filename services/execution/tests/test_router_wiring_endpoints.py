@@ -248,7 +248,9 @@ async def test_wiring_status_l3_route_count_reflects_applied_set_after_a_delta(c
     pinned rows (unchanged shape), but a save-driven intent DELTA (Decision 3)
     now advances what is pinned mid-reservation; confirm the status surface
     reflects the count AFTER such a delta, not the count at first provision."""
-    from app.services.route_service import record_route_reconciled
+    from app.services.route_service import record_route_active
+    from app.services.wiring_claim import WiringRowClaims
+    from app.services.wiring_step import start_l3_step
 
     await _seed_l3(
         [{"destination": "10.0.0.0/24", "next_hop": "10.0.1.1", "interface": "eth0"}],
@@ -260,16 +262,18 @@ async def test_wiring_status_l3_route_count_reflects_applied_set_after_a_delta(c
     assert resp.json()["connections"][0]["route_count"] == 1, "the pre-delta count"
 
     async with TestSessionLocal() as s:
-        await record_route_reconciled(
+        before = [{"destination": "10.0.0.0/24", "next_hop": "10.0.1.1", "interface": "eth0"}]
+        added = [{"destination": "10.5.0.0/24", "next_hop": None, "interface": "eth1"}]
+        assert await start_l3_step(
             s,
             RES_ID,
             SWITCH_ID,
-            [
-                {"destination": "10.0.0.0/24", "next_hop": "10.0.1.1", "interface": "eth0"},
-                {"destination": "10.5.0.0/24", "next_hop": None, "interface": "eth1"},
-            ],
-            [{"destination": "10.0.0.0/24", "next_hop": "10.0.1.1", "interface": "eth0"}],
+            "ACTIVE",
+            [("configure_route", route) for route in added],
+            claims=WiringRowClaims(),
+            previous_routes=before,
         )
+        await record_route_active(s, RES_ID, SWITCH_ID, before + added)
 
     resp = await client.get(f"/internal/reservations/{RES_ID}/wiring-status", headers=TOKEN_HEADER)
     assert resp.json()["connections"][0]["route_count"] == 2, "route_count tracks the advanced pin"

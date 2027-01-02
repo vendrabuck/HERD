@@ -896,30 +896,20 @@ async def _terminal_event(reservation, execute_fn) -> None:
         )
 
 
-async def test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_threshold_passes(
+async def test_a_pinned_build_left_by_the_teardown_is_reported_once_the_threshold_passes(
     caplog,
 ):
-    """The known limit WIRE-TEARDOWN-6 leaves behind: a retry pass holds a live claim on
-    a FAILED intended-ACTIVE L1 row when the reservation ends, the teardown leaves the
-    row alone, and the holder's process ends before its record, so its claim expires. No
-    pass drives the row. Before the threshold the tick says nothing; once it has passed,
-    the line names the reservation with one L1 row, and the row is still as it was."""
-    from app.services.wiring_claim import WiringRowClaims
-
+    """A FAILED intended-ACTIVE L1 row with a pinned reason when the reservation ends: the
+    teardown leaves the row alone (WIRE-TEARDOWN-6), and no pass drives it. Before the
+    threshold the tick says nothing; once it has passed, the line names the reservation with
+    one L1 row, and the row is still as it was."""
     reservation = uuid.uuid4()
-    row_id = await _seed("l1", reservation, "FAILED", "ACTIVE", last_error="driver timeout")
-    holder = WiringRowClaims()
-    async with TestSessionLocal() as s:
-        assert await holder.claim(s, L1ConnectionAssignment, row_id, intended="ACTIVE") is True
+    reason = "recorded hop unresolvable: switch gone"
+    row_id = await _seed("l1", reservation, "FAILED", "ACTIVE", last_error=reason)
 
     execute_fn, calls = _recorder()
     await _terminal_event(reservation, execute_fn)
     assert calls == []
-    async with TestSessionLocal() as s:
-        row = await s.get(L1ConnectionAssignment, row_id)
-        row.claimed_until = row.claimed_until - timedelta(days=1)
-        await s.commit()
-
     with caplog.at_level(logging.WARNING, logger="app.services.wiring_retry_service"):
         early = await _tick(execute_fn)
     assert early["frozen_unsettled_reservations"] == 0
@@ -938,7 +928,7 @@ async def test_a_held_build_left_failed_by_the_teardown_is_reported_once_the_thr
     )
     async with TestSessionLocal() as s:
         row = await s.get(L1ConnectionAssignment, row_id)
-    assert (row.status, row.intended, row.last_error) == ("FAILED", "ACTIVE", "driver timeout")
+    assert (row.status, row.intended, row.last_error) == ("FAILED", "ACTIVE", reason)
     assert [c for c in calls if c in WIRING_ACTIONS] == []
 
 

@@ -1457,6 +1457,8 @@ async def test_a_define_that_lost_to_a_release_is_undone_and_stops_the_allocatio
     assert (row.status, row.defined_switch_ids) == ("RELEASED", [SW_L2]), (
         "only the create recorded before the release is listed"
     )
+    # WIRE-STEP-1: the delete is listed before its call, and trimmed once the VLAN is gone.
+    assert SW_MID not in (row.created_switch_ids or [])
     (record,) = [r for r in caplog.records if getattr(r, "action", None) == DEFINE_LOST_ACTION]
     assert record.vlan_assignment_id == str(alloc)
     assert record.switch_ids == [SW_MID, SW_L2_B]
@@ -1553,6 +1555,7 @@ async def test_a_failed_define_undo_is_logged_and_the_failures_stand(caplog):
     assert ("delete_vlan", SW_MID) in [(c[0], c[1]) for c in calls]
     assert failures == {SW_MID: (0, JOIN_LOST_ALLOCATION_RELEASED)}
     assert any("lingers" in r.getMessage() for r in caplog.records)
+    assert (await _allocations_by_id([alloc]))[alloc].created_switch_ids == [SW_MID]
 
 
 async def test_joins_of_a_switch_whose_define_lost_are_parked_not_driven():

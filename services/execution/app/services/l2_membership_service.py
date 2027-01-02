@@ -52,11 +52,11 @@ from app.services.wiring_claim import (
     claim_is_live,
     claim_write_clauses,
     direction_guarded_values,
+    held_by_another_pass,
     park_hold_stamp,
-    same_instant,
     unclaimed,
 )
-from app.services.wiring_due import frozen_build_failure_values, tick_would_drive
+from app.services.wiring_due import due_again, frozen_build_failure_values, tick_would_drive
 
 logger = logging.getLogger(__name__)
 
@@ -76,11 +76,6 @@ TEARDOWN_PENDING_VLAN_REMOVAL = "reservation ended; pending VLAN removal"
 # intended RELEASED under this reason so the release-direction retry channels drive
 # the remove_from_vlan. Deliberately outside the non-retryable prefixes.
 FROZEN_JOIN_PENDING_REMOVAL = "join landed after wiring freeze; pending removal"
-
-# The reason of a started join (`l2_join_start`, WIRE-L2-9). Outside the pinned prefixes, so
-# once the claim has ended the retry drives the row, at the attempts cap too
-# (`due_failed_l2_rows`), and the terminal teardown takes it up.
-JOIN_STARTED = "join started; its result is not recorded yet"
 
 # Issue #479: a FROZEN reservation's stale ACTIVE membership discovered at record time
 # is parked under this reason. Unlike L1's record-time supersession (issue #461), the
@@ -1515,12 +1510,6 @@ def _log_landed_add_reason_kept(row: L2PortAssignment, last_error: str) -> None:
     )
 
 
-def _another_pass_holds(row: L2PortAssignment, holds: ParkHolds | None) -> bool:
-    """Whether the row is under a live claim that is not the hold this pass's park wrote."""
-    own = holds.stamp_of(L2PortAssignment, membership_key(row)) if holds is not None else None
-    return claim_is_live(row.claimed_until) and not same_instant(row.claimed_until, own)
-
-
 async def _left_by_a_key_failure(
     db: AsyncSession,
     row: L2PortAssignment,
@@ -1537,7 +1526,9 @@ async def _left_by_a_key_failure(
     number than the one a started join names is recorded beside that join."""
     if await another_pass_drives(db, [row], toward=intended, allocation_id=vlan_uuid, holds=holds):
         return "another pass is driving the port"
-    if row.vlan_assignment_id == vlan_uuid and _another_pass_holds(row, holds):
+    if row.vlan_assignment_id == vlan_uuid and held_by_another_pass(
+        row, membership_key(row), holds
+    ):
         return "another pass is driving the same removal"
     if intended != "ACTIVE":
         return None
@@ -1986,7 +1977,7 @@ async def is_membership_active(
     allocation.
 
     The idempotency gate for a join: a build whose (switch, port) is already ACTIVE for
-    this reservation is a convergent no-op, not a driver call. Mirrors is_pair_active. The
+    this reservation is a convergent no-op, not a driver call. The
     apply settles a retried row it gates out this way while the port's ACTIVE row is on
     another allocation (`settle_pending_join_beside_an_active_row`, issue #2176).
     """
@@ -2400,11 +2391,6 @@ async def due_failed_l2_rows(
 ) -> list[L2PortAssignment]:
     """FAILED membership rows still under the attempts cap, oldest first, batch-capped.
 
-    A join that was started and whose pass recorded nothing (JOIN_STARTED, WIRE-L2-9) is a
-    candidate at the cap too, once its claim has ended: a save starts a join whatever the
-    row's attempts, and leaves it to its holder afterwards. The drive records an outcome,
-    which replaces the reason, so the cap holds again from there.
-
     The background auto-retry channel's per-tick L2 candidate set, the due_failed_rows
     analogue. It carries the same drive rule, wiring_due.tick_would_drive (issue
     #1190): a row with a pinned non-retryable reason and a build-direction row of a
@@ -2423,8 +2409,7 @@ async def due_failed_l2_rows(
         select(L2PortAssignment)
         .where(
             L2PortAssignment.status == "FAILED",
-            (L2PortAssignment.attempts < max_attempts)
-            | (L2PortAssignment.last_error == JOIN_STARTED),
+            due_again(L2PortAssignment, max_attempts),
             unclaimed(L2PortAssignment, now),
             tick_would_drive(L2PortAssignment),
         )

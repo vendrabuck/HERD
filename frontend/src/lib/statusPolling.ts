@@ -47,10 +47,10 @@ export const RESERVATION_STATUSES_AT_REST: Readonly<Record<string, "final" | "st
 
 /**
  * The wiring-ledger row statuses at rest. ACTIVE, RELEASED, and FAILED are each a
- * recorded outcome, but for a FAILED row that is `in_progress`: a VLAN join whose
- * switch has not answered yet (`wiringRowsInFlight`). FAILED is counted at rest by decision: the background retry reattempts it once a
- * minute up to an attempt limit the browser cannot see, and the Wiring tab's
- * Retry refreshes the list itself.
+ * recorded outcome, but for a FAILED row that is `in_progress`: a change whose
+ * switch has not answered yet (`wiringRowsInFlight`). FAILED is counted at rest by decision:
+ * the background retry reattempts it once a minute up to an attempt limit the browser cannot
+ * see, and the Wiring tab's Retry refreshes the list itself.
  */
 export const WIRING_ROW_STATUSES_AT_REST: ReadonlySet<string> = new Set(["ACTIVE", "RELEASED", "FAILED"]);
 
