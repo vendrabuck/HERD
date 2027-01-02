@@ -243,12 +243,17 @@ async def test_the_ports_of_a_released_line_are_named_and_a_free_choice_is_null(
 async def test_a_line_that_got_no_cable_is_not_a_change_of_the_wiring(fork):
     """No cable runs between a and d, so a version that draws that line wired nothing."""
     assert (await fork.save("ab", "ad", made_from=1)).status_code == 200
-    assert (await fork.save("ab", "cd", made_from=1)).status_code == 200
+    # Neither when it is drawn,
+    assert (await fork.save("ab", made_from=1, x=3)).status_code == 200
+    # nor when a later version stops drawing it.
+    assert (await fork.save("ab", "cd", made_from=2)).status_code == 200
     assert await fork.wired() == {"ab", "cd"}
 
 
 async def test_a_route_committed_since_is_listed_too(fork, routes_pass):
-    assert (await fork.save("ab", made_from=1, routes=[ROUTE])).status_code == 200
+    """One the canvas draws too is not."""
+    both = [ROUTE, OTHER_ROUTE]
+    assert (await fork.save("ab", made_from=1, routes=both)).status_code == 200
     detail = _stale(await fork.save("ab", made_from=1, routes=[OTHER_ROUTE]))
     assert detail["released_lines"] == []
     assert detail["released_routes"] == [
@@ -369,6 +374,13 @@ async def test_a_device_given_up_with_edit_resources_refuses_no_save(fork):
     resp = await fork.save("ab", "ac", made_from=2, without="d")
     assert resp.status_code == 200, resp.text
     assert await fork.wired() == {"ab", "ac"}
+
+
+async def test_a_line_to_a_device_given_up_refuses_no_save_before_its_release_either(fork):
+    """Edit Resources took d off the set, and its release has not reached the fork yet."""
+    assert (await fork.save("ab", "cd", made_from=1)).status_code == 200
+    resp = await fork.save("ab", made_from=1, without="d")
+    assert resp.status_code == 200, resp.text
 
 
 async def test_a_line_committed_before_the_device_was_given_up_still_refuses(fork):

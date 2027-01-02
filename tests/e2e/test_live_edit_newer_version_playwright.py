@@ -151,7 +151,7 @@ def test_reload_takes_the_newer_version_and_releases_nothing(pw_page, second_bro
     dialog = _second_is_refused(pw_page, second_browser, url, lab, rid)
     dialog.get_by_role("button", name="Reload", exact=True).click()
     expect(second_browser.locator("dialog[open]")).to_have_count(0, timeout=WAIT_MS)
-    label = f"{lab.a.ports[0]['name']} to {lab.b.ports[0]['name']}"
+    label = f"{lab.a.ports[0]['name']} - {lab.b.ports[0]['name']}"
     expect(second_browser.get_by_text(label, exact=True)).to_be_visible(timeout=WAIT_MS)
     expect(second_browser.locator(".react-flow__edge")).to_have_count(1)
     assert _commit(second_browser, rid) == (3, [])

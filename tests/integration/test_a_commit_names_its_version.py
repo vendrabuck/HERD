@@ -11,7 +11,7 @@ at the same moment store one. A caller that names no version is stored as before
 The switch is the mock Layer 1 one, so the wiring is real to execution and to nothing else.
 
 Teardown contract (docs/specs/TESTING.md): the reservation is cancelled, then its topology
-and the cables go, before the switch and the device fixtures.
+and the cables go, then the groups, before the switch and the device fixtures.
 """
 
 import asyncio
@@ -91,11 +91,31 @@ async def shared(admin_client, user_client, l1_template, fresh_devices):  # noqa
     switch = await _create_switch(admin_client, l1_template["id"])
     devices = dict(zip("abcd", (d["id"] for d in await fresh_devices(4))))
     connections: list[str] = []
+    groups: list[str] = []
     topology_id = reservation_id = None
+
+    async def group(path: str, **members: dict) -> str:
+        """A group with these members, deleted at the end."""
+        made = await admin_client.post(path, json={"name": f"int-2387-{uuid.uuid4().hex[:10]}"})
+        assert made.status_code // 100 == 2, made.text
+        groups.append(f"{path}/{made.json()['id']}")
+        for kind, body in members.items():
+            added = await admin_client.post(f"{groups[-1]}/{kind}/bulk", json=body)
+            assert added.status_code // 100 == 2, added.text
+        return made.json()["id"]
+
     try:
         for name, device_id in devices.items():
             made = await _connect(admin_client, device_id, switch["id"], f"p{name}")
             connections.append(made["id"])
+        # After the cables: one between devices whose groups share none is refused.
+        owner = (await user_client.get("/auth/me")).json()["id"]
+        people = await group("/auth/groups", members={"user_ids": [owner]})
+        await group(
+            "/inventory/device-groups",
+            devices={"device_ids": list(devices.values())},
+            permissions={"user_group_ids": [people]},
+        )
         topology_id = await _create_topology(user_client, {"nodes": [], "edges": []})
         reservation = await _reserve(
             user_client, list(devices.values()), topology_id, f"two editors {uuid.uuid4().hex[:8]}"
@@ -112,6 +132,8 @@ async def shared(admin_client, user_client, l1_template, fresh_devices):  # noqa
             await delete_topology_checked(admin_client, topology_id)
         for connection_id in connections:
             await admin_client.delete(f"/cabling/connections/{connection_id}")
+        for path in reversed(groups):
+            await admin_client.delete(path)
         await delete_device_checked(admin_client, switch["id"])
 
 
