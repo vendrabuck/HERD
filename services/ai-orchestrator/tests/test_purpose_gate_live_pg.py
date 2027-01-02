@@ -124,15 +124,16 @@ async def world(monkeypatch, tmp_path) -> AsyncIterator[World]:
     monkeypatch.setattr(purpose_signals, "_fetch_fork_internal", no_fork)
     monkeypatch.setattr(purpose_classification, "GATE_TIMEOUT_S", 0.3)
     async with scratch_schema(PG_DSN, Base.metadata, "purpose_gate") as schema:
-        in_schema = {"server_settings": {"search_path": schema}}
         engine = create_async_engine(
             PG_DSN,
-            connect_args=in_schema,
+            connect_args={"server_settings": {"search_path": schema}},
             pool_size=POOL_SIZE,
             max_overflow=0,
             pool_timeout=POOL_TIMEOUT_S,
         )
-        other = create_async_engine(PG_DSN, connect_args=in_schema)
+        other = create_async_engine(
+            PG_DSN, connect_args={"server_settings": {"search_path": schema}}
+        )
         await assert_connected_schema(engine, schema)
         factory = async_sessionmaker(engine, expire_on_commit=False)
         made = World(engine, other)
