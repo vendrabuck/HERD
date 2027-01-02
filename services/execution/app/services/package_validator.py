@@ -30,7 +30,11 @@ from herd_common.device_config import published_schema_text
 from herd_common.json_depth import nested_deeper_than
 
 from app.config import settings
-from app.services.driver_loader import extract_driver_package, read_driver_metadata
+from app.services.driver_loader import (
+    extract_driver_package,
+    extraction_failure_told,
+    read_driver_metadata,
+)
 from app.services.driver_sandbox import (
     driver_value_text,
     execute_driver_method,
@@ -42,6 +46,7 @@ from app.services.driver_structure import (
     driver_structure_errors,
     parse_python_file,
 )
+from app.services.driver_text import failure_told
 from app.services.recipe_result import (
     FIELD_DATA_RULE,
     REPORT_MAX_DEPTH,
@@ -126,10 +131,12 @@ def _parse_python_files(package_dir: Path) -> dict[Path, ast.Module | DriverSour
     it is read as bytes (a PEP 263 coding cookie is honored) and every parse
     failure is the same ``DriverSourceError``. The structural and policy sections
     both judge driver.py from this one result (issue #1179). A failure other than a
-    SyntaxError is logged here, once per file, with its text in the log message.
+    SyntaxError is logged here, once per file, by the file's place among the .py files,
+    the failure's class, and its message's length (CFG-SBX-13); the report names the file.
     """
     parsed: dict[Path, ast.Module | DriverSourceError] = {}
-    for py_file in sorted(package_dir.rglob("*.py")):
+    py_files = sorted(package_dir.rglob("*.py"))
+    for place, py_file in enumerate(py_files, start=1):
         rel = py_file.relative_to(package_dir)
         try:
             parsed[rel] = parse_python_file(py_file, str(rel))
@@ -138,10 +145,11 @@ def _parse_python_files(package_dir: Path) -> dict[Path, ast.Module | DriverSour
             cause = exc.__cause__
             if not isinstance(cause, SyntaxError):
                 logger.warning(
-                    "%s in the package under validation could not be read (%s): %s",
-                    rel,
-                    type(cause).__name__,
-                    cause,
+                    ".py file %d of %d in the package under validation could not be read (%s); "
+                    "the report names it",
+                    place,
+                    len(py_files),
+                    failure_told(cause),
                 )
     return parsed
 
@@ -151,8 +159,7 @@ def _parse_failure_text(error: DriverSourceError) -> str:
 
     A SyntaxError keeps the parser's message (it names the package-relative file and
     the line, the drafting loop's repair signal); any other read or parse failure is
-    reported by its class name only, its text going to the log message
-    (`_parse_python_files`).
+    reported by its class name only, and logged by `_parse_python_files`.
     """
     cause = error.__cause__
     if isinstance(cause, SyntaxError):
@@ -270,7 +277,7 @@ def _policy_errors(
       sandbox backstop). JSON the parser refuses is reported with the parser's
       message (the parse position is the repair signal); a file that cannot be
       read, is not UTF-8, or nests deeper than the parser allows is reported by
-      its class name, its text going to the log message.
+      its class name.
     - Standard-library imports only in v1: no _deps/ vendoring, no
       requirements.txt, every absolute import resolves to the stdlib or to
       a module shipped inside the package.
@@ -289,13 +296,12 @@ def _policy_errors(
             errors.append(f"driver_metadata.json failed to parse: {exc}")
         except (ValueError, RecursionError, OSError) as exc:
             # UnicodeDecodeError is the ValueError left once JSONDecodeError is
-            # handled above. The class name only in the report, the text in the log
-            # message, as for an extraction failure.
+            # handled above. The class name only in the report; the log line adds the
+            # message's length, as for an extraction failure.
             metadata = None
             logger.warning(
-                "driver_metadata.json in the package under validation could not be read (%s): %s",
-                type(exc).__name__,
-                exc,
+                "driver_metadata.json in the package under validation could not be read (%s)",
+                failure_told(exc),
             )
             errors.append(f"driver_metadata.json failed to parse: {type(exc).__name__}")
         if isinstance(metadata, dict):
@@ -541,9 +547,10 @@ def validate_package(package_b64: str, filename: str, connection_type: str) -> d
         except Exception as exc:
             # A tar filter error's text carries the temporary directory's path, so
             # the report keeps only the class name, the rule every other foreign
-            # exception text in this service follows (issues #840, #1180). The full
-            # text goes in the log MESSAGE, not `extra`.
-            logger.warning("Failed to extract package under validation: %s", exc)
+            # exception text in this service follows (issues #840, #1180).
+            logger.warning(
+                "Failed to extract package under validation (%s)", extraction_failure_told(exc)
+            )
             return {
                 "valid": False,
                 "structural": {

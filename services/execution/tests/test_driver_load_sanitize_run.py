@@ -136,7 +136,8 @@ async def test_run_driver_action_extraction_failure_stores_class_name_only(db, c
     from herd_common.logging import JSONFormatter
 
     formatted = [JSONFormatter("execution").format(r) for r in caplog.records]
-    assert any(SENTINEL in line for line in formatted)
+    assert not any(SENTINEL in line for line in formatted)
+    assert any("(BadZipFile, 40 characters)" in line for line in formatted)
 
 
 @pytest.mark.asyncio
@@ -178,7 +179,8 @@ async def test_run_driver_action_validate_parse_failure_stores_class_name_only(d
     from herd_common.logging import JSONFormatter
 
     formatted = [JSONFormatter("execution").format(r) for r in caplog.records]
-    assert any(SENTINEL in line for line in formatted)
+    assert not any(SENTINEL in line for line in formatted)
+    assert any(f"(SyntaxError, {len(SENTINEL)} characters)" in line for line in formatted)
 
 
 @pytest.mark.asyncio

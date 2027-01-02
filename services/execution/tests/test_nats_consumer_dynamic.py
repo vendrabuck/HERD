@@ -61,6 +61,7 @@ from app.services.nats_consumer import (
     handle_reservation_event,
     process_reservation_message,
 )
+from app.services.recipe_result import field_data_problem
 from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
@@ -929,7 +930,7 @@ async def test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent(
     assert str(caught.value) == (
         f"create dynamic device: the request body cannot be encoded ({error_class})"
     )
-    assert type(caught.value.__cause__).__name__ == error_class
+    assert (caught.value.__cause__, caught.value.__context__) == (None, None)
     assert sent == []
 
 
@@ -2388,8 +2389,9 @@ async def test_create_field_data_that_cannot_be_sent_dead_letters_on_first_deliv
     rounds of recipe calls ending as `provisioning failed: ValueError`. create_instance
     runs once, nothing is sent to inventory (the real device create runs on a client
     that records every request), and the row stays CREATING with its ref, so teardown
-    destroys the instance by ref. The log names the problem by key path or type, never
-    the value."""
+    destroys the instance by ref. The log says whether a key or a value is wrong and what
+    is wrong with it; the key path is in `field_data_problem`'s own text, and the value and
+    its keys are in the create's run."""
     calls, execute = _recipe_execute({"create_instance": _create_returning(field_data)})
     client, sent = _inventory_client()
     posted = AsyncMock()
@@ -2422,7 +2424,9 @@ async def test_create_field_data_that_cannot_be_sent_dead_letters_on_first_deliv
     [record] = _formatted(caplog, "dynamic_instance_create_field_data_refused")
     assert record["request_id"] == REQUEST_ID
     assert record["reservation_id"] == RES_ID
-    assert problem in record["message"]
+    assert problem in str(field_data_problem(_create_returning(field_data)))
+    assert problem.rsplit("] ", 1)[-1] in record["message"]
+    assert "field_data[" not in record["message"]
     assert "10.0.0.9" not in record["message"]
 
 

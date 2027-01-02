@@ -656,7 +656,8 @@ _FOREIGN_ANSWERS = {
 def test_an_answer_that_is_not_one_json_document_is_a_failed_run(written, ending, caplog):
     """Something other than the runner wrote to the answer channel, so stdout is
     not one JSON document: a failed run with the fixed ANSWER_UNPARSABLE_ERROR.
-    The answer text is in one log line's message and nowhere in the result."""
+    One log line names the class of the failure and the answer's length, and neither
+    the line nor the result holds the answer's text."""
     driver = (
         FIND_ANSWER_FD
         + f"""
@@ -677,7 +678,12 @@ class Driver:
     assert "FOREIGN" not in repr(result)
     logged = [r for r in caplog.records if r.name == "app.services.driver_sandbox"]
     assert len(logged) == 1
-    assert "FOREIGN" in logged[0].getMessage()
+    line = logged[0].getMessage()
+    assert line.startswith(
+        "Driver child exited 0 with an answer that is not JSON (JSONDecodeError, "
+    )
+    assert line.endswith(" characters), from login")
+    assert "FOREIGN" not in line
 
 
 @pytest.mark.usefixtures("private_temp_root")
@@ -2022,7 +2028,8 @@ def test_output_that_is_not_valid_text_raises_as_subprocess_run_did():
     subprocess.run(text=True) raised for the same byte: stdout is decoded
     strictly. Only something other than the runner can put such a byte there
     (the runner's JSON is ASCII); this driver writes it to the channel itself.
-    The sandbox maps nothing here, as before; on the run path
+    The error names the place, the reason, and how many bytes there were, and holds
+    none of them (CFG-SBX-13); on the run path
     `run_driver_action` records it as `execution failed: UnicodeDecodeError`
     (`_fail_run_unexpected`)."""
     with pytest.raises(UnicodeDecodeError) as reference:
@@ -2031,9 +2038,10 @@ def test_output_that_is_not_valid_text_raises_as_subprocess_run_did():
     with pytest.raises(UnicodeDecodeError) as raised:
         execute_driver_method(driver_dir, "login", {}, timeout=20)
     ours, theirs = raised.value, reference.value
-    assert (ours.encoding, ours.reason) == (theirs.encoding, theirs.reason)
-    assert ours.object[ours.start : ours.end] == theirs.object[theirs.start : theirs.end]
-    assert ours.object[ours.start : ours.end] == b"\xff"
+    assert ours.encoding == theirs.encoding
+    assert ours.reason.startswith(f"{theirs.reason} (") and ours.reason.endswith(" bytes in all)")
+    assert ours.end - ours.start == theirs.end - theirs.start == 1
+    assert (ours.object, ours.__context__, ours.__cause__) == (b"", None, None)
 
 
 INVALID_STRAY_BYTES_DRIVER = """

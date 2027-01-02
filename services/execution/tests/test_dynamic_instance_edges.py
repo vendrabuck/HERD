@@ -519,7 +519,11 @@ async def test_a_row_removed_while_its_destroy_ran_ends_the_teardown_after_one_d
 
 @pytest.mark.parametrize(
     ("instance_ref", "named"),
-    [("vm-100", "vm-100"), (None, "(keyed by request id)"), ("", "(keyed by request id)")],
+    [
+        ("vm-100", "by its instance_ref"),
+        (None, "keyed by request id"),
+        ("", "keyed by request id"),
+    ],
     ids=["by-ref", "keyed-none", "keyed-empty"],
 )
 @pytest.mark.parametrize(
@@ -530,15 +534,16 @@ async def test_a_row_removed_while_its_destroy_ran_ends_the_teardown_after_one_d
     ],
     ids=["done", "failed"],
 )
-async def test_a_compensating_destroy_line_names_the_instance_it_destroyed(
+async def test_a_compensating_destroy_line_says_how_the_instance_was_named(
     instance_ref, named, destroy, level, action, caplog
 ):
     """DYN-COMP-5: the compensation's line carries its action at its level, the
-    request id, and the instance by its ref, or `(keyed by request id)` when there is
-    none."""
+    request id, and whether the recipe was given the instance's ref or found it by the
+    request id; the ref itself is in the destroy run's arguments."""
     _calls, execute = _recipe_execute({"destroy_instance": destroy})
     with caplog.at_level(logging.INFO):
         await _compensate(execute, instance_ref)
     [record] = [r for r in caplog.records if str(getattr(r, "action", "")).startswith("dynamic_")]
     assert (record.action, record.levelno) == (action, level)
     assert {named, REQUEST_ID} <= _carried(record)
+    assert "vm-100" not in record.getMessage()

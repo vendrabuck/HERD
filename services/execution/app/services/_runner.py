@@ -328,10 +328,9 @@ def _failure_answer(exc: BaseException, limit_refused: bool = False) -> bytes:
     leaves a failure answer.
     Structured, not plain text: the parent (driver_sandbox.py) needs to tell
     "the driver call raised" apart from every other failure, so it can store
-    only the exception CLASS on a run a user can read, never the message (which
-    can carry hosts, paths, or credential-adjacent text) or a traceback. The
-    full message goes to the parent for it to log; it never reaches an API
-    response or a database row past that point. An exception whose `str()`
+    only the exception CLASS on a run, never the message or a traceback. The
+    message goes to the parent for the package validator's report; a log line
+    holds its length, and no row holds it (CFG-SBX-13). An exception whose `str()`
     itself raises (anything, a `BaseException` included) is reported with an
     empty message.
 

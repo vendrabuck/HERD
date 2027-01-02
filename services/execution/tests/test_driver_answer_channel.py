@@ -292,8 +292,8 @@ async def test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_er
     monkeypatch, caplog
 ):
     """A method that prints and then calls sys.exit(0): the run is FAILED with
-    `driver process exited 0 without an answer` and no output; the printed text
-    is in the service's log line for the run and in no row."""
+    `driver process exited 0 without an answer` and no output; the service's log
+    line for the run tells the printed text by its length, and no row holds it."""
     driver = """
 import sys
 
@@ -311,10 +311,10 @@ class Driver:
         "driver process exited 0 without an answer",
         None,
     )
-    assert any(
-        "STRAY-exit-early" in r.getMessage() and str(run.id) in r.getMessage()
-        for r in caplog.records
-    )
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Driver process failed on run {run.id} (driver process exited 0 without an answer); "
+        "it wrote 17 characters"
+    ]
     await assert_text_stored_nowhere(TestSessionLocal, text="STRAY-exit-early")
 
 
@@ -414,7 +414,7 @@ async def test_the_longest_class_name_recorded_is_stored_and_logged(monkeypatch,
         run = await _run(monkeypatch, _raising_a_class_named(name), "login")
     assert (run.status, run.error, run.output) == ("FAILED", f"driver raised {name}", None)
     assert [r.getMessage() for r in caplog.records if _NAME_MARK in r.getMessage()] == [
-        f"Driver call raised {name} on run {run.id}: message-MSGMARK"
+        f"Driver call raised {name} on run {run.id}; its message has 15 characters"
     ]
 
 

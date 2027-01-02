@@ -181,9 +181,9 @@ def _exit_zero(stdout: str, stderr: str):
 
 def test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run(monkeypatch, caplog):
     """A returncode-0 child whose stdout is not one JSON document is a failed run
-    with the fixed ANSWER_UNPARSABLE_ERROR and no output; the answer text is in
-    one log line's message only, and the child's stderr rides on the `stderr`
-    key for the caller to log. Before issue #1701 this was a success whose
+    with the fixed ANSWER_UNPARSABLE_ERROR and no output; one log line names the
+    class of the failure and the answer's length, and the child's stderr rides on
+    the `stderr` key. Before issue #1701 this was a success whose
     output was {"raw_output": <stdout>}."""
     driver_dir = _make_driver_dir(VALID_DRIVER)
     done = _exit_zero("this is not json from 10.9.9.9", "a warning\n")
@@ -200,21 +200,32 @@ def test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run(monkeypatch, 
     }
     messages = [r.getMessage() for r in caplog.records if r.name == "app.services.driver_sandbox"]
     assert messages == [
-        "Driver child exited 0 with an answer that is not JSON: 'this is not json from 10.9.9.9'"
+        "Driver child exited 0 with an answer that is not JSON (JSONDecodeError, 30 characters), "
+        "from login"
     ]
 
 
-def test_the_logged_answer_is_cut_at_a_thousand_characters(monkeypatch, caplog):
-    """The log line keeps the first 1,000 characters of the answer."""
+def test_the_line_of_an_answer_not_read_names_the_call_the_class_and_the_length(
+    monkeypatch, caplog
+):
+    """The ids are the ones the context's builder wrote: a field's value under the key of
+    one is not taken for it."""
     driver_dir = _make_driver_dir(VALID_DRIVER)
     done = _exit_zero("x" * 999 + "yz", "")
     monkeypatch.setattr(driver_sandbox, "_run_child", lambda *a, **kw: done)
+    context = driver_sandbox.DriverContext(
+        {"HERD_device_id": "device-1", "HERD_request_id": "a-field", "HERD_reservation_id": None},
+        written=("HERD_device_id", "HERD_reservation_id"),
+    )
     with caplog.at_level(logging.ERROR, logger="app.services.driver_sandbox"):
-        result = execute_driver_method(driver_dir, "login", {}, timeout=10)
+        result = execute_driver_method(driver_dir, "login", context, timeout=10)
     assert result["error"] == driver_sandbox.ANSWER_UNPARSABLE_ERROR
     assert result["stderr"] is None
     (record,) = [r for r in caplog.records if r.name == "app.services.driver_sandbox"]
-    assert record.getMessage().endswith(repr("x" * 999 + "y"))
+    assert "(JSONDecodeError, 1001 characters)" in record.getMessage()
+    assert (record.action, record.error_class) == ("driver_answer_not_read", "JSONDecodeError")
+    assert (record.driver_action, record.device_id) == ("login", "device-1")
+    assert not hasattr(record, "request_id") and not hasattr(record, "reservation_id")
 
 
 @pytest.mark.parametrize(

@@ -386,8 +386,8 @@ _TEXT_MARK = "MARK-1747-driver-text"
 @_needs_a_refusal
 async def test_the_run_stores_the_fixed_text_and_no_driver_text(monkeypatch, caplog, run_tables):
     """Through run_driver_action: the run is FAILED with the fixed text and no output,
-    no row holds the driver's message, and the message goes to the one log line a
-    raise always writes (CFG-SBX-7), never to a row."""
+    no row holds the driver's message, and the one log line a raise always writes
+    tells it by its length (CFG-SBX-13)."""
     monkeypatch.setattr(driver_sandbox.settings, "driver_rlimit_nproc", 1)
     body = (
         "try:\n"
@@ -417,8 +417,8 @@ async def test_the_run_stores_the_fixed_text_and_no_driver_text(monkeypatch, cap
 
     assert (run.status, run.error, run.output) == ("FAILED", LIMIT_REFUSED_ERROR, None)
     await assert_text_stored_nowhere(TestSessionLocal, text=_TEXT_MARK)
-    assert [r.getMessage() for r in caplog.records if _TEXT_MARK in r.getMessage()] == [
-        f"Driver call raised DeviceError on run {run.id}: {_TEXT_MARK}"
+    assert [r.getMessage() for r in caplog.records] == [
+        f"Driver call raised DeviceError on run {run.id}; its message has 21 characters"
     ]
 
 

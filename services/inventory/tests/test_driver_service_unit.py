@@ -613,3 +613,25 @@ async def test_driver_checks_read_only_the_templates_of_that_driver():
         with pytest.raises(HTTPException) as refused:
             await delete_driver(db, used_id)
         assert refused.value.status_code == 409
+
+
+@pytest.mark.parametrize(
+    "metadata, told",
+    [
+        (b'"MARKER-VALUE \xff"', "(UnicodeDecodeError, its message has "),
+        (b"MARKER-VALUE", "(JSONDecodeError, its message has "),
+    ],
+    ids=["not-utf8", "not-json"],
+)
+def test_an_uploaded_metadata_file_that_cannot_be_read_is_logged_by_class_and_length(
+    metadata, told, caplog
+):
+    """CFG-SBX-13: no part of the record, its arguments included, holds the file's text."""
+    package = io.BytesIO()
+    with zipfile.ZipFile(package, "w") as zf:
+        zf.writestr("driver_metadata.json", metadata)
+    with caplog.at_level("DEBUG"):
+        assert _parse_driver_metadata("d.zip", package.getvalue()) == {}
+    [record] = [r for r in caplog.records if r.name == "app.services.driver_service"]
+    assert told in record.getMessage()
+    assert "MARKER-VALUE" not in record.getMessage() + repr(vars(record))

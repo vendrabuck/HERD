@@ -344,7 +344,13 @@ async def test_load_driver_extraction_failure_sanitizes_foreign_text(db, caplog)
     from herd_common.logging import JSONFormatter
 
     formatted = [JSONFormatter("execution").format(r) for r in caplog.records]
-    assert any(_SENTINEL in line for line in formatted)
+    assert not any(_SENTINEL in line for line in formatted)
+    assert any("(BadZipFile, 40 characters)" in line for line in formatted)
+    assert (exc.value.cause_class, exc.value.__cause__, exc.value.__context__) == (
+        "BadZipFile",
+        None,
+        None,
+    )
 
 
 @pytest.mark.asyncio
@@ -384,7 +390,8 @@ async def test_load_driver_validate_parse_failure_sanitizes_foreign_text(db, cap
     from herd_common.logging import JSONFormatter
 
     formatted = [JSONFormatter("execution").format(r) for r in caplog.records]
-    assert any(_SENTINEL in line for line in formatted)
+    assert not any(_SENTINEL in line for line in formatted)
+    assert any(f"(SyntaxError, {len(_SENTINEL)} characters)" in line for line in formatted)
 
 
 @pytest.mark.asyncio

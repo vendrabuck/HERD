@@ -39,6 +39,7 @@ from app.config import settings
 from app.models.driver_cache import DriverCache
 from app.services.driver_structure import REQUIRED_METHODS as REQUIRED_METHODS
 from app.services.driver_structure import DriverSourceError, driver_structure_errors
+from app.services.driver_text import failure_told
 
 # Capability declarations are opt-in and closed by default: a package whose
 # driver_metadata.json is missing, unreadable, or silent on a flag declares
@@ -85,7 +86,15 @@ class DriverPackageError(Exception):
     module) loads, fails its first sandboxed call (login), and that event is
     NAK'd like any failed login and dead-lettered only when NATS_MAX_DELIVER
     deliveries are spent (``nats_dlq_exhausted``), not on its first delivery.
+
+    Its text is the service's own. ``cause_class`` names the class of the exception that
+    reading the archive raised; that exception is not chained, so a traceback of this
+    error ends here (CFG-SBX-13).
     """
+
+    def __init__(self, *args, cause_class: str | None = None):
+        super().__init__(*args)
+        self.cause_class = cause_class
 
 
 # A SHA256 as inventory records it for a driver package (``hexdigest()``): exactly 64
@@ -136,18 +145,21 @@ def is_permanent_load_failure(exc: BaseException) -> bool:
     return isinstance(exc, DriverPackageError)
 
 
+def load_failure_class(exc: BaseException) -> str:
+    """The class a ``load_driver`` failure is told by: the one a DriverPackageError names
+    (``cause_class``), else the chained cause's (the download's httpx error), else the
+    exception's own."""
+    named = getattr(exc, "cause_class", None)
+    return named or type(exc.__cause__ or exc).__name__
+
+
 def driver_load_failure_text(exc: BaseException) -> str:
     """The fixed, sanitized text stored for a ``load_driver`` failure (issues #840, #887).
 
-    ``driver load failed: <ClassName>``, the class being the wrapped cause's when
-    the exception chains one (the download's httpx error, the extract's
-    zipfile/OSError) and the exception's own otherwise. Never ``str(exc)``: a
-    row or an API response carries only this HERD-authored text, and the caller
-    logs the full text in a log message.
+    ``driver load failed: <ClassName>``, the class being ``load_failure_class``'s. Never
+    ``str(exc)``: a row or an API response carries only this HERD-authored text.
     """
-    cause = exc.__cause__
-    cause_class = type(cause).__name__ if cause is not None else type(exc).__name__
-    return f"driver load failed: {cause_class}"
+    return f"driver load failed: {load_failure_class(exc)}"
 
 
 async def get_cached_driver(
@@ -255,6 +267,14 @@ class PackageLimitError(ValueError):
     turns it into a DriverPackageError like any other extraction failure, so the row
     text is ``driver load failed: PackageLimitError``.
     """
+
+
+def extraction_failure_told(exc: Exception) -> str:
+    """An ``extract_driver_package`` failure as a log line holds it: a PackageLimitError's
+    text, which the service writes, and any other exception's class and length."""
+    if isinstance(exc, PackageLimitError):
+        return f"{type(exc).__name__}: {exc}"
+    return failure_told(exc)
 
 
 def _check_archive_limits(entries: int, total_bytes: int) -> None:
@@ -381,12 +401,12 @@ def validate_driver(driver_dir: Path, connection_type: str) -> list[str]:
         return driver_structure_errors(driver_dir, connection_type)
     except DriverSourceError as exc:
         cause = exc.__cause__
-        # The parser's text can carry a path or a fragment of the source, so only
-        # the class name is kept in the errors list, which load_driver folds into
-        # a DriverPackageError that is stored on the run row (issues #840, #870).
-        # The full text goes in the log MESSAGE, not `extra`: JSONFormatter's
-        # key-name redaction cannot see inside a value.
-        logger.error("Failed to parse driver.py at %s: %s", driver_dir / "driver.py", cause)
+        # Only the class name is kept in the errors list, which load_driver folds into
+        # a DriverPackageError that is stored on the run row (issues #840, #870). The
+        # log line holds the class, the line number, and the message's length.
+        logger.error(
+            "Failed to parse driver.py at %s (%s)", driver_dir / "driver.py", failure_told(cause)
+        )
         return [f"Failed to load driver.py: {type(cause).__name__}"]
 
 
@@ -745,14 +765,20 @@ async def load_driver(
     # visible to a later load. A sibling of the legacy <cache>/<driver id> path,
     # never a child, so removing a stale legacy directory cannot remove it.
     dest_dir = Path(settings.driver_cache_path) / f"{driver_id}-{uuid.uuid4().hex}"
+    refused: str | None = None
     try:
         extract_driver_package(package_bytes, driver_filename, dest_dir)
     except Exception as e:
-        # e is a foreign (zipfile/tarfile/OSError) exception and can carry local
-        # filesystem paths; same class-name-only treatment as the download above.
-        logger.error("Failed to extract driver %s: %s", driver_id, e)
+        # The archive reader's exception (zipfile, tarfile, OSError) goes no further: its
+        # class is kept, and the error is raised after this block, so that neither it nor a
+        # logged traceback of it holds the reader's message (CFG-SBX-13).
+        logger.error("Failed to extract driver %s (%s)", driver_id, extraction_failure_told(e))
         shutil.rmtree(dest_dir, ignore_errors=True)
-        raise DriverPackageError(f"Failed to extract driver {driver_id}: {type(e).__name__}") from e
+        refused = type(e).__name__
+    if refused is not None:
+        raise DriverPackageError(
+            f"Failed to extract driver {driver_id}: {refused}", cause_class=refused
+        )
 
     # Until the cache row names it, nothing else will ever remove this attempt's
     # directory, so any failure while the package is checked removes it here: a

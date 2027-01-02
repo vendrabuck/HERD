@@ -295,7 +295,8 @@ off one job. Every write of a run's status is a compare-and-swap on `PENDING` or
   never a failure to store the result of a call that returned, CFG-EXEC-25) ends the run
   `FAILED` with `execution failed: <ClassName>` and `completed_at`, through a
   compare-and-swap on `PENDING` or `RUNNING` after a session rollback, so a run already
-  in a final status keeps it; the exception text goes to the log message only, and the
+  in a final status keeps it; the exception's text, the service's own (CFG-SBX-13), goes
+  to the log message only, and the
   call answers as any other finished run (CFG-EXEC-5). If that write fails, or the row
   is gone after it, the original exception is raised. The 422 of a refused `configure` input (CFG-EXEC-10)
   passes through unchanged. \
@@ -1669,8 +1670,9 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Enforced in: `services/execution/app/services/execution_service.py` (`create_execution_run`); `services/common/herd_common/config_redaction.py` (`redact_config`, `redact_command_text`, `key_is_credential`, `_KEY_PARTS`, `_KEYWORD_IN_LINE`, `_URL_USERINFO`, `_SEGMENT_BREAK`, `_redact_segment`, `_embedded_json`, `_MAX_EMBEDDED_JSON_CHARS`) \
   Pinned by: `services/execution/tests/test_run_arguments_storage.py` (`test_configure_run_stores_no_credential_value_from_an_frr_config`, `test_run_without_credentials_stores_its_arguments_as_sent`, `test_internal_execute_records_the_config_version`, `test_create_execution_run_masks_any_action_arguments`); `services/common/tests/test_config_redaction.py` (`test_frr_config_keeps_no_credential_value`, `test_value_under_a_credential_named_key_is_masked_whole`, `test_configuration_without_credentials_is_unchanged`, `test_words_that_only_contain_a_keyword_are_not_keywords`, `test_frr_lines_whose_secret_follows_an_authentication_keyword_are_masked`, `test_a_line_that_ends_at_an_authentication_keyword_is_unchanged`, `test_words_that_only_contain_auth_are_not_keywords`, `test_known_limits_are_left_as_written`, `test_keys_the_line_keywords_name_are_masked_as_keys`, `test_keys_whose_parts_are_not_keywords_are_left_alone`, `test_a_keyword_with_punctuation_attached_masks_its_value`, `test_ordinary_colons_and_equals_are_left_alone`, `test_new_keywords_mask_the_rest_of_their_line`, `test_a_url_password_is_masked`, `test_json_inside_a_string_is_masked_as_a_structure`, `test_json_without_credentials_is_kept_byte_for_byte`, `test_text_that_only_looks_like_json_is_line_masked`, `test_embedded_json_is_bounded_in_size_and_depth`, `test_json_escaped_text_is_masked_like_raw_text`, `test_escaped_text_the_parser_cannot_read_is_masked_per_escaped_line`, `test_an_escaped_line_break_ends_the_masked_value`, `test_json_over_the_parse_bound_is_still_masked_line_by_line`, `test_xml_elements_named_by_a_keyword_have_their_text_masked`, `test_xml_elements_without_text_or_closing_tags_are_left_alone`, `test_a_python_repr_is_masked_but_a_quoted_field_name_is_not`); `services/common/tests/test_config_redaction_cost.py` (`test_masking_cost_grows_linearly`)
 - **CFG-EXEC-9.** A driver load failure ends the run `FAILED` with
-  `driver load failed: <ClassName>` (the wrapped cause's class when there is one); the
-  exception text goes to the log message only, a line that names the same class. \
+  `driver load failed: <ClassName>` (the class of what reading the archive or the
+  download raised when there is one, `load_failure_class`); the log line names the same
+  class and holds the load error's own text, which the service writes (CFG-SBX-13). \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`); `services/execution/app/services/driver_loader.py` (`driver_load_failure_text`) \
   Pinned by: `services/execution/tests/test_driver_load_sanitize_run.py` (`test_run_driver_action_download_failure_stores_class_name_only`, `test_run_driver_action_extraction_failure_stores_class_name_only`, `test_run_driver_action_validate_parse_failure_stores_class_name_only`); `services/execution/tests/test_api_endpoints.py` (`test_execute_driver_load_failure_never_returns_foreign_text`); `services/execution/tests/test_execution_service_edges.py` (`test_driver_load_failure_log_names_the_cause_class`)
 - **CFG-EXEC-10.** A `configure` call's `method_kwargs` is validated as 8.3 says; a
@@ -1685,10 +1687,10 @@ is WIRE-DRIVER-6 in `provisioning-and-wiring.md`.
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `_drive_run`) \
   Pinned by: `services/execution/tests/test_router_endpoints.py` (`test_manual_execute_validates_configure_kwargs`, `test_internal_execute_validates_configure_kwargs`, `test_manual_execute_skips_validation_for_non_configure_actions`); `services/execution/tests/test_config_refusal_text.py` (`test_refused_configure_never_carries_a_config_value`, `test_a_refusal_text_that_holds_a_credential_line_is_masked_before_it_is_stored`, `test_a_device_name_with_a_credential_keyword_keeps_the_whole_refusal`); `services/execution/tests/test_execution_service_edges.py` (`test_configure_refusal_names_the_device_on_both_validation_paths`); `services/inventory/tests/test_device_configs.py` (`test_refusal_for_a_device_name_with_a_credential_keyword_is_the_shared_text`)
 - **CFG-EXEC-11.** A driver that raised is recorded as `driver raised <ClassName>`, its
-  message logged only; a failure the driver returned keeps the driver's own `error`, or
+  message logged by its length (CFG-SBX-13); a failure the driver returned keeps the driver's own `error`, or
   `driver reported failure` when it gave none. \
   Enforced in: `services/execution/app/services/execution_service.py` (`run_driver_action`, `driver_result_failed`); `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `driver_raised_text`) \
-  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_raised_exception_stores_class_name_only`, `test_run_driver_action_raised_exception_logs_full_text_with_run_id`, `test_run_driver_action_returned_failure_keeps_driver_message`, `test_run_driver_action_driver_result_failure_without_error_message`)
+  Pinned by: `services/execution/tests/test_execution_service_edges.py` (`test_run_driver_action_raised_exception_stores_class_name_only`, `test_a_raise_is_logged_by_class_and_length_with_the_run_id`, `test_run_driver_action_returned_failure_keeps_driver_message`, `test_run_driver_action_driver_result_failure_without_error_message`)
 - **CFG-EXEC-12.** A failure to store the command transcript is logged and does not
   change the run's outcome, and a transcript row the database refuses costs only that
   row. The rows are flushed together in a savepoint; when the database refuses that
@@ -2875,7 +2877,7 @@ the child entry point `services/execution/app/services/_runner.py`;
   the marker, then one JSON object `{exception_class, message}`, with only JSON
   whitespace, space, tab, carriage return, and newline, around it; any other whitespace
   character there means it is not a failure answer) fails with
-  `driver raised <ClassName>`, the message kept for the log only:
+  `driver raised <ClassName>`, the message told in the log by its length (CFG-SBX-13):
   a raise is never recorded as a success, and nothing of the failure answer reaches the
   output. The recorded class name is an ASCII Python identifier (letters, digits, and
   underscores, not starting with a digit) of at most 128 characters
@@ -2900,7 +2902,9 @@ the child entry point `services/execution/app/services/_runner.py`;
   one the service cannot read (an integer past Python's 4,300-digit limit, which a driver
   can lift for itself, or nesting past the recursion limit), fails with
   `driver process exited 0 with an answer that is not JSON`; neither stores an output,
-  the first 1,000 characters of an unparsable answer go to one log line's message only,
+  one log line names the class of the failure and the length of an answer that cannot be
+  read (`Driver child exited 0 with an answer that is not JSON (ValueError, 5049
+  characters), from status`, CFG-SBX-13),
   and the child's stderr rides on the `stderr` key (issue #1701; before it, such an exit
   succeeded with `{"raw_output": <stdout>}`, and a driver that printed lost its answer;
   before the review of issue #1836 an answer the service could not read raised out of
@@ -2909,13 +2913,14 @@ the child entry point `services/execution/app/services/_runner.py`;
   answer, and the exit status decides. One whole JSON document is the answer whoever wrote it: a driver that writes one to the
   answer channel itself has stated its own answer. A negative exit fails with
   `driver killed by signal <N> (likely a resource limit)`, whatever its stdout holds; any other exit fails with
-  `driver process exited with status <N>`, the raw output
-  kept only for the log (`run_driver_action` writes one line with the run id and the
-  stderr when a failure carries stderr and no exception class; the package validator's
-  report is the one reader that shows it, after the error, by the same decision as
-  CFG-VAL-8). \
+  `driver process exited with status <N>`. On a run, such an exit and an answer that is
+  missing or cannot be read write one log line with the run id, the fixed error, and the
+  length of the child's stderr, or of its stdout when it exited above 0 and wrote no stderr
+  (`Driver process failed on run <id> (<error>); it wrote 12 characters`, or `no text`); the
+  package validator's report is the one reader that shows the text, after the error, by the
+  same decision as CFG-VAL-8. \
   Enforced in: `services/execution/app/services/driver_sandbox.py` (`execute_driver_method`, `_parse_driver_exception`, `_parse_failure_answer`, `is_recordable_class_name`, `FAILURE_ANSWER_MARKER`, `ANSWER_MISSING_ERROR`, `ANSWER_UNPARSABLE_ERROR`, `UNRECORDED_CLASS_NAME_ERROR`, `RECORDED_CLASS_NAME_MAX_CHARS`); `services/execution/app/services/execution_service.py` (`_drive_run`) \
-  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`, `test_one_document_and_trailing_whitespace_is_still_one_document`, `test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success`, `test_sys_exit_with_failure_answer_text_is_an_unstructured_exit`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_logged_answer_is_cut_at_a_thousand_characters`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds`, `test_what_each_exit_status_and_answer_records`, `test_a_failure_answer_on_stderr_alone_is_an_unstructured_exit`, `test_parser_reads_only_one_whole_failure_answer`, `test_parser_skips_only_json_whitespace_around_a_failure_answer`, `test_exit_zero_with_only_other_whitespace_is_an_answer_that_is_not_json`, `test_the_class_name_a_real_raise_records`, `test_a_nested_class_is_recorded_by_its_own_name`, `test_the_class_name_a_failure_answer_records_at_either_status`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_child_failure_stderr_is_logged_only_without_a_structured_line`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`, `test_a_class_name_not_recorded_is_stored_and_logged_nowhere`, `test_the_longest_class_name_recorded_is_stored_and_logged`, `test_an_answer_this_process_cannot_read_is_the_fixed_not_json_failure`, `test_a_failure_answer_this_process_cannot_read_is_no_failure_answer`, `test_a_run_whose_answer_cannot_be_read_is_stored_failed_with_the_fixed_error`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
+  Pinned by: `services/execution/tests/test_driver_sandbox.py` (`test_execute_non_json_stdout`, `test_execute_failing_driver`, `test_a_method_that_exits_zero_before_the_runner_answers_is_a_failed_run`, `test_an_answer_that_is_not_one_json_document_is_a_failed_run`, `test_a_whole_document_a_driver_writes_to_the_channel_itself_is_its_answer`, `test_one_document_and_trailing_whitespace_is_still_one_document`, `test_a_thread_that_ends_the_process_after_a_raise_never_makes_it_a_success`, `test_sys_exit_with_failure_answer_text_is_an_unstructured_exit`); `services/execution/tests/test_driver_sandbox_edges.py` (`test_exit_zero_with_an_answer_that_is_not_json_is_a_failed_run`, `test_the_line_of_an_answer_not_read_names_the_call_the_class_and_the_length`, `test_exit_zero_with_no_answer_is_a_failed_run`, `test_exit_zero_with_one_json_document_of_any_type_is_its_answer`, `test_success_with_stderr_carries_it_separately_and_leaves_error_none`, `test_negative_returncode_reports_signal`, `test_a_raise_is_read_from_the_failure_answer_whatever_stderr_holds`, `test_what_each_exit_status_and_answer_records`, `test_a_failure_answer_on_stderr_alone_is_an_unstructured_exit`, `test_parser_reads_only_one_whole_failure_answer`, `test_parser_skips_only_json_whitespace_around_a_failure_answer`, `test_exit_zero_with_only_other_whitespace_is_an_answer_that_is_not_json`, `test_the_class_name_a_real_raise_records`, `test_a_nested_class_is_recorded_by_its_own_name`, `test_the_class_name_a_failure_answer_records_at_either_status`, `test_unstructured_failure_never_stores_raw_stderr_as_error`); `services/execution/tests/test_execution_service_edges.py` (`test_a_childs_output_is_told_by_length_only_without_a_failure_answer`); `services/execution/tests/test_driver_answer_channel.py` (`test_a_printing_driver_that_answers_failure_runs_failed`, `test_a_printing_status_that_answers_unreachable_degrades_the_device`, `test_a_printing_create_instance_is_judged_by_its_answer`, `test_a_printing_driver_still_publishes_its_config_schema`, `test_a_config_schema_that_exits_before_answering_publishes_no_schema`, `test_an_exit_zero_without_an_answer_is_stored_failed_with_the_fixed_error`, `test_an_answer_that_is_not_json_is_stored_failed_with_the_fixed_error`, `test_a_class_name_not_recorded_is_stored_and_logged_nowhere`, `test_the_longest_class_name_recorded_is_stored_and_logged`, `test_an_answer_this_process_cannot_read_is_the_fixed_not_json_failure`, `test_a_failure_answer_this_process_cannot_read_is_no_failure_answer`, `test_a_run_whose_answer_cannot_be_read_is_stored_failed_with_the_fixed_error`); `services/execution/tests/test_api_endpoints.py` (`test_execute_a_printing_driver_that_answers_failure_is_failed`, `test_device_check_returns_the_real_answer_of_a_printing_status`); `tests/integration/test_driver_answer_channel.py` (`test_a_driver_that_writes_to_stdout_keeps_its_answer`)
 - **CFG-SBX-8.** A package's `requirements.txt` is installed into `_deps` (60 seconds,
   no resource limits, errors only logged) only when `ALLOW_DRIVER_PIP_INSTALL` is true
   and `_deps` does not exist yet, by `python -I -B -m pip install -r <requirements.txt>
@@ -2939,7 +2944,7 @@ the child entry point `services/execution/app/services/_runner.py`;
   process fails with the fixed `driver could not start a thread or process: a limit
   refused it (EXECUTION_PIDS_LIMIT, DRIVER_RLIMIT_NPROC, DRIVER_RLIMIT_AS_BYTES)`
   (`LIMIT_REFUSED_ERROR`) in place of `driver raised <ClassName>` (issue #1747); the
-  class and the message still reach the caller for the log only, as for any raise
+  class and the message still reach the caller, as for any raise
   (CFG-SBX-7), and a class name that is not recorded still records
   `UNRECORDED_CLASS_NAME_ERROR`. The runner decides it while it handles the raise,
   before the wind-down, so the driver's threads and the processes it started still
@@ -2974,6 +2979,30 @@ the child entry point `services/execution/app/services/_runner.py`;
   record its class name). \
   Enforced in: `services/execution/app/services/_runner.py` (`_limit_refusal_candidate`, `_thread_start_refused`, `_refused_by_a_limit`, `_failure_answer`, `_entry`); `services/execution/app/services/driver_sandbox.py` (`LIMIT_REFUSED_ERROR`, `SERVICE_LIMIT_REFUSED_ERROR`, `ChildStartRefused`, `_run_child`, `_parse_failure_answer`, `execute_driver_method`) \
   Pinned by: `services/execution/tests/test_driver_process_limit.py` (`test_a_candidate_is_told_by_class_and_errno_never_by_the_message`, `test_a_candidate_is_found_through_the_chain`, `test_a_chain_that_loops_ends_and_one_past_the_bound_is_not_read`, `test_the_probe_answers_false_when_a_thread_starts`, `test_the_probe_answers_true_only_when_the_start_raises_runtime_error`, `test_the_probe_runs_only_for_a_candidate`, `test_the_failure_answer_is_marked_only_for_a_refusal`, `test_a_marked_failure_answer_records_the_fixed_text`, `test_only_a_true_mark_counts`, `test_a_class_name_not_recorded_wins_over_the_mark`, `test_the_fixed_text_names_every_setting_that_sets_such_a_limit`, `test_a_start_the_process_limit_refuses_records_the_fixed_text`, `test_a_refusal_the_driver_wraps_still_records_the_fixed_text`, `test_another_raise_under_the_limit_keeps_its_class_name`, `test_a_raise_of_the_same_kind_with_room_to_start_is_not_a_refusal`, `test_limit_a_driver_that_swallows_the_refusal_is_recorded_by_its_own_answer`, `test_the_run_stores_the_fixed_text_and_no_driver_text`, `test_a_start_the_service_is_refused_records_the_service_text_and_runs_nothing`, `test_the_same_refusal_with_the_starts_allowed_runs_the_driver`, `test_another_spawn_failure_still_raises_and_leaves_nothing`, `test_run_child_raises_child_start_refused_from_the_cause`, `test_a_run_the_service_could_not_start_stores_the_service_text`, `test_the_service_text_names_the_container_limit_and_differs_from_the_driver_text`); `tests/integration/test_driver_process_limit.py` (`test_a_driver_that_forks_without_bound_stops_at_the_container_limit`)
+- **CFG-SBX-13.** No log record of the service, at any level, holds the text of a
+  driver's answer, of its process's stdout or stderr, of an exception it raised, or of its
+  package's files: a record that tells of such a text holds the class and the length
+  (`driver_text.length_told`, `failure_told`, `returned_failure_told`), with the errno of an
+  `OSError` by name and the line number of a `SyntaxError`, beside the ids of the run, the
+  device, and the method it is about where there is a run. The one exception is the class name a run records
+  (CFG-SBX-7). What the service writes itself (a fixed error, an exit status, `driver load
+  failed: <ClassName>`) is logged as it is. So is the text and the traceback of an exception
+  the service raised, and none of those holds a driver's text, because it is raised without
+  it: an answer that does not decode raises a `UnicodeDecodeError` that names the place, the
+  reason, and the number of bytes and holds none of them (`_decode`; a run still stores
+  `execution failed: UnicodeDecodeError`); a `DriverPackageError` for an archive that cannot
+  be extracted names the reader's class (`cause_class`) and chains nothing; a device create
+  that cannot be encoded does the same, and a refused `field_data` is told by its kind
+  (DYN-CREATE-31). A sandbox line (an answer that cannot be read) names the driver method
+  and the ids the context's builder wrote, and no run, which the sandbox does not know: the
+  run's own line follows it. Where the text is: a returned failure's `error` is on the run
+  and, for wiring, on the row; a command and its response are in the run's transcript; a
+  package validation report, which only recipe drafting asks for (AI-RECIPE-8), shows a raised
+  message and a child's output (CFG-VAL-8). Inventory's upload, which reads `driver_metadata.json`, logs a failure the
+  same way. A warning of Python's parser about a package file, which Python writes to the
+  service's stderr and not to its log, is dropped. \
+  Enforced in: `services/execution/app/services/driver_text.py` (`length_told`, `failure_told`, `returned_failure_told`); `services/execution/app/services/driver_sandbox.py` (`_decode`, `_read_answer`, `_call_ids`); `services/execution/app/services/execution_service.py` (`_log_failed_call`); `services/execution/app/services/driver_loader.py` (`DriverPackageError`, `load_failure_class`, `extraction_failure_told`, `validate_driver`, `load_driver`); `services/execution/app/services/package_validator.py` (`_parse_python_files`, `_policy_errors`, `validate_package`); `services/execution/app/services/nats_consumer.py` (`_log_definition_failed`, `_run_vlan_definition_op`, `_create_dynamic_device`, `_destroy_orphaned_instance`); `services/execution/app/services/recipe_result.py` (`FieldDataProblem`); `services/execution/app/services/driver_structure.py` (`_parse_source`); `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`) \
+  Pinned by: `tests/unit/test_driver_text_in_logs.py` (`test_every_log_call_of_execution_is_handed_a_class_a_length_or_a_reviewed_value`, `test_a_log_call_handed_driver_text_is_found`, `test_an_honest_log_call_is_left_alone`); `services/execution/tests/test_no_driver_text_in_logs.py` (`test_a_run_is_told_by_class_and_length_and_stored_as_before`, `test_a_recipe_step_is_told_without_its_text`, `test_a_wiring_call_is_told_without_its_text`, `test_a_config_schema_read_is_told_without_its_text`, `test_an_event_whose_recipe_cannot_load_is_told_without_the_packages_text`, `test_a_package_under_validation_is_told_without_its_text`, `test_a_driver_under_validation_is_told_without_its_text`, `test_a_warning_of_the_parser_is_written_nowhere`, `test_a_field_data_that_cannot_be_sent_is_told_by_its_kind`, `test_a_device_create_that_cannot_be_encoded_is_told_by_class`, `test_a_compensating_destroy_is_told_by_its_request`, `test_a_length_is_told_in_characters`, `test_a_failure_is_told_by_class_length_and_the_numbers_it_carries`, `test_a_returned_failure_is_told_by_length_and_the_services_own_text_is_kept`); `services/execution/tests/test_no_driver_text_in_logs_live_pg.py` (`test_a_run_of_each_kind_leaves_no_text_in_the_log_and_reads_as_before`, `test_a_validation_report_keeps_its_text_and_the_log_holds_none`); `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_a_failed_create_vlan_is_told_by_its_run_and_the_length_of_its_error`, `test_a_failed_delete_vlan_is_told_by_its_run_and_the_length_of_its_error`, `test_a_definition_that_starts_no_run_is_told_by_the_services_own_reason`); `services/inventory/tests/test_driver_service_unit.py` (`test_an_uploaded_metadata_file_that_cannot_be_read_is_logged_by_class_and_length`); `tests/integration/test_driver_text_in_the_log.py` (`test_the_execution_log_tells_a_drivers_text_by_class_and_length`)
 - **CFG-SBX-11.** At startup, before anything else it starts but the worker pool, the
   service reads the container's task limit from the first of
   `/sys/fs/cgroup/pids.max` (cgroup v2) and `/sys/fs/cgroup/pids/pids.max` (cgroup v1)
@@ -3065,9 +3094,9 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_invalid_base64_raises_decode_error`, `test_size_cap_raises_decode_error`, `test_route_rejects_invalid_base64`)
 - **CFG-VAL-3.** The package is extracted into a temporary directory that is always
   removed and never cached; an extraction failure answers a failing report with
-  `Failed to extract package: <ClassName>`, the class name only, because a tar filter
-  error's text carries a path on the execution host; the text goes to the log message
-  (issue #1180). \
+  `Failed to extract package: <ClassName>`, the class name only (issue #1180); the log
+  line adds the text's length, or the text of a `PackageLimitError`, which the service
+  writes (CFG-SBX-13). \
   Enforced in: `services/execution/app/services/package_validator.py` (`validate_package`) \
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_corrupt_archive_reports_extraction_failure`, `test_extraction_failure_reports_the_class_name_only`, `test_no_temp_dirs_left_behind`)
 - **CFG-VAL-4.** The structural section is checked by parsing, never importing, through
@@ -3075,8 +3104,9 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   top-level `class Driver` that provides every required Hypervisor method under that
   rule's terms, inherited methods included. A syntax error reports
   `driver.py failed to parse: <parser message>`; any other failure to read or parse it
-  reports the exception's class name in place of the message, the text going to the
-  log message, and the policy section reports any `.py` file that fails as
+  reports the exception's class name in place of the message, one log line naming the
+  class, the message's length, and the file's place among the `.py` files (CFG-SBX-13),
+  and the policy section reports any `.py` file that fails as
   `<file>: failed to parse: ` followed by the same text. Every `.py` file in the package is
   read once, as bytes (a PEP 263 coding cookie is honored), and parsed once through
   the load path's own reader (`parse_python_file`), and the structural and policy
@@ -3092,8 +3122,8 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   string literal. A `driver_metadata.json` the JSON parser refuses reports
   `driver_metadata.json failed to parse: <parser message>`; one that cannot be read, is
   not UTF-8, or nests deeper than the parser allows reports
-  `driver_metadata.json failed to parse: <ClassName>`, the text going to the log
-  message, and the request answers the failing report (CFG-VAL-9). \
+  `driver_metadata.json failed to parse: <ClassName>`, the log line adding the text's
+  length (CFG-SBX-13), and the request answers the failing report (CFG-VAL-9). \
   Enforced in: `services/execution/app/services/package_validator.py` (`_policy_errors`, `_credential_literal_errors`) \
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_missing_metadata_fails_policy`, `test_supports_dry_run_false_fails_policy`, `test_non_stdlib_import_fails_policy`, `test_package_local_import_is_allowed`, `test_deps_dir_and_requirements_fail_policy`, `test_inline_credential_literal_fails_policy`, `test_non_literal_or_empty_credentials_are_allowed`, `test_metadata_the_json_parser_refuses_reports_the_parser_message`, `test_metadata_that_cannot_be_read_is_reported_by_class_name`)
 - **CFG-VAL-6.** Nothing runs unless both sections pass. Then the published schema is

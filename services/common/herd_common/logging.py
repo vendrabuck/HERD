@@ -31,9 +31,7 @@ ENVELOPE_KEYS: frozenset[str] = frozenset(
 # pattern (case-insensitive substring) has its value replaced rather than
 # serialized. This is a heuristic, key-name-only backstop, not a guarantee:
 # a secret value logged under a neutral key such as "error" is not caught,
-# and per the #840 decision a driver's raw exception text is already allowed
-# to appear in a log MESSAGE (as opposed to an extra's value), which this
-# pattern does not and cannot police.
+# and the pattern does not read a log MESSAGE at all.
 #
 # The "token" branch carries its own exclusions because a plain substring
 # match on "token" also catches non-secret keys already in use for token
