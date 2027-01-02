@@ -4003,9 +4003,10 @@ async def _fail_create_after_its_flip(
 async def _make_fork_of_started_booking(db: AsyncSession, reservation: Reservation) -> None:
     """Create the editable per-reservation fork in cabling when the booking is ACTIVE
     (issue #25). Best-effort: a fork-create failure must not strand the provisioned
-    reservation, so this never raises. Skipped when there is no parent topology (Case A
-    lazy-create). A dynamic-carrying reservation is still PENDING_PROVISION here; its fork
-    is created by the provision-result callback when it activates."""
+    reservation, so this never raises. Skipped when there is no parent topology and no
+    instance (Case A lazy-create). A dynamic-carrying reservation is still
+    PENDING_PROVISION when it is booked; the provision-result callback calls this when it
+    activates."""
     if reservation.status != ReservationStatus.ACTIVE:
         return
     # The fork create stores its outcome in sessions of its own (issue #2013).
@@ -4014,6 +4015,7 @@ async def _make_fork_of_started_booking(db: AsyncSession, reservation: Reservati
         reservation.id,
         reservation.topology_id,
         created_by=str(reservation.user_id),
+        holds_instances=bool(reservation.dynamic_requests),
     )
 
 
@@ -4488,14 +4490,7 @@ async def apply_provision_result(
                 "reservation_id": str(reservation_id),
             },
         )
-        # The fork create stores its outcome in sessions of its own (issue #2013).
-        await _end_read_transaction(db)
-        await _create_reservation_fork_best_effort(
-            reservation.id,
-            reservation.topology_id,
-            created_by=str(reservation.user_id),
-            holds_instances=bool(attach),
-        )
+        await _make_fork_of_started_booking(db, reservation)
         # The last step, after the fork: the devices read as shared before the lock,
         # read again now the attachment is committed (RES-CONFLICT-10).
         await _report_overlaps_after_exclusive_flip(
