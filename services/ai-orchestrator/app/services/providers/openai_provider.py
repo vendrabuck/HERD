@@ -49,6 +49,8 @@ from app.services.llm_provider import (
     ToolSchema,
     ToolUseBlock,
     Usage,
+    reading_a_reply,
+    reported_count,
 )
 
 logger = logging.getLogger(__name__)
@@ -225,14 +227,17 @@ def _sanitize_schema_for_openai(schema: dict[str, Any]) -> dict[str, Any]:
 def _response_from_openai(resp: Any, model: str) -> ProviderResponse:
     reported = getattr(resp, "usage", None)
     usage = Usage(
-        input_tokens=getattr(reported, "prompt_tokens", 0) if reported else 0,
-        output_tokens=getattr(reported, "completion_tokens", 0) if reported else 0,
+        input_tokens=reported_count(reported, "prompt_tokens"),
+        output_tokens=reported_count(reported, "completion_tokens"),
     )
+    with reading_a_reply(usage):
+        return _read_reply(resp, model, usage)
+
+
+def _read_reply(resp: Any, model: str, usage: Usage) -> ProviderResponse:
     if not resp.choices:
-        # A count of tokens is the one sign that a model read the request: a gateway sends
-        # the same empty body, without it, for an outage behind it.
-        spent = usage.input_tokens or usage.output_tokens
-        raise AIError("OpenAI response had no choices", usage=usage if spent else None)
+        # A gateway sends the same empty body, with no count, for an outage behind it.
+        raise AIError("OpenAI response had no choices", usage=usage if usage.counted else None)
     choice = resp.choices[0]
     msg = choice.message
 

@@ -36,7 +36,9 @@ The scripts, chosen from the request:
   other forced tool is unscripted. A question that holds `herd-ai-mock:cut` gets the
   call as an endpoint leaves it that met its token limit (issue #2634): under the stop
   reason `max_tokens` the first half of the input's keys (Anthropic), under `length` the
-  first half of the arguments' text (OpenAI). An Anthropic forced choice
+  first half of the arguments' text (OpenAI). One that holds
+  `herd-ai-mock:null-counts` gets the whole call, with a null in place of each token
+  count of its usage (issue #2662). An Anthropic forced choice
   (`tool_choice` of type `tool` or `any`) whose current question holds
   `herd-ai-mock:refuse-forced` is refused with HTTP 400 and FORCED_CHOICE_REFUSED_DETAIL,
   the error Anthropic documents for a model that does not support forced tool use
@@ -143,7 +145,7 @@ a body over MAX_BODY_BYTES is 413 (not read), an unknown path is 404, another me
 is 405. A connection that sends nothing for Handler.timeout seconds (a half-sent
 body included) is closed without an answer. Token usage is a deterministic
 estimate: a quarter of the request body's length for input, of the answer's JSON
-for output, at least 1.
+for output, at least 1, or null where a question asks for that.
 """
 
 from __future__ import annotations
@@ -281,6 +283,8 @@ class Reply:
     ends_turn: bool = False
     # Sent as it stands at the token limit: a part of its calls, under that stop reason.
     cut: bool = False
+    # Each token count of its usage is null, as some endpoints answer.
+    null_counts: bool = False
     # Waited before the answer is sent.
     delay_seconds: float = 0.0
 
@@ -322,7 +326,12 @@ def _built(conversation: Conversation, tool: str) -> Reply:
     scripts = _scripts(conversation.question)
     if tool == "propose_template" and "second-call" in scripts:
         calls.append(ToolCall(tool, tool_input))
-    return Reply(calls=calls, delay_seconds=delay, cut="cut" in scripts)
+    return Reply(
+        calls=calls,
+        delay_seconds=delay,
+        cut="cut" in scripts,
+        null_counts="null-counts" in scripts,
+    )
 
 
 def _scripts(question: str) -> set[str]:
@@ -1151,6 +1160,10 @@ def _call_id(prefix: str, conversation: Conversation, index: int) -> str:
     return f"{prefix}_mock_{conversation.assistant_turns}_{index}"
 
 
+def _usage(reply: Reply, **counts: int) -> dict[str, int | None]:
+    return dict.fromkeys(counts) if reply.null_counts else counts
+
+
 def _first_half(tool_input: dict[str, Any]) -> dict[str, Any]:
     return dict(list(tool_input.items())[: len(tool_input) // 2])
 
@@ -1177,10 +1190,9 @@ def anthropic_message(conversation: Conversation, reply: Reply, input_tokens: in
         "content": content,
         "stop_reason": "max_tokens" if reply.cut else stop_reason,
         "stop_sequence": None,
-        "usage": {
-            "input_tokens": input_tokens,
-            "output_tokens": _tokens(json.dumps(content)),
-        },
+        "usage": _usage(
+            reply, input_tokens=input_tokens, output_tokens=_tokens(json.dumps(content))
+        ),
     }
 
 
@@ -1265,11 +1277,12 @@ def openai_completion(conversation: Conversation, reply: Reply, input_tokens: in
                 "logprobs": None,
             }
         ],
-        "usage": {
-            "prompt_tokens": input_tokens,
-            "completion_tokens": output_tokens,
-            "total_tokens": input_tokens + output_tokens,
-        },
+        "usage": _usage(
+            reply,
+            prompt_tokens=input_tokens,
+            completion_tokens=output_tokens,
+            total_tokens=input_tokens + output_tokens,
+        ),
     }
 
 

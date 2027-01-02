@@ -24,7 +24,8 @@ alone, so a bad token is never misread as the feature being off.
 Issue #2648: every 429, 502, and 503 of the internal route carries `reason`, a
 word of `herd_common.purpose_refusal.PurposeRefusal`, beside its `detail`: the
 status alone cannot say whether the answer for this reservation was unusable or
-nothing could be asked.
+nothing could be asked. Issue #2662: an error of this service itself has such an
+answer too while no model was asked; once one was, it stays a 500.
 
 One forced classify_purpose tool call per request, through the LLMProvider
 abstraction (app/services/purpose_classifier.py). A signal-fetch failure
@@ -33,6 +34,7 @@ app/services/purpose_signals.py, which logs a warning and simply omits that
 signal from the response's signals_used list.
 """
 
+import asyncio
 import logging
 import uuid
 from datetime import UTC, datetime
@@ -86,6 +88,13 @@ AI_CLASSIFICATION_CUT_DETAIL = (
     "The AI's answer was too long and was cut off, so the purpose was not classified. Ask an "
     "administrator to raise the limit (AI_MAX_TOKENS, or the model's context window)."
 )
+
+NOT_STARTED_DETAIL = "Purpose classification could not be started"
+
+# The most seconds the internal route waits for its own database before it asks. SQLAlchemy
+# waits 30 for a pooled connection, as long as reservations waits for the whole answer
+# (PURPOSE_CLASSIFY_TIMEOUT_SECONDS), which would then count an attempt for a full pool.
+GATE_TIMEOUT_S = 5.0
 
 _get_current_user, _require_admin = make_auth_dependencies(
     secret_key=settings.secret_key,
@@ -263,16 +272,30 @@ async def classify_purpose_internal(
     try:
         return await _classify_ended_reservation(body, ai, db)
     except PurposeRefused as refused:
-        return JSONResponse(
-            status_code=refused.status_code,
-            content={"detail": refused.detail, "reason": refused.reason},
+        answer = refused
+    except Exception:
+        # A 500 counts an attempt of the reservation (RES-PURPOSE-7), which bounds what one
+        # can spend. Before the first model request there is nothing to bound.
+        if ai.asked_for_a_call:
+            raise
+        logger.exception("ai_purpose_classification_failed_before_asking")
+        answer = PurposeRefused(
+            status.HTTP_503_SERVICE_UNAVAILABLE,
+            NOT_STARTED_DETAIL,
+            PurposeRefusal.FAILED_BEFORE_ASKING,
         )
+    return JSONResponse(
+        status_code=answer.status_code,
+        content={"detail": answer.detail, "reason": answer.reason},
+    )
 
 
 async def _classify_ended_reservation(
     body: InternalClassifyRequest, ai: AIClient, db: AsyncSession
 ) -> PurposeClassification:
-    await _gate_before_gather(db, body.user_id)
+    async with asyncio.timeout(GATE_TIMEOUT_S):
+        await _gate_before_gather(db, body.user_id)
+        await end_read_transaction(db)
 
     signals_block, signals_used = await purpose_signals.gather_internal_signals(
         db,

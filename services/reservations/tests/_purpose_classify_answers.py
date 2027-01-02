@@ -106,6 +106,7 @@ REFUSALS_WITH_A_REASON = (
     ("model_timeout", 502, "model_timeout"),
     ("owner_quota", 429, "owner_quota"),
     ("request_refused", 502, "request_refused"),
+    ("failed_before_asking", 503, "transient"),
     ("not_configured", 503, "transient"),
     ("provider_unreachable", 503, "transient"),
     ("provider_error", 502, "transient"),

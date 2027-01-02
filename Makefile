@@ -2407,7 +2407,9 @@ _gate-pg-live-tests:
 	(cd services/ai-orchestrator && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
 		uv run pytest tests/test_device_plan_proposal_live_pg.py -v -p no:randomly) && \
 	(cd services/ai-orchestrator && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
-		uv run pytest tests/test_device_plan_groups_live_pg.py -v -p no:randomly)
+		uv run pytest tests/test_device_plan_groups_live_pg.py -v -p no:randomly) && \
+	(cd services/ai-orchestrator && HERD_TEST_PG_REQUIRED=1 HERD_TEST_PG_DSN="$$dsn" \
+		uv run pytest tests/test_purpose_gate_live_pg.py -v -p no:randomly)
 
 # Gate phase used by master and everything, run after test-e2e (issue #572):
 # proves the STACK, not just the directory, can authenticate against LDAP.

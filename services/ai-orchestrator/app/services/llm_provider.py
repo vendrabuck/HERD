@@ -15,8 +15,13 @@ passes on the endpoint's own value (AI-PROV-14).
 
 from __future__ import annotations
 
+import logging
+from collections.abc import Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass
 from typing import Any, Literal, Protocol, runtime_checkable
+
+logger = logging.getLogger(__name__)
 
 Role = Literal["user", "assistant"]
 # `max_tokens` is any limit the reply met before its end, the context window too. `unusable`:
@@ -194,6 +199,38 @@ class Usage:
         self.output_tokens += other.output_tokens
         self.cache_creation_input_tokens += other.cache_creation_input_tokens
         self.cache_read_input_tokens += other.cache_read_input_tokens
+
+    @property
+    def counted(self) -> bool:
+        """Whether the endpoint counted any token: the one sign that a model read the request."""
+        return bool(self.input_tokens or self.output_tokens)
+
+
+def reported_count(reported: object, name: str, *, optional: bool = False) -> int:
+    """THE one way a provider class reads a token count of a reply. The SDKs do not check what
+    an endpoint sends, so a count can be null or no number at all; anything but a whole number
+    at or above 0 is 0, as for an endpoint that reports no usage (AI-PROV-24). It is logged
+    unless the count is `optional` or the reply reports no usage."""
+    count = getattr(reported, name, None)
+    if type(count) is int and count >= 0:
+        return count
+    if reported is not None and not optional:
+        logger.warning(
+            "ai_usage_count_unreadable", extra={"count": name, "count_type": type(count).__name__}
+        )
+    return 0
+
+
+@contextmanager
+def reading_a_reply(usage: Usage) -> Iterator[None]:
+    """Around the reading of a reply's content. What cannot be read is no answer, and the tokens
+    it cost go with the error (AI-PROV-24); a reply that counted none fails as it did."""
+    try:
+        yield
+    except Exception as exc:
+        if isinstance(exc, AIError) or not usage.counted:
+            raise
+        raise AIError(f"AI reply could not be read: {type(exc).__name__}", usage=usage) from exc
 
 
 @dataclass(frozen=True)

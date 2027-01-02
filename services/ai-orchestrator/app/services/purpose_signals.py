@@ -63,6 +63,9 @@ TRANSCRIPT_CHAR_BUDGET = 12_000
 # spans more than one full conversation; the bound exists so the read is
 # never proportional to the table.
 TRANSCRIPT_ROW_CAP = 200
+# The most seconds the transcript read may take, a wait for a pooled connection included: the
+# caller waits for the whole answer no longer than SQLAlchemy does for that connection.
+TRANSCRIPT_TIMEOUT_S = 5.0
 APPLY_JOB_NAME_DISPLAY_CAP = 20
 # Per-item fetches (one inventory call per device or template) run
 # concurrently under this bound (issue #709): the internal pass at the
@@ -646,9 +649,11 @@ async def gather_internal_signals(
 
     if settings.ai_purpose_include_transcripts:
         try:
-            transcripts_block = await _gather_transcripts_block(db, reservation_id)
-        except Exception as exc:  # pragma: no cover - defensive, DB errors are rare
-            logger.warning("purpose_signal_transcripts_fetch_failed: %s", exc)
+            async with asyncio.timeout(TRANSCRIPT_TIMEOUT_S):
+                transcripts_block = await _gather_transcripts_block(db, reservation_id)
+                await end_read_transaction(db)
+        except Exception as exc:
+            logger.warning("purpose_signal_transcripts_fetch_failed: %s", _failure_reason(exc))
             transcripts_block = None
             # A lost connection leaves a transaction that cannot be committed.
             await db.rollback()

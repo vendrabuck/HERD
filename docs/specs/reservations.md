@@ -2253,8 +2253,10 @@ routes in section 5; background work `purpose_classify_loop` every
   long they last: a feature-off answer (403 with the disabled marker, or
   404), a 403 without the marker, a call that ended with no answer for any cause but the
   read timeout of RES-PURPOSE-7, and a 429 or a 5xx other than 500 whose `reason`
-  (AI-PURPOSE-14) is `not_configured`, `provider_unreachable`, or `provider_error`, or is
-  missing or no word of the set. The calls with no answer are those that never reached
+  (AI-PURPOSE-14) is `not_configured`, `provider_unreachable`, `provider_error`, or
+  `failed_before_asking`, or is missing or no word of the set. The last of the four is an
+  ai-orchestrator that failed by itself before it asked a model, its database gone for one
+  (issue #2662); it was a 500 before, and three ticks of it used up every row's attempts. The calls with no answer are those that never reached
   ai-orchestrator (a refused connection, a name that does not resolve, a connect timeout, no
   pooled connection free in time, a request not sent whole in time) and those whose answer was
   lost on the way, where nothing says whether the row had a part in it: an attempt counted
@@ -2279,7 +2281,8 @@ routes in section 5; background work `purpose_classify_loop` every
 - **RES-PURPOSE-7.** One row never stands in the way of the rows behind it (issue #2648).
   A request that was sent whole and had no answer within `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`
   (`httpx.ReadTimeout`), a 429 or a 5xx other than 500 whose `reason` (AI-PURPOSE-14) is
-  `answer_unusable`, `answer_cut`, or `model_timeout`, any other non-200 (a 500 included), or
+  `answer_unusable`, `answer_cut`, or `model_timeout`, any other non-200 (a 500 included, which ai-orchestrator
+  answers only once a model was asked, so that each may have cost tokens, issue #2662), or
   a 200 whose body is not a usable suggestion counts one attempt on that row, stores nothing, and the tick continues to
   the next row. A refusal whose `reason` is `owner_quota` counts none: it comes before any
   model is asked, spends nothing, and ends with the day (issue #706), so the owner's rows
@@ -2313,7 +2316,7 @@ routes in section 5; background work `purpose_classify_loop` every
   (`nested_deeper_than`, issue #1906), so one nested past 32 levels that also holds a
   NUL is logged `too_deep`, never `bad_text`. \
   Enforced in: `services/reservations/app/services/purpose_service.py` (`classify_purpose_one`, `_read_classify_body`, `_suggestion_refusal`, `_unstorable_text`, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, `OWNER_QUOTA_SPENT`, `_OUTCOME_OF_REASON`, `_WHAT_FOLLOWS`, `_outcome_of_refusal`, `_bump_purpose_classify_attempts`); `services/reservations/app/tasks/expiration.py` (`_run_purpose_classify_reconcile`, `_next_to_classify`); `services/common/herd_common/json_depth.py` (`nested_deeper_than`) \
-  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_timeout_bumps_attempts_and_does_not_end_tick`, `test_reconcile_500_increments_attempts`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_reconcile_unusable_200_reaches_the_attempt_cap_without_stalling`, `test_classify_one_logs_an_unusable_200_with_fixed_fields_only`, `test_the_unusable_200_table_covers_every_json_type_and_reason`, `test_a_body_too_deep_with_another_problem_is_refused_too_deep`, `test_a_row_refused_for_its_own_reason_lets_the_others_through`, `test_a_batch_of_refused_rows_gives_way_once_their_attempts_are_used`, `test_an_owner_over_the_quota_waits_and_nobody_waits_for_them`, `test_more_owners_over_the_quota_than_a_tick_takes_rows_stop_nobody`, `test_a_refusal_is_logged_once_with_its_word_and_nothing_of_the_body`); `services/reservations/tests/test_purpose_classify_sweep_live_pg.py` (`test_every_owners_row_is_reached_past_every_refused_one`, `test_two_refusals_at_the_same_moment_are_two_attempts`, `test_another_writer_between_the_question_and_the_count_loses_nothing`); `tests/integration/test_purpose_review_flow.py` (`test_a_refused_reservation_does_not_stop_the_one_behind_it`)
+  Pinned by: `services/reservations/tests/test_purpose_classify_reconcile.py` (`test_reconcile_timeout_bumps_attempts_and_does_not_end_tick`, `test_reconcile_500_increments_attempts`, `test_classify_one_maps_each_answer_to_its_outcome`, `test_reconcile_ends_or_continues_the_tick_by_answer`, `test_reconcile_unusable_200_reaches_the_attempt_cap_without_stalling`, `test_classify_one_logs_an_unusable_200_with_fixed_fields_only`, `test_the_unusable_200_table_covers_every_json_type_and_reason`, `test_a_body_too_deep_with_another_problem_is_refused_too_deep`, `test_a_row_refused_for_its_own_reason_lets_the_others_through`, `test_a_batch_of_refused_rows_gives_way_once_their_attempts_are_used`, `test_an_owner_over_the_quota_waits_and_nobody_waits_for_them`, `test_more_owners_over_the_quota_than_a_tick_takes_rows_stop_nobody`, `test_a_refusal_is_logged_once_with_its_word_and_nothing_of_the_body`); `services/reservations/tests/test_purpose_classify_sweep_live_pg.py` (`test_every_owners_row_is_reached_past_every_refused_one`, `test_a_500_for_every_row_is_asked_as_often_as_the_attempts_allow`, `test_two_refusals_at_the_same_moment_are_two_attempts`, `test_another_writer_between_the_question_and_the_count_loses_nothing`); `tests/integration/test_purpose_review_flow.py` (`test_a_refused_reservation_does_not_stop_the_one_behind_it`)
 - **RES-PURPOSE-8.** A 200 whose body is a usable suggestion (RES-PURPOSE-7) stores it
   verbatim as the suggestion; it never writes `purpose_category`. Migration 0019 resets
   every stored suggestion that RES-PURPOSE-7's rule would refuse today, as a copy of

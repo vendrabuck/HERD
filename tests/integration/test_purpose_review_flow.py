@@ -297,6 +297,29 @@ async def test_a_refused_reservation_does_not_stop_the_one_behind_it(admin_clien
             assert dismissed.status_code == 200, dismissed.text
 
 
+@pytest.mark.seeded_skip_ok("reads the AI mock's answers; the AI mock stacks have them")
+@pytest.mark.timeout(60)
+async def test_a_reply_that_counts_no_tokens_is_still_a_classification(admin_client, fresh_device):
+    """Issue #2662, AI-PROV-24: an endpoint whose token counts are `null` made every
+    classification a 500, which counted an attempt of every reservation."""
+    require_ai_mock()
+    body = {
+        **_reservation_body(fresh_device["id"]),
+        "purpose": "qa_regression run, herd-ai-mock:null-counts",
+    }
+    create = await admin_client.post("/reservations/", json=body)
+    assert create.status_code == 201, create.text
+    rid = create.json()["id"]
+    await cancel_reservation_checked(admin_client, rid)
+    review = f"/reservations/admin/purpose-review/{rid}"
+    classified = await admin_client.post(f"{review}/classify")
+    assert classified.status_code == 200, classified.text
+    assert classified.json()["outcome"] == "ok"
+    assert classified.json()["purpose_suggestion"]["top_category"] == "qa_regression"
+    dismissed = await admin_client.post(f"{review}/dismiss")
+    assert dismissed.status_code == 200, dismissed.text
+
+
 async def test_purpose_review_list_is_admin_only(user_client):
     resp = await user_client.get("/reservations/admin/purpose-review")
     assert resp.status_code == 403

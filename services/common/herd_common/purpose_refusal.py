@@ -23,6 +23,9 @@ class PurposeRefusal(StrEnum):
     # than the context window) or everybody's (a setting the endpoint does not take), and the
     # status does not say which.
     REQUEST_REFUSED = "request_refused"
+    # ai-orchestrator itself failed before it asked a model (its database, its connection
+    # pool): nothing was spent, and nothing says that the reservation had a part in it.
+    FAILED_BEFORE_ASKING = "failed_before_asking"
     # No model request of this ask was answered, for a reason no reservation has a part in.
     NOT_CONFIGURED = "not_configured"
     PROVIDER_UNREACHABLE = "provider_unreachable"
