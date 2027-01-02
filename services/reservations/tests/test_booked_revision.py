@@ -844,6 +844,7 @@ UNUSABLE = {
     "another topology": httpx.Response(200, json={"topology_id": OTHER}),
     "not JSON": httpx.Response(200, content=b"<html>"),
     "a 204": httpx.Response(204),
+    "a 202 that names it": httpx.Response(202, json={"topology_id": TOPOLOGY}),
 }
 
 
