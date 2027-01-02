@@ -214,17 +214,22 @@ async def allocation_reaches(
 
 def _keeps_its_number_in_use():
     """SQL over a membership row: the row keeps its allocation's number in use on the row's
-    own switch. It is ACTIVE (the port is joined), or it owes its port's removal
-    (`l2_membership_service._owes_removal`).
+    own switch. It is ACTIVE (the port is joined), it owes its port's removal
+    (`l2_membership_service._owes_removal`), or it is a pending join on an ACTIVE allocation,
+    which was started and may have landed.
 
-    The allocation is not asked, neither its status nor whether it reaches the switch
-    (`allocation_reaches`): a port that is joined stays on its allocation when a cable is
-    removed, so an ACTIVE allocation can have a joined port on a switch it does not reach. The
-    row stops counting in the write that makes it RELEASED, or that makes it a pending join
-    again (the port of an owed removal is asked for once more)."""
-    from app.services.l2_membership_service import _owes_removal
+    Whether the allocation reaches the switch is not asked (`allocation_reaches`): a port that
+    is joined stays on its allocation when a cable is removed, so an ACTIVE allocation can have
+    a joined port on a switch it does not reach. A pending join on a RELEASED allocation keeps
+    nothing (WIRE-VLAN-2). The row stops counting in the write that makes it RELEASED."""
+    from app.services.l2_membership_service import _names_an_active_allocation, _owes_removal
 
-    return or_(_owes_removal(), L2PortAssignment.status == "ACTIVE")
+    pending = (L2PortAssignment.status == "FAILED") & (L2PortAssignment.intended == "ACTIVE")
+    return or_(
+        _owes_removal(),
+        L2PortAssignment.status == "ACTIVE",
+        pending & _names_an_active_allocation(),
+    )
 
 
 def number_held(model=VlanAssignment):
