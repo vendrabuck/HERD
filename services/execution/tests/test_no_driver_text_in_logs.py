@@ -452,6 +452,7 @@ def test_a_failure_is_told_by_class_length_and_the_numbers_it_carries(exc, told)
     [
         (None, "driver raised OSError", "driver raised OSError"),
         ({"success": False, "output": None}, "driver raised OSError", "driver raised OSError"),
+        ({"success": False, "output": {"error": MARKER}}, "driver raised OSError", None),
         ({"success": True, "output": {"success": False}}, "driver reported failure", None),
         ({"success": True, "output": [MARKER]}, "driver reported failure", None),
         (
@@ -460,7 +461,7 @@ def test_a_failure_is_told_by_class_length_and_the_numbers_it_carries(exc, told)
             "driver reported failure, its error has 12 characters",
         ),
     ],
-    ids=["raised", "ended", "no-error", "not-an-object", "its-own-error"],
+    ids=["raised", "ended", "ended-beside-an-output", "no-error", "not-an-object", "its-own-error"],
 )
 def test_a_returned_failure_is_told_by_length_and_the_services_own_text_is_kept(
     result, error, told
