@@ -63,7 +63,7 @@ from tests._plan_world import (
     make_world,
     outcomes,
 )
-from tests._tables import form, mapped
+from tests._tables import columns_form, form, mapped
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -1146,9 +1146,11 @@ async def test_no_connection_is_held_while_devices_go_on_a_planned_template(worl
         world.model.answer = {**mapped(1, ip=2), "explanation": "x"}
         mapping = mapped(1, ip=2) if by == "a table" else None
         parts = {"plan_id": base["id"], "header_line": "1", "mapping": mapping}
-        made = await world.client.post(
-            "/admin/plans/table", **form("name,ip\na,1\nb,2\nc,\n", **parts)
-        )
+        table = "name,ip\na,1\nb,2\nc,\n"
+        shown = columns_form(table, plan_id=base["id"])
+        columns = await world.client.post("/admin/plans/table/columns", **shown)
+        assert columns.json()["rows"] == 3
+        made = await world.client.post("/admin/plans/table", **form(table, **parts))
         plan = made.json()
     assert (plan["devices"], plan["refused"]) == (3, 1)
     done = (await world.confirm_all(plan)).json()

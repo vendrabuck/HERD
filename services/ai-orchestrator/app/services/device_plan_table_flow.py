@@ -93,6 +93,7 @@ async def read_columns(
     """The table, its columns, and the lines that may hold the real headers. Only here may the
     header line be absent, and HERD's guess of it be read."""
     planned = await on.planned(db, person)
+    await end_read_transaction(db)
     table = await _read(given, header_line)
     fields = (planned or await on.stored(person)).fields
     columns = await run_bulk_work(shown_columns, table, fields)
