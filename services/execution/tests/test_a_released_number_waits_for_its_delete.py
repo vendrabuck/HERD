@@ -328,6 +328,22 @@ async def test_an_undo_beside_the_deletes_of_the_release_shares_the_hold(stage):
     assert await stage.listed() == ([], [])
 
 
+async def test_an_undo_that_deletes_before_the_release_pass_reads_the_row_shares_the_hold(stage):
+    """The undo has taken its hold and started its delete between the release's commit and the
+    release pass's own read of the allocation: the number is held after the pass has ended."""
+    drive = await CALLERS["a_save"](stage)
+
+    async def _at(step):
+        if step == "released":
+            async with Sessions() as s:
+                hold = await vlan_service.hold_released_number(s, stage.n1, stage.s1)
+                assert await vlan_service.keep_number_held(s, stage.n1, stage.s1, hold)
+
+    with stage.stopped(_at):
+        await drive()
+    assert claim_is_live(await stage.held_until()) and await stage.is_counted()
+
+
 @pytest.mark.parametrize("own, row", [(None, 60), (-1, 60), (60, -1), (60, None), (60, 60)])
 async def test_a_delete_is_started_only_under_an_unbroken_hold(stage, own, row):
     """`own` and `row`: what is left, in seconds, of the pass's last stamp and of the hold on the

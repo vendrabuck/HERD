@@ -444,7 +444,8 @@ async def release_allocation_if_orphaned(db: AsyncSession, allocation_id: uuid.U
         .with_for_update()
         .execution_options(populate_existing=True)
     )
-    held = claim_until(claim_budget()) if row is not None and delete_targets(row) else None
+    now = datetime.now(timezone.utc)
+    held = now + claim_budget() if row is not None and delete_targets(row) else None
     result = await db.execute(
         update(VlanAssignment)
         .where(
@@ -452,7 +453,7 @@ async def release_allocation_if_orphaned(db: AsyncSession, allocation_id: uuid.U
             VlanAssignment.status == "ACTIVE",
             not_(named_by_an_unreleased_membership()),
         )
-        .values(status="RELEASED", released_at=datetime.now(timezone.utc), number_held_until=held)
+        .values(status="RELEASED", released_at=now, number_held_until=held)
         .execution_options(synchronize_session=False)
     )
     if (result.rowcount or 0) != 1:
@@ -563,6 +564,12 @@ class NumberHold:
 
     until: datetime | None
     shared: bool = False
+
+    @classmethod
+    def of_the_release(cls, row: VlanAssignment) -> "NumberHold":
+        """The hold the release of `row` wrote, by its own time and not by the one on the row:
+        an undo of the allocation may have taken its hold since the release was committed."""
+        return cls(in_utc(row.released_at) + claim_budget())
 
     def stamp(self, row: VlanAssignment) -> None:
         """Hold the number of `row`, read under its lock, for one delete from now."""

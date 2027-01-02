@@ -3800,7 +3800,7 @@ async def _release_orphaned_allocations(
         if not targets:
             continue
 
-        hold = NumberHold(row.number_held_until)
+        hold = NumberHold.of_the_release(row)
         deleted = await _delete_freed_vlan(row, targets, reads, resolver, get_db_session, hold)
         async with get_db_session() as db:
             await settle_deletes(db, row.id, deleted, hold)
