@@ -14,7 +14,7 @@ import json
 import logging
 import uuid
 from datetime import datetime
-from typing import Any
+from typing import Any, NamedTuple
 
 import httpx
 from herd_common.upstream_body import (
@@ -44,6 +44,14 @@ GROUP_TIMEOUT_SECONDS = 60.0
 DEVICES_PAGE_SIZE = 500
 TEMPLATES_PAGE_SIZE = 500
 GROUPS_PAGE_SIZE = 500
+
+
+class TemplateRead(NamedTuple):
+    """The template a confirm creates devices on, as HERD read it: its id, and its `updated_at`
+    as inventory wrote it, which every change of it moves."""
+
+    id: uuid.UUID
+    updated_at: str
 
 
 def _url(path: str) -> str:
@@ -149,15 +157,25 @@ def _import_params(*, dry_run: bool) -> dict[str, str]:
 
 
 async def send_import(
-    token: str, items: list[dict[str, Any]], *, dry_run: bool, deadline: float | None = None
+    token: str,
+    items: list[dict[str, Any]],
+    *,
+    dry_run: bool,
+    template: TemplateRead | None,
+    deadline: float | None = None,
 ) -> httpx.Response | Exception:
-    """THE one import request of a plan's devices, as `_send_file` sends it."""
+    """THE one import request of a plan's devices, as `_send_file` sends it. With `template`,
+    which every confirm gives, inventory refuses a row whose template is another one or was
+    changed since, in the transaction that creates the device (INV-BULK-34)."""
+    params = _import_params(dry_run=dry_run)
+    if template is not None:
+        params |= {"template_id": str(template.id), "template_updated_at": template.updated_at}
     return await _send_file(
         token,
         "/devices/import",
         items,
         operation="import_dry_run" if dry_run else "import",
-        params=_import_params(dry_run=dry_run),
+        params=params,
         deadline=deadline,
     )
 
@@ -249,7 +267,7 @@ async def find_template(client: httpx.AsyncClient, token: str, name: str) -> Fou
         items = _listed(resp)
         for item in items:
             if item.get("name") == name:
-                if not is_uuid_text(item.get("id")):
+                if not is_uuid_text(item.get("id")) or not isinstance(item.get("updated_at"), str):
                     raise UpstreamBodyUnusable(WRONG_FIELD)
                 whose = found_device(item)
                 return FoundTemplate(

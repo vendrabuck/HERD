@@ -575,10 +575,14 @@ async def confirm(
         plan = await own_plan(db, plan_id, person)
         return plan, await settle(db, plan, person)
     if creates_template:
-        plan, deadline = await _write_template(db, person, plan, deadline, has_devices=bool(items))
+        plan, deadline, template = await _write_template(
+            db, person, plan, deadline, has_devices=bool(items)
+        )
         if deadline is None:
             return plan, store.results_now(plan)
-    plan, because = await _write_devices(db, person, plan, items, deadline), None
+    else:
+        template = inventory.TemplateRead(plan.template_id, plan.template_updated_at)
+    plan, because = await _write_devices(db, person, plan, items, template, deadline), None
     if creates_template:
         plan, because = await _tell_of_a_changed_template(db, person, plan)
     if plan.new_groups:
@@ -623,11 +627,11 @@ async def refuse_if_changed(person: Person, plan: DevicePlan) -> None:
 
 async def _write_template(
     db: AsyncSession, person: Person, plan: DevicePlan, deadline: float, *, has_devices: bool
-) -> tuple[DevicePlan, float | None]:
+) -> tuple[DevicePlan, float | None, inventory.TemplateRead | None]:
     """The template's step, which is marked as sent: its import, its end stored, and the
     template read back, which alone says whether anything may be made on it. Then the mark of
-    the devices' step, whose deadline it returns, or None when no step follows: the plan is
-    done then, and every row has its result."""
+    the devices' step, whose deadline it returns with the template as it was read back, or
+    None when no step follows: the plan is done then, and every row has its result."""
     await end_read_transaction(db)
     row, rows = import_row(PlannedTemplate.read(plan.new_template)), plan.rows
     end = await inventory.send_template_import(person.token, row, deadline=deadline)
@@ -641,11 +645,11 @@ async def _write_template(
     ends = {TEMPLATE: step_end}
     plan = await store.store_results(db, plan.id, {}, problem, ends=ends, steps_follow=True)
     await end_read_transaction(db)
-    step_end = await _look_for_template(plan, person)
+    step_end, found = await _look_for_template(plan, person)
     because, ends = why_no_device(step_end), {TEMPLATE: step_end}
     if because is not None or not has_devices:
         results = results_of_stopped(rows, devices_sent=False, because=because)
-        return await store.store_results(db, plan.id, results, ends=ends), None
+        return await store.store_results(db, plan.id, results, ends=ends), None, None
     # The template's id is stored before the devices are sent: whoever settles them needs it.
     await store.store_results(db, plan.id, {}, ends=ends, steps_follow=True)
     follows = await store.mark_step(db, plan.id, DEVICES, seconds=_devices_seconds(plan))
@@ -653,7 +657,8 @@ async def _write_template(
         # The template took all of its time, and a reader closed the plan.
         plan = await own_plan(db, plan.id, person)
         await settle(db, plan, person)
-    return plan, follows
+        return plan, None, None
+    return plan, follows, inventory.TemplateRead(found.id, found.answer["updated_at"])
 
 
 async def _write_devices(
@@ -661,14 +666,18 @@ async def _write_devices(
     person: Person,
     plan: DevicePlan,
     items: list[dict[str, Any]],
+    template: inventory.TemplateRead,
     deadline: float,
 ) -> DevicePlan:
-    """The devices' step, which is marked as sent: its import, and what became of it stored.
-    Where groups follow, the devices that had no answer are looked for at once: only one that
-    was created can be in a group."""
+    """The devices' step, which is marked as sent: its import on `template`, which refuses each
+    row once the template is not as it was read, and what became of it stored. Where groups
+    follow, the devices that had no answer are looked for at once: only one that was created can
+    be in a group."""
     await end_read_transaction(db)
     rows, groups_follow = plan.rows, bool(plan.new_groups)
-    end = await inventory.send_import(person.token, items, dry_run=False, deadline=deadline)
+    end = await inventory.send_import(
+        person.token, items, dry_run=False, template=template, deadline=deadline
+    )
     step_end, results = results_of_import(rows, end)
     changed = changed_names(rows, results)
     problem = None
@@ -697,10 +706,11 @@ async def _write_devices(
 async def _tell_of_a_changed_template(
     db: AsyncSession, person: Person, plan: DevicePlan
 ) -> tuple[DevicePlan, str | None]:
-    """The devices' import finds the template by its name and reads its fields for each row, so
-    what somebody did to the template since the read-back is not refused. It is told: the
-    template is read once more by its id, and where it is not as it was read back, or cannot be
-    read, the plan says so. Beside the plan: why no group is created for the devices then."""
+    """The devices' import refuses a row once the template is not as it was read back. This says
+    it of the new template itself, also where somebody changed it after the last row and no row
+    was refused: it is read once more by its id, and where it is not as it was read back, or
+    cannot be read, the plan says so. Beside the plan: why no group is created for the devices
+    then."""
     await end_read_transaction(db)
     plan_id, groups_follow = str(plan.id), bool(plan.new_groups)
     try:
@@ -786,7 +796,7 @@ async def settle(db: AsyncSession, plan: DevicePlan, person: Person) -> Results 
     await end_read_transaction(db)
     learned, looked_up_to, ends = results, plan.looked_up_to, {}
     if is_template_open:
-        found = await _look_for_template(plan, person)
+        found, _ = await _look_for_template(plan, person)
         ends = {} if found == template.end else {TEMPLATE: found}
     if is_row_open:
         learned, looked_up_to = await _look_up(plan, results, person)
@@ -801,19 +811,21 @@ def _is_any_not_known(results: Results) -> bool:
     return any(result.outcome is RowOutcome.NOT_KNOWN for result in results.values())
 
 
-async def _look_for_template(plan: DevicePlan, person: Person) -> StepEnd:
+async def _look_for_template(
+    plan: DevicePlan, person: Person
+) -> tuple[StepEnd, FoundTemplate | None]:
     """What is known of the plan's own template, after reading its name where that can still say
-    more. One that cannot be read leaves it as it was."""
+    more, and the template that was read. One that cannot be read leaves it as it was."""
     step = read_steps(plan.steps)[TEMPLATE]
     if not is_to_be_read(step.end):
-        return step.end
+        return step.end, None
     planned = PlannedTemplate.read(plan.new_template)
     try:
         found = await _find_template(person, planned.name)
     except (httpx.HTTPError, UpstreamBodyUnusable, TimeoutError) as exc:
         logger.warning("device_plan_template_not_read", extra={"error_class": type(exc).__name__})
-        return step.end
-    return settled_template(planned, step.end, found, plan.confirmed_by, step.sent_at)
+        return step.end, None
+    return settled_template(planned, step.end, found, plan.confirmed_by, step.sent_at), found
 
 
 async def _find_template(person: Person, name: str) -> FoundTemplate | None:

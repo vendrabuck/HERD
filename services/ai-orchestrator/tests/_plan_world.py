@@ -123,6 +123,15 @@ def template(**changes: Any) -> dict[str, Any]:
     }
 
 
+# Inventory's reasons for a row whose template is not the one the import names (INV-BULK-34).
+CHANGED_SINCE = (
+    "the row names template '{name}', and the template that was read for it was changed since; "
+    "plan the row again on the template as it is now"
+)
+GONE_SINCE = (
+    "the row names template '{name}', and the template that was read for it does not exist any "
+    "more; plan the row again on another template"
+)
 ONE_TEMPLATE = {"template": 1, "devices": 0, "groups": 0}
 DRIVER_ID = "d21e0000-0000-4000-8000-000000000001"
 
@@ -238,6 +247,8 @@ class Import:
     create_only: str | None
     items: list[dict[str, Any]]
     headers: httpx.Headers
+    # The id and the version of the template the file was made from, None when it names none.
+    template: tuple[str, str] | None = None
 
 
 @dataclass
@@ -252,6 +263,8 @@ class Inventory:
     before_template: Callable[[], Any] | None = None
     # In the place of the answer of any template read by its id.
     template_answer: Any = None
+    # Called as each import that writes arrives, before its rows are judged.
+    before_import: Callable[[], Any] | None = None
     # A function in the place of an answer: it gets the import and the honest answer.
     on_rehearsal: Callable[[Import, httpx.Response], Any] | None = None
     on_import: Callable[[Import, httpx.Response], Any] | None = None
@@ -488,12 +501,17 @@ class Inventory:
             params.get("create_only"),
             _uploaded(request),
             request.headers,
+            (params["template_id"], params["template_updated_at"])
+            if "template_id" in params
+            else None,
         )
         self.imports.append(sent)
+        if self.before_import and not sent.dry_run:
+            self.before_import()
         person = jwt.decode(
             request.headers["authorization"].split()[1], options={"verify_signature": False}
         )["sub"]
-        rows = self._device_rows(sent.items, self.templates)
+        rows = self._device_rows(sent.items, self.templates, sent.template)
         if not sent.dry_run:
             for item, row in zip(sent.items, rows, strict=True):
                 if row["action"] == "create":
@@ -506,15 +524,19 @@ class Inventory:
         return self._end(await end if hasattr(end, "__await__") else end)
 
     def _device_rows(
-        self, items: list[dict[str, Any]], templates: dict[str, Any]
+        self,
+        items: list[dict[str, Any]],
+        templates: dict[str, Any],
+        read: tuple[str, str] | None = None,
     ) -> list[dict[str, Any]]:
-        """Each device judged by its name and then on its template: of `templates`, where None
-        is one refused in the same file, or else `SECTIONS`. A refused row leaves its name free."""
+        """Each device judged by its name, then by the template `read` for it where the file
+        names one, and then on its template: of `templates`, where None is one refused in the
+        same file, or else `SECTIONS`. A refused row leaves its name free."""
         taken, rows = set(self.devices), []
         for index, item in enumerate(items):
             row = {"row": index, "identity": item["name"] or None, "action": "create"}
             on = templates.get(item["template_name"], {"sections": SECTIONS})
-            reason = self._refusal(item, taken, on)
+            reason = self._refusal(item, taken, on, read and self._not_as_read(read))
             if reason:
                 row |= {"action": "reject", "reason": reason}
             else:
@@ -522,12 +544,24 @@ class Inventory:
             rows.append(row)
         return rows
 
+    def _not_as_read(self, read: tuple[str, str]) -> str | None:
+        """Why no row is written for a template that is not as it was read."""
+        stored = [*self.templates.values(), self.template]
+        found = [t for t in stored if isinstance(t, dict) and t["id"] == read[0]]
+        if not found:
+            return GONE_SINCE
+        return None if found[0]["updated_at"] == read[1] else CHANGED_SINCE
+
     @staticmethod
-    def _refusal(item: dict[str, Any], taken: set[str], on: dict[str, Any] | None) -> str | None:
+    def _refusal(
+        item: dict[str, Any], taken: set[str], on: dict[str, Any] | None, not_as_read: str | None
+    ) -> str | None:
         if not item["name"]:
             return "missing required field: name"
         if item["name"] in taken:
             return f"Device with name '{item['name']}' already exists"
+        if not_as_read is not None:
+            return not_as_read.format(name=item["template_name"])
         if on is None:
             return f"its template '{item['template_name']}' was refused in the same file"
         for field_ in (f for section in on["sections"] for f in section["fields"]):

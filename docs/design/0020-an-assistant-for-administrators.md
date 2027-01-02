@@ -345,8 +345,9 @@ Revisit when the audit log is built: the record of ADM-5 should move there.
 
 - A plan is not one transaction. It can end in part, and HERD says which part.
 - The review shows what was true when it was made. Confirm reads the template again and refuses
-  the plan when the template changed. A change in the moment between that read and the write is
-  not seen.
+  the plan when the template changed. A change after that read is refused by inventory, row by row:
+  the import names the template's id and version, and inventory judges both in the transaction that
+  creates each device (INV-BULK-34). The devices before the change stay.
 - The rehearsal cannot judge a password that is not typed yet.
 - The list can be skimmed. HERD can show a change; it cannot make a person read it.
 - What a person types into the box is masked by a heuristic, not by a guarantee (ADM-4).

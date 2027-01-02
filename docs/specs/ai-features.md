@@ -3511,12 +3511,17 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   `confirmed` with the person, the time, and the step that is about to be sent (AI-NEW-7),
   committed; one import with `create_only=true`, built from the stored rows the rehearsal
   accepted and never sent twice, and before it, in a plan that creates its template, that
-  template's own step (AI-NEW-22); the results with the step's end; and then the steps of its groups,
-  in a plan that creates any (AI-NEW-29). Every refusal before the mark leaves the plan open and writes nothing. A confirm of a plan that
+  template's own step (AI-NEW-22). The import names the template by the id and the `updated_at`
+  that were read for the review and are part of the plan's fingerprint, or that were read back of a
+  new one, so inventory refuses each row whose template is another one or was changed since, in the
+  transaction that creates the device (INV-BULK-34): the devices before the change are `created`,
+  the rest `refused` with that reason, and planned again (AI-PLAN-15) they stand on the template as
+  it is then. The rehearsal names none. Then the results are stored with the step's end, and the steps of its
+  groups follow, in a plan that creates any (AI-NEW-29). Every refusal before the mark leaves the plan open and writes nothing. A confirm of a plan that
   is confirmed already, also at the same moment, writes nothing and answers what became of
   the first. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`); `services/ai-orchestrator/app/services/device_plan_store.py` (`mark_confirmed`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_confirm_sends_the_stored_rows_with_the_typed_passwords_once`, `test_a_second_confirm_writes_nothing_and_answers_the_first`, `test_a_template_that_changed_since_the_review_stops_the_confirm`, `test_a_confirm_in_another_ones_way_is_refused_and_writes_nothing`, `test_the_record_names_the_person_before_the_write_is_sent`, `test_a_plan_swept_away_during_its_confirm_is_not_written`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_two_confirms_at_the_same_moment_send_one_import`, `test_a_confirm_beside_a_refinement_of_the_same_plan`); `tests/integration/test_admin_assistant_devices.py` (`test_a_described_list_becomes_devices_after_the_confirm_and_not_before`, `test_a_plan_whose_template_changed_or_that_is_not_the_one_shown_is_not_written`, `test_a_browser_that_leaves_during_the_confirm_finds_the_whole_result_later`)
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`); `services/ai-orchestrator/app/services/device_plan_store.py` (`mark_confirmed`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`, `TemplateRead`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_confirm_sends_the_stored_rows_with_the_typed_passwords_once`, `test_a_second_confirm_writes_nothing_and_answers_the_first`, `test_a_template_that_changed_since_the_review_stops_the_confirm`, `test_a_template_changed_after_the_confirm_read_it_gets_no_device`, `test_the_devices_name_the_template_as_it_was_reviewed_and_not_as_it_is_read_later`, `test_a_confirm_in_another_ones_way_is_refused_and_writes_nothing`, `test_the_record_names_the_person_before_the_write_is_sent`, `test_a_plan_swept_away_during_its_confirm_is_not_written`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_two_confirms_at_the_same_moment_send_one_import`, `test_a_confirm_beside_a_refinement_of_the_same_plan`); `tests/integration/test_admin_assistant_devices.py` (`test_a_described_list_becomes_devices_after_the_confirm_and_not_before`, `test_a_plan_whose_template_changed_or_that_is_not_the_one_shown_is_not_written`, `test_a_browser_that_leaves_during_the_confirm_finds_the_whole_result_later`); `tests/integration/test_admin_assistant_tables.py` (`test_a_template_changed_while_its_devices_are_written_gets_no_more_of_them`)
 - **AI-PLAN-12.** The person types each password the template requires and has no default
   for: one value for every row, or a row's own, which wins. The value goes into the
   confirm's body, its memory, and the import's body, and nowhere else. A confirm with one
@@ -4294,21 +4299,22 @@ plan yet.
   template's is AI-NEW-15. The devices' is marked and sent only when that says that something may
   be made on the template; the id of the template is on record before the mark. Its import is the one
   of AI-PLAN-11: the stored rows the rehearsal accepted, with the passwords. It names the template
-  by its name, which is unique, since inventory's import takes no id, and inventory reads the
-  template's fields for each row. So a template that is replaced, renamed, or changed between the
-  read-back and the end of the import is not refused: devices can be created on a template that
-  changed since the plan, and need a look. After the devices' results are stored HERD reads the
+  by the id and the `updated_at` of the one answer that was compared with the plan, so a template
+  that is replaced, renamed, or changed between the read-back and the end of the import gets no
+  device after that (AI-PLAN-11, INV-BULK-34); one that is read back without an `updated_at` counts
+  as not read (AI-NEW-16). After the devices' results are stored HERD reads the
   template once more by its id, and where it is gone, differs, or was changed by anybody, the plan's
-  `problem` says so, unless it already names devices inventory changed (AI-PLAN-17). Where the
-  template cannot be read then, `problem` says that it could not be checked and that the template
-  and the devices need a look, and a log line names the class of the failure. A plan without groups
-  is done before that read, so a reader can see it without the `problem` until the read has ended;
-  one with groups is done after its last group (AI-NEW-29). Where HERD stopped before the read, the
-  plan says nothing of it.
+  `problem` says that it was, and that the plan created no device on it after that, unless it
+  already names devices inventory changed (AI-PLAN-17). That tells what no row can: a change after
+  the last device. Where the template cannot be read then, `problem` says that it could not be
+  checked and that the template and the devices need a look, and a log line names the class of the
+  failure. A plan without groups is done before that read, so a reader can see it without the
+  `problem` until the read has ended; one with groups is done after its last group (AI-NEW-29).
+  Where HERD stopped before the read, the plan says nothing of it.
   Each request is sent once. A plan whose every device was refused creates its template alone, and
   marks no step for the devices. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_template`, `_write_devices`, `_tell_of_a_changed_template`); `services/ai-orchestrator/app/services/device_plan_template_ends.py` (`is_untouched`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`confirmed_items`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_on_planned_routes.py` (`test_a_confirm_creates_the_template_and_then_the_devices_on_it`, `test_a_template_changed_while_the_devices_are_written_is_told`, `test_a_confirm_that_does_not_name_both_writes_nothing`, `test_the_passwords_are_judged_before_the_template_is_written`, `test_a_plan_whose_every_device_was_refused_creates_its_template_alone`, `test_a_name_taken_after_the_review_is_refused_and_keeps_its_owner`, `test_a_plan_altered_in_the_store_is_not_written`, `test_each_step_is_on_record_when_its_request_arrives`, `test_the_fingerprint_of_a_plan_of_both_is_a_fixed_value`); `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_a_template_that_changed_is_told_and_stops_the_groups`, `test_a_template_that_cannot_be_read_is_told`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_two_confirms_of_both_at_the_same_moment_send_each_request_once`, `test_the_record_names_each_step_of_both_when_its_request_arrives`); `tests/integration/test_admin_assistant_templates.py` (`test_a_template_and_its_devices_are_stored_after_one_confirm`, `test_a_device_name_taken_after_the_review_keeps_its_device`, `test_a_template_name_taken_after_the_review_gets_no_device`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_on_planned_routes.py` (`test_a_confirm_creates_the_template_and_then_the_devices_on_it`, `test_a_template_changed_before_the_devices_are_written_gets_none`, `test_a_template_changed_after_its_last_device_is_told`, `test_the_devices_name_the_template_as_it_was_read_back`, `test_a_template_read_back_without_a_version_gets_no_device`, `test_a_confirm_that_does_not_name_both_writes_nothing`, `test_the_passwords_are_judged_before_the_template_is_written`, `test_a_plan_whose_every_device_was_refused_creates_its_template_alone`, `test_a_name_taken_after_the_review_is_refused_and_keeps_its_owner`, `test_a_plan_altered_in_the_store_is_not_written`, `test_each_step_is_on_record_when_its_request_arrives`, `test_the_fingerprint_of_a_plan_of_both_is_a_fixed_value`); `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_a_template_that_changed_is_told_and_stops_the_groups`, `test_a_template_that_cannot_be_read_is_told`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_two_confirms_of_both_at_the_same_moment_send_each_request_once`, `test_the_record_names_each_step_of_both_when_its_request_arrives`); `tests/integration/test_admin_assistant_templates.py` (`test_a_template_and_its_devices_are_stored_after_one_confirm`, `test_a_device_name_taken_after_the_review_keeps_its_device`, `test_a_template_name_taken_after_the_review_gets_no_device`)
 - **AI-NEW-23.** The template's end is told as AI-NEW-16 says and each device's as AI-PLAN-13 and
   AI-PLAN-14; a lost answer of the devices is looked for on the template this plan created, and a
   device of the name that is older than the mark of their step is not this plan's. A device that was
@@ -4589,12 +4595,12 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | inventory | `POST /devices/batch` (JWT, at most one per run list), `GET /drivers/{id}` and `GET /hypervisors/{id}` (JWT, one per distinct id) | the run list's names | Fail open: described in words, the call answers (AI-TOOL-17) |
 | Out | cabling | `GET /topologies?id` (JWT, one per conversation) | the assistant seed's topology name | Fail open: described in words, the seed answers (AI-CONV-2) |
 | Out | inventory | `GET /templates/{id}` (JWT, 15 s) | a device plan's template, at the draft and again at the confirm | Fail closed: 401 and 403 relayed, else 503; nothing is written (AI-PLAN-4, AI-PLAN-11) |
-| Out | inventory | `POST /devices/import?create_only=true` (JWT, 120 s, one per rehearsal with `dry_run=true` and one per confirm) | a device plan's rehearsal and its one write | Rehearsal: no plan (AI-PLAN-8). Write: judged by `outcome_of`, never sent again (AI-PLAN-13) |
+| Out | inventory | `POST /devices/import?create_only=true` (JWT, 120 s, one per rehearsal with `dry_run=true` and one per confirm, with `template_id` and `template_updated_at`) | a device plan's rehearsal and its one write | Rehearsal: no plan (AI-PLAN-8). Write: judged by `outcome_of`, never sent again (AI-PLAN-13) |
 | Out | inventory | `GET /drivers/{id}` (JWT, 15 s) | the driver of a new template, at the plan and again at the confirm | Fail closed: 401 and 403 relayed, else 503; nothing is written (AI-NEW-12) |
 | Out | inventory | `POST /import/rehearsal` (JWT, 120 s) | the rehearsal of a new template, with the devices on it | No plan (AI-NEW-13, AI-NEW-21) |
 | Out | inventory | `POST /templates/import?create_only=true` (JWT, 120 s, one per confirm) | the one write of a new template | Judged by `outcome_of`, never sent again (AI-NEW-15, AI-NEW-16) |
 | Out | inventory | `GET /templates?skip&limit=500` (JWT, 30 s for one search) | the new template read back, and looked for while it is not known | Nothing is made on it, and it is read again when the plan is opened (AI-NEW-15, AI-NEW-16) |
-| Out | inventory | `GET /templates/{id}` (JWT, 15 s, one per confirm) | whether a new template changed while the devices were created on it | The plan says that it could not be checked, and its groups are not created (AI-NEW-22, AI-NEW-29) |
+| Out | inventory | `GET /templates/{id}` (JWT, 15 s, one per confirm) | whether a new template was changed after HERD read it back | The plan says that it could not be checked, and its groups are not created (AI-NEW-22, AI-NEW-29) |
 | Out | inventory | `GET /device-groups?skip&limit=500` (JWT, 30 s for one search) | whether a new group's name is free, when it is planned, and the group itself while it is not known | No plan (AI-NEW-26); it stays not known until the plan is opened again (AI-NEW-30) |
 | Out | inventory | `POST /device-groups` and `POST /device-groups/{id}/devices/bulk` (JWT, 60 s, one each for a group) | the two writes of a new group | Judged by `outcome_of`, never sent again (AI-NEW-29, AI-NEW-30) |
 | Out | inventory | `GET /device-groups/{id}` (JWT, within the same 30 s) | the members of a new group that are not known | They stay not known until the plan is opened again (AI-NEW-30) |
@@ -4882,12 +4888,10 @@ written.
   stored the answer, or inventory reported a failure of its database), and somebody renamed or
   deleted it before HERD found it, the rest of that plan, planned again, creates it once more under
   the free name (AI-NEW-24).
-- Devices on a new template name it by its name in the import, which takes no id: one that is
-  renamed between HERD's read of it and the start of the import makes their rows `refused`, and
-  one that is replaced by another of the name gets them. Inventory reads the fields for each row,
-  so a change of them counts for the rows still to be written, until the import ends. HERD prevents
-  none of this. The plan's `problem` says that the template changed, where HERD could read it after
-  the import, or that HERD could not read it (AI-NEW-22, ADR 0020).
+- A template that somebody changes while the devices of a plan are written ends the plan in part:
+  the devices before the change are created, the rest are refused and have to be planned again
+  (AI-PLAN-11, ADR 0020). A change after the last device is an ordinary change of a template that
+  has devices; only a plan that created the template says so (AI-NEW-22).
 - A device group that the confirming person makes by hand under a planned name, after the mark of its
   step, counts as the plan's when the answer of the create was lost, and gets the plan's devices
   when it is as a create leaves it, with the planned description (AI-NEW-27). Between the create of
