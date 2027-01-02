@@ -74,7 +74,7 @@ beforeEach(() => {
 
 describe("ReservationInventoryTab", () => {
   it("renders the empty state when there are no devices", () => {
-    renderWithProviders(<ReservationInventoryTab deviceIds={[]} />);
+    renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[]} />);
     expect(
       screen.getByText("No devices in this reservation."),
     ).toBeInTheDocument();
@@ -84,7 +84,7 @@ describe("ReservationInventoryTab", () => {
 
   it("renders a row per device with name, template, and status", async () => {
     renderWithProviders(
-      <ReservationInventoryTab deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
+      <ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
     );
 
     expect(screen.getByText("Devices (2)")).toBeInTheDocument();
@@ -96,9 +96,9 @@ describe("ReservationInventoryTab", () => {
   });
 
   it("expanding a row loads its ports and shows the no-ports state", async () => {
-    renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id]} />);
 
-    const row = await screen.findByText("fw-edge-1");
+    const row = await screen.findByRole("button", { name: "fw-edge-1, ports" });
     // The ports detail (and its no-ports message) only mounts once expanded.
     expect(screen.queryByText("No ports")).not.toBeInTheDocument();
 
@@ -138,8 +138,8 @@ describe("ReservationInventoryTab", () => {
       ),
     );
 
-    renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
-    const row = await screen.findByText("fw-edge-1");
+    renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id]} />);
+    const row = await screen.findByRole("button", { name: "fw-edge-1, ports" });
     fireEvent.click(row);
 
     // The connected port names the peer from the cable and links to its page.
@@ -156,8 +156,8 @@ describe("ReservationInventoryTab", () => {
         HttpResponse.json({ detail: "cabling is restarting" }, { status: 503 }),
       ),
     );
-    renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
-    fireEvent.click(await screen.findByText("fw-edge-1"));
+    renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "fw-edge-1, ports" }));
     expect(await screen.findByText("No ports")).toBeInTheDocument();
     expect(screen.queryByRole("alert")).not.toBeInTheDocument();
   });
@@ -188,8 +188,8 @@ describe("ReservationInventoryTab", () => {
         }),
       ),
     );
-    const { client } = renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
-    fireEvent.click(await screen.findByText("fw-edge-1"));
+    const { client } = renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id]} />);
+    fireEvent.click(await screen.findByRole("button", { name: "fw-edge-1, ports" }));
     expect(await screen.findByRole("link", { name: "sw-core-1, eth5/5" })).toBeInTheDocument();
 
     server.use(
@@ -214,7 +214,7 @@ describe("ReservationInventoryTab", () => {
       ["Space", " "],
     ])("Tab reaches the device header and %s toggles it, aria-expanded following", async (_label, key) => {
       const user = userEvent.setup();
-      renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
+      renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id]} />);
       await screen.findByText("fw-edge-1");
       const header = screen.getByRole("button", { name: /^fw-edge-1/ });
       expect(header).toHaveAttribute("aria-expanded", "false");
@@ -236,7 +236,7 @@ describe("ReservationInventoryTab", () => {
 
     it("gives each device its own header with its own panel", async () => {
       renderWithProviders(
-        <ReservationInventoryTab deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
+        <ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id, DEVICE_B.id]} />,
       );
       await screen.findByText("sw-core-1");
       const a = screen.getByRole("button", { name: /^fw-edge-1/ });
@@ -263,7 +263,7 @@ describe("ReservationInventoryTab", () => {
           HttpResponse.json({ detail: "x" }, { status }),
         ),
       );
-      renderWithProviders(<ReservationInventoryTab deviceIds={[orphanId]} />);
+      renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[orphanId]} />);
       await waitFor(() => expect(screen.getByText(words)).toBeInTheDocument());
       expect(screen.getByText(words)).toHaveClass("text-gray-500");
       expect(document.body.textContent).not.toContain(orphanId.slice(0, 8));
@@ -280,12 +280,14 @@ describe("ReservationInventoryTab", () => {
         http.get("/api/inventory/devices/:id", () => HttpResponse.json(DEVICE_A, { status })),
       );
       renderWithProviders(
-        <ReservationInventoryTab
+        <ReservationInventoryTab status="ACTIVE"
           deviceIds={[DEVICE_A.id]}
           keptNames={{ [DEVICE_A.id]: "vm-1" }}
         />,
       );
-      expect(await screen.findByText(text)).toHaveClass("text-gray-800");
+      const title = (await screen.findByRole("button", { name: `${text}, ports` })).nextElementSibling;
+      expect(title).toHaveTextContent(text);
+      expect(title).toHaveClass("text-gray-800");
     },
   );
 
@@ -316,12 +318,12 @@ describe("ReservationInventoryTab", () => {
       ),
     );
     renderWithProviders(
-      <ReservationInventoryTab
+      <ReservationInventoryTab status="ACTIVE"
         deviceIds={[DEVICE_A.id]}
         keptNames={{ [DEVICE_A.id]: "vm-1", [DEVICE_B.id]: "sw-kept" }}
       />,
     );
-    fireEvent.click(await screen.findByText("fw-edge-1"));
+    fireEvent.click(await screen.findByRole("button", { name: "fw-edge-1, ports" }));
     const cell = (await screen.findByText("eth1/1")).closest("tr")!;
     expect(cell).toHaveTextContent("Hidden device, eth5/5");
     expect(document.body.textContent).not.toContain("sw-kept");
@@ -338,7 +340,7 @@ describe("ReservationInventoryTab", () => {
         return HttpResponse.json(DEVICE_A);
       }),
     );
-    renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id]} />);
     expect(screen.getByText("Loading name")).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(DEVICE_A.id.slice(0, 8));
     release();
@@ -349,7 +351,7 @@ describe("ReservationInventoryTab", () => {
     server.use(
       http.get("/api/inventory/devices/:id", () => HttpResponse.json({ ...DEVICE_A, name: " \t" })),
     );
-    renderWithProviders(<ReservationInventoryTab deviceIds={[DEVICE_A.id]} />);
+    renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={[DEVICE_A.id]} />);
     expect(await screen.findByText("Unnamed device")).toBeInTheDocument();
     expect(document.body.textContent).not.toContain(DEVICE_A.id.slice(0, 8));
   });
@@ -371,7 +373,7 @@ describe("ReservationInventoryTab status pill for a status named like an inherit
         HttpResponse.json(devices.find((d) => d.id === params.id)),
       ),
     );
-    renderWithProviders(<ReservationInventoryTab deviceIds={devices.map((d) => d.id)} />);
+    renderWithProviders(<ReservationInventoryTab status="ACTIVE" deviceIds={devices.map((d) => d.id)} />);
     const pill = async (text: string) => (await screen.findByText(text, { exact: true })).className;
     const expected = await pill("UNLISTED_STATUS");
     expect(expected).toContain("bg-gray-100 text-gray-600");

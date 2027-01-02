@@ -8,7 +8,7 @@ const isPlansQuery = ({ queryKey: [area, what] }: Pick<Query, "queryKey">) =>
   area === "ai" && (what === DEVICE_PLANS_KEY[1] || what === EARLIER_PLANS_KEY[1]);
 
 const idsIn = (data: DevicePlanPage | DevicePlan | EarlierPlans): string[] =>
-  "items" in data ? data.items.map((plan) => plan.id) : "plans" in data ? data.plans.map((plan) => plan.id) : [data.id];
+  "items" in data ? data.items.map((plan) => plan.id) : "plans" in data ? [...data.plans, ...(data.base === undefined ? [] : [data.base])].map((plan) => plan.id) : [data.id];
 
 /**
  * Every plan this page has read or was answered, in a page of the list, alone, or as one that

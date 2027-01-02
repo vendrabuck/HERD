@@ -99,6 +99,8 @@ CLASSIFICATION = {
     "GivenField.label": _NEW_TEMPLATE,
     "GivenField.default": _NEW_TEMPLATE,
     "GivenField.options[]": _NEW_TEMPLATE,
+    "GivenGroup.name": (FORWARDED_TEXT, "to inventory, device_groups.name"),
+    "GivenGroup.description": (FORWARDED_TEXT, "to inventory, device_groups.description"),
     "ConfirmPlanRequest.fingerprint": (NOT_STORED, "compared with the plan's own"),
     "ConfirmPlanRequest.passwords{key}": _TYPED,
     "ConfirmPlanRequest.passwords{value}": _TYPED,

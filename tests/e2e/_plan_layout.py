@@ -188,7 +188,8 @@ MEASURE_JS = """() => {
       const rects = rectsOf(node);
       const rect = last ? rects[rects.length - 1] : rects[0];
       if (rect === undefined) continue;
-      const cell = holder.closest('td, th, dd, dt, p, h3, h4, button').getBoundingClientRect();
+      const box = holder.closest('td, th, dd, dt, p, h3, h4, button') ?? holder;
+      const cell = box.getBoundingClientRect();
       for (const { left, right } of rects) {
         if (left < 0 || right > windowWidth) problems.add('beside the window');
         if (left < cell.left - 1 || right > cell.right + 1) problems.add('outside its cell');
@@ -201,6 +202,71 @@ MEASURE_JS = """() => {
   }
   return { wrong, seen };
 }"""
+
+# The same of the card of a plan's new template.
+MEASURE_TEMPLATE_JS = MEASURE_JS.replace(
+    """document.querySelector('table[aria-label="Devices of this plan"]')""",
+    "document.querySelector('table[aria-labelledby=new-template-section-1]')",
+).replace("table.parentElement", "table.closest('div.shadow-sm')")
+
+
+def with_wide_template(plan: dict) -> dict:
+    """`plan` as one that creates its template, whose every text is as long as a text may be."""
+    wide = "w" * 255
+    fields = [
+        {"key": f"key_{kind}_{wide[:200]}", "label": f"Label {kind} {wide}", "type": kind}
+        | {"required": kind == "string", "default": default, "options": options, "warning": warning}
+        for kind, default, options, warning in (
+            (
+                "string",
+                f"text {wide}",
+                None,
+                "Everyone who may see the device will read this value.",
+            ),
+            ("number", 1234567890.5, None, None),
+            ("dropdown", f"b {wide}", [f"a {wide}", f"b {wide}"], None),
+            ("boolean", True, None, None),
+            ("password", None, None, None),
+        )
+    ]
+    template = {
+        "name": f"Template {wide}",
+        "driver_id": PLAN_ID,
+        "driver_name": f"driver {wide}",
+        "exclusive": True,
+        "description": f"Description {wide} {wide}",
+        "vendor": f"Vendor {wide}",
+        "model": f"Model {wide}",
+        "part_number": f"Part {wide}",
+        "sections": [
+            {"name": f"First {wide}", "fields": fields},
+            {"name": "Second", "fields": fields[:1]},
+        ],
+        "result": None,
+        "reason": None,
+        "template_id": None,
+    }
+    return plan | {
+        "creates_template": True,
+        "template_name": template["name"],
+        "new_template": template,
+    }
+
+
+def template_texts_of(plan: dict) -> list[str]:
+    """Every stored text of the plan's new template, as often as it must be on the page."""
+    template = plan["new_template"]
+    parts = ("name", "vendor", "model", "part_number", "description", "driver_name")
+    texts = [template[part] for part in parts]
+    for section in template["sections"]:
+        texts.append(section["name"])
+        for field in section["fields"]:
+            texts += [field["key"], field["label"], *(field["options"] or [])]
+            if field["default"] is not None:
+                texts.append("true" if field["default"] is True else str(field["default"]))
+            texts += [field["warning"]] if field["warning"] else []
+    return texts
+
 
 # With the last value of each row at the lower edge of the window: are its number, its name, and
 # what inventory said of it still in view beside it? Answers the rows where one is not.

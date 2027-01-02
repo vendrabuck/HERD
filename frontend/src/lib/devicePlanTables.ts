@@ -3,6 +3,7 @@ import { hasFields, isListOf, isString, responseDetail, type FieldCheck } from "
 import { ownValue } from "@/lib/ownValue";
 import { definedFieldTypes, isPasswordType } from "@/lib/untypedFieldKeys";
 import type {
+  DevicePlan,
   DevicePlanSeparator,
   DevicePlanSourceTable,
   DevicePlanTableColumn,
@@ -167,13 +168,34 @@ export function withMappingOf(draft: TableDraft, source: DevicePlanSourceTable):
 /** The table as both requests carry it. Pasted text goes as a file part too. */
 export const tableBytes = (draft: TableDraft): Blob => draft.file?.bytes ?? new Blob([draft.text]);
 
-export interface ReadColumnsRequest {
-  template_id: string;
+/** What a table is read for: a stored template, or the one an open plan creates (AI-NEW-19). */
+export type DraftedOn = { template_id: string; plan_id?: undefined } | { plan_id: string; template_id?: undefined };
+
+/** A template devices are drafted on. One that a plan creates has no id of its own yet: `id` is the plan's. */
+export type DraftTemplate = Pick<DeviceTemplate, "id" | "sections"> & { isPlanned?: true };
+
+export const draftedOn = ({ id, isPlanned }: Pick<DraftTemplate, "id" | "isPlanned">): DraftedOn =>
+  isPlanned === true ? { plan_id: id } : { template_id: id };
+
+/** The template `plan` creates, for a draft of devices on it, or null when it creates none. */
+export const templateOfPlan = (plan: DevicePlan): DraftTemplate | null =>
+  plan.new_template === undefined
+    ? null
+    : {
+        id: plan.id,
+        isPlanned: true,
+        sections: plan.new_template.sections.map(({ name, fields }) => ({
+          name,
+          fields: fields.map((field) => ({ ...field, options: field.options ?? undefined })),
+        })),
+      };
+
+export type ReadColumnsRequest = DraftedOn & {
   file: Blob;
   separator: DevicePlanSeparator | null;
   /** The line the person named, 0 for none; null while they have named none. */
   header_line: number | null;
-}
+};
 
 /** The `mapping` part, as the service reads it (`MappingAnswer`). */
 export interface ColumnMapping {
@@ -181,8 +203,7 @@ export interface ColumnMapping {
   fields: { column: number; field: string }[];
 }
 
-export interface DraftFromTableRequest {
-  template_id: string;
+export type DraftFromTableRequest = DraftedOn & {
   topology_type: DevicePlanTopologyType;
   file: Blob;
   separator: DevicePlanSeparator;
@@ -191,7 +212,7 @@ export interface DraftFromTableRequest {
   /** Null asks the assistant. */
   mapping: ColumnMapping | null;
   fill: Record<string, string>;
-}
+};
 
 export interface PlainField {
   key: string;
@@ -223,7 +244,7 @@ export const hasPasswordField = ({ sections }: Pick<DeviceTemplate, "sections">)
  */
 export function draftRequest(
   draft: TableDraft,
-  template: DeviceTemplate,
+  template: DraftTemplate,
   topologyType: DevicePlanTopologyType,
   mappedBy: Mapper,
 ): DraftFromTableRequest | null {
@@ -232,7 +253,7 @@ export function draftRequest(
   const keys = plainFields(template).map((field) => field.key);
   const columnOf = mappedBy === "person" ? draft.columnOf : new Map<string, number>();
   return {
-    template_id: template.id,
+    ...draftedOn(template),
     topology_type: topologyType,
     file: tableBytes(draft),
     separator: columns.separator,

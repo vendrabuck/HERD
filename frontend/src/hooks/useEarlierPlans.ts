@@ -15,7 +15,7 @@ export function useEarlierPlans(plan: DevicePlan, isAsked: boolean) {
   const query = useEarlierDevicePlans(from);
   const state = loadState(useHeldFailure(query));
   const earlier = from !== null && state === "loaded" ? (query.data ?? null) : null;
-  const changes = useMemo(() => (earlier === null ? null : planChanges(earlier.plans, plan)), [earlier, plan]);
+  const changes = useMemo(() => (earlier === null || earlier.plans.length === 0 ? null : planChanges(earlier.plans, plan)), [earlier, plan]);
   return {
     query,
     earlier,

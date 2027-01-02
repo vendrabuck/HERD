@@ -111,6 +111,8 @@ export interface DevicePlanSummary {
   topology_type: DevicePlanTopologyType | null;
   devices: number;
   refused: number;
+  // Only in a plan that creates device groups: how many.
+  groups?: number;
   outcomes: Partial<Record<DevicePlanOutcome, number>>;
   created_at: string;
   confirmed_by: string | null;
@@ -138,8 +140,7 @@ export interface PlannedTemplateSection {
   fields: PlannedTemplateField[];
 }
 
-// The template a plan creates, as it will be stored, and what became of it (issue #2622). No
-// page shows one yet, and `isDevicePlan` refuses a plan that has one.
+// The template a plan creates, as it will be stored, and what became of it (issue #2622).
 export interface PlannedTemplate {
   name: string;
   driver_id: string;
@@ -158,9 +159,31 @@ export interface PlannedTemplate {
   template_id: string | null;
 }
 
+// A device of the plan that is to be in a new group, by the number of its row.
+export interface PlannedGroupMember {
+  row: number;
+  // "created" once it is in the group. Null until the confirm ended.
+  result: DevicePlanOutcome | null;
+  reason: string | null;
+}
+
+// A device group a plan creates for its devices, and what became of it (issue #2622). No page
+// shows one yet, and `isDevicePlan` refuses a plan that has one.
+export interface PlannedGroup {
+  name: string;
+  description: string | null;
+  // What to say of who sees its devices.
+  who_sees: string;
+  members: PlannedGroupMember[];
+  // Null until the confirm ended.
+  result: DevicePlanOutcome | null;
+  // Beside "created": why no device was put in it. Where a device may be left out, it ends with what to do by hand.
+  reason: string | null;
+  // The stored group, once HERD knows it.
+  group_id: string | null;
+}
+
 export interface DevicePlan extends DevicePlanSummary {
-  // `isDevicePlan` takes no plan without one.
-  topology_type: DevicePlanTopologyType;
   fingerprint: string;
   fields: DevicePlanField[];
   rows: DevicePlanRow[];
@@ -173,6 +196,8 @@ export interface DevicePlan extends DevicePlanSummary {
   source_table?: DevicePlanSourceTable;
   // Only in a plan that creates a template.
   new_template?: PlannedTemplate;
+  // Only in a plan that creates device groups.
+  new_groups?: PlannedGroup[];
 }
 
 // What kind of text a cell holds. The assistant is told these and never gets a cell.
@@ -219,8 +244,7 @@ export interface DevicePlanTableColumns {
 }
 
 // A template the assistant proposes from a description (issue #2622, section 8.18). It is no
-// plan: HERD has stored nothing of it, and the person corrects it first. No page asks for one
-// yet.
+// plan: HERD has stored nothing of it, and the person corrects it first.
 export interface ProposedTemplateRequest {
   text: string;
 }
@@ -236,8 +260,8 @@ export interface ProposedTemplateField {
   type: "string" | "number" | "boolean" | "dropdown" | "password";
   required: boolean;
   options: ProposedTemplateChoice[] | null;
-  // Whether the field holds a secret is the person's to say. True answers the question "yes"
-  // beforehand, null leaves it open, and there is no "no".
+  // Whether the field holds a secret is the person's to say. True says that its kind or its name
+  // points to one, and there is no "no". The page sets its "yes" by it, and says so.
   secret: true | null;
 }
 
@@ -305,6 +329,12 @@ export interface DevicePlanPage {
 
 export interface DraftDevicePlanRequest {
   template_id: string;
+  topology_type: DevicePlanTopologyType;
+  text: string;
+}
+
+// Devices on the template the plan of the path creates.
+export interface DraftDevicesOnPlanRequest {
   topology_type: DevicePlanTopologyType;
   text: string;
 }

@@ -163,7 +163,16 @@ function Listed({ children }: { children: ReactNode[] }) {
 }
 
 /** In place of Refine on a plan from a table: another mapping of the same table makes another plan. */
-export function ChangeMapping({ onChange, isBusy }: { onChange: (() => void) | null; isBusy: boolean }) {
+export function ChangeMapping({
+  onChange,
+  isBusy,
+  where = "go back to all plans",
+}: {
+  onChange: (() => void) | null;
+  isBusy: boolean;
+  /** What to do to come to the form of a table again. */
+  where?: string;
+}) {
   return (
     <Card>
       <CardHeader title="Change the plan" />
@@ -171,7 +180,7 @@ export function ChangeMapping({ onChange, isBusy }: { onChange: (() => void) | n
         {onChange === null ? (
           <p>
             A plan made from a table is not refined. Correct the table or its columns and draft again: this page does not hold the table
-            of this plan, so go back to all plans and give it again.
+            of this plan, so {where} and give it again.
           </p>
         ) : (
           <>
