@@ -48,6 +48,7 @@ from _nats_helpers import (
     publish_raw,
 )
 
+from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 from .conftest import _psql
 
@@ -933,6 +934,70 @@ async def test_failed_create_is_destroyed_by_keyed_teardown(
         await asyncio.sleep(1.0)
         row = _ledger_row(request_id)
     assert row == ("DESTROYED", ""), f"ledger row after keyed destroy: {row}"
+
+
+@pytest.mark.timeout(180)
+async def test_a_device_its_create_never_recorded_goes_with_the_cancelled_booking(
+    admin_client, failing_dynamic_template
+):
+    """Issue #2674 (DYN-DESTROY-18, INV-DYN-16): a create that stopped after inventory
+    stored its device, and before execution knew, leaves a ledger row that names none.
+
+    The recipe's create_instance fails on every delivery, so execution never gets to the
+    device; the test stores it with the booking's request id, as the create that was cut off
+    did. After the cancel the device is gone, the row is DESTROYED and names it, and the
+    request gets no device any more."""
+    internal_token = os.getenv("INTERNAL_API_TOKEN", "")
+    if not internal_token:
+        pytest.skip("INTERNAL_API_TOKEN not available; cannot create an instance device")
+    now = datetime.now(timezone.utc)
+    booked = await admin_client.post(
+        "/reservations/",
+        json={
+            "device_ids": [],
+            "purpose": "unrecorded instance device integration",
+            "start_time": now.isoformat(),
+            "end_time": (now + timedelta(hours=1)).isoformat(),
+            "dynamic_requests": [{"template_id": failing_dynamic_template["id"]}],
+        },
+    )
+    assert booked.status_code == 201, booked.text
+    reservation_id = booked.json()["id"]
+    request_id = booked.json()["dynamic_requests"][0]["id"]
+
+    async def store_device() -> httpx.Response:
+        return await admin_client.post(
+            "/inventory/devices/internal",
+            headers={"X-Internal-Token": internal_token},
+            json={
+                "template_id": failing_dynamic_template["id"],
+                "reservation_id": reservation_id,
+                "request_id": request_id,
+            },
+        )
+
+    try:
+        made = await store_device()
+        assert made.status_code == 201, made.text
+        device_id = made.json()["id"]
+        assert made.json()["status"] == "RESERVED"
+    finally:
+        await cancel_reservation_checked(admin_client, reservation_id)
+
+    assert await _poll_device_gone(admin_client, device_id, timeout=60.0), (
+        "the device of a cancelled booking is still in inventory"
+    )
+    deadline = asyncio.get_event_loop().time() + 30.0
+    while (row := _ledger_row(request_id)) is None or row[0] != "DESTROYED":
+        assert asyncio.get_event_loop().time() < deadline, f"ledger row: {row}"
+        await asyncio.sleep(0.5)
+    named = _psql(
+        f"SELECT device_id FROM execution.dynamic_instances WHERE request_id = '{request_id}'",
+        tuples_only=True,
+    )
+    assert named.stdout.strip() == device_id
+    late = await store_device()
+    assert late.status_code == 410, late.text
 
 
 @pytest.mark.timeout(300)
