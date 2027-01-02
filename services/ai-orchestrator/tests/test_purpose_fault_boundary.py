@@ -220,6 +220,17 @@ async def test_a_transcript_read_that_never_ends_leaves_only_its_signal_out(monk
     assert "purpose_signal_transcripts_fetch_failed: TimeoutError" in caplog.messages
 
 
+async def test_a_connection_lost_as_the_transcript_read_ends_is_that_reads_failure(
+    monkeypatch, caplog
+):
+    """The read ends its own transaction, within its bound, so nothing is left to end later."""
+    _commit_fails_at(monkeypatch, 3)
+    wire = _ask("anthropic", True)
+    assert (await _answer())[0] == 200
+    assert len(wire.requests) == 1
+    assert "purpose_signal_transcripts_fetch_failed: OperationalError" in caplog.messages
+
+
 # --- After the reply ----------------------------------------------------------------
 
 
