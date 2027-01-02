@@ -6,8 +6,8 @@ save; it lands a FAILED l1_connection_assignments row (phase 3) tagged with the
 direction (`intended`) the failed write was attempting. This module reattempts those
 rows through the SAME driver machinery the consumer uses
 (nats_consumer._apply_wiring_pairs), split by intended: an ACTIVE-intended row is
-reattempted as a build (connect_ports, respecting the is_pair_active convergence gate
-and the active-unique index, flipping the FAILED row to ACTIVE on success); a
+reattempted as a build (connect_ports, driving nothing for a pair that is ACTIVE already,
+respecting the active-unique index, flipping the FAILED row to ACTIVE on success); a
 RELEASED-intended row is reattempted as a release (disconnect_ports, respecting the
 pair_needs_release idempotency gate, flipping the FAILED row to RELEASED on success).
 Either way attempts/last_error accumulate on a repeat failure.
@@ -192,8 +192,9 @@ from app.services.wiring_claim import (
     settle_guard,
     write_guard,
 )
-from app.services.wiring_due import count_tick_excluded
+from app.services.wiring_due import STARTED_REASONS, count_tick_excluded
 from app.services.wiring_lag_sweep import run_wiring_lag_sweep
+from app.services.wiring_step import is_being_driven
 
 logger = logging.getLogger(__name__)
 
@@ -511,7 +512,7 @@ async def _reattempt_rows(
     RELEASED with no driver call and reported "superseded", never entering the release
     set (ADR 0009 phase 3, issue #369). Both retry channels reach this function, so
     both get the guard. A release that goes on to the apply is asked again at its own driver
-    call, under its claim (`nats_consumer._claimed_release_is_due`), so the rule reads the
+    call, under its claim (`wiring_step._is_settled_under_the_claim`), so the rule reads the
     ledger as it stands then. One settled there reads "superseded" too (`claims.superseded`).
 
     Build-intent revalidation (issue #491): before any BUILD-direction row is driven,
@@ -1738,6 +1739,15 @@ async def reattempt_reservation(
     return {"reservation_id": res_str, "results": results}
 
 
+def _is_listed_by_the_redrive(row, layer: str) -> bool:
+    """Whether the admin re-drive reports this row: one it drives
+    (`is_redrivable_pinned_release`), or a removal a pass has started. The start of a removal
+    replaces the pinned reason, so without the second a call beside another one's drive would
+    not show the row at all; it reports it `in_progress`, as any row under a live claim."""
+    started = row.intended == "RELEASED" and row.last_error in STARTED_REASONS
+    return is_redrivable_pinned_release(row, layer) or (started and is_being_driven(row))
+
+
 async def redrive_pinned_releases(
     reservation_id: uuid.UUID | str,
     get_db_session,
@@ -1803,7 +1813,7 @@ async def redrive_pinned_releases(
         failed = await failed_assignments_for_reservation(db, reservation_id)
         failed_l2 = await failed_memberships_for_reservation(db, reservation_id)
         failed_l3 = await failed_route_assignments_for_reservation(db, reservation_id)
-        l2_candidates = [r for r in failed_l2 if is_redrivable_pinned_release(r, "l2")]
+        l2_candidates = [r for r in failed_l2 if _is_listed_by_the_redrive(r, "l2")]
         va_ids = {r.vlan_assignment_id for r in l2_candidates if r.vlan_assignment_id != nil}
         known_va_ids = (
             set(
@@ -1815,9 +1825,9 @@ async def redrive_pinned_releases(
             else set()
         )
 
-    rows_l1 = [r for r in failed if is_redrivable_pinned_release(r, "l1")]
+    rows_l1 = [r for r in failed if _is_listed_by_the_redrive(r, "l1")]
     rows_l2 = [r for r in l2_candidates if r.vlan_assignment_id in known_va_ids]
-    rows_l3 = [r for r in failed_l3 if is_redrivable_pinned_release(r, "l3")]
+    rows_l3 = [r for r in failed_l3 if _is_listed_by_the_redrive(r, "l3")]
 
     results: list[dict] = []
     claims = WiringRowClaims()

@@ -18,6 +18,9 @@ import pytest
 from app.database import Base
 from app.models.route_assignment import RouteAssignment
 from app.services.route_service import record_route_active
+from app.services.wiring_claim import WiringRowClaims
+from app.services.wiring_due import PROVISION_STARTED
+from app.services.wiring_step import start_l3_step
 from sqlalchemy import select
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -218,94 +221,93 @@ async def test_record_route_active_frozen_reuses_failed_row_keeps_pinned_routes(
     assert row.last_error == FROZEN_PROVISION_PENDING_REMOVAL
 
 
-# --- record_route_reconciled / record_route_reconcile_failed (ADR 0014 Decision 3,
-# --- issue #34 phase 3): the intent-delta bookkeeping for an already-ACTIVE pin ---
+# --- The intent delta of an already-ACTIVE pin (ADR 0014 Decision 3, issue #34 phase 3):
+# --- its start, what its outcome records, and record_route_reconcile_failed for one that was
+# --- never started ---
 
 
-async def test_record_route_reconciled_advances_the_pin_on_an_active_row(db):
-    from app.services.route_service import record_route_reconciled
+async def _start_delta(db, rid, sid, added, previous):
+    """The step of a delta that configures `added` on a pin read with `previous`, and its
+    claims."""
+    claims = WiringRowClaims()
+    step = await start_l3_step(
+        db,
+        rid,
+        sid,
+        "ACTIVE",
+        [("configure_route", route) for route in added],
+        claims=claims,
+        previous_routes=previous,
+    )
+    return step, claims
 
-    rid = uuid.uuid4()
-    sid = uuid.uuid4()
+
+async def _pin(db, rid):
+    return (
+        await db.scalars(select(RouteAssignment).where(RouteAssignment.reservation_id == rid))
+    ).one()
+
+
+async def test_a_started_delta_names_every_route_that_may_be_installed(db):
+    rid, sid = uuid.uuid4(), uuid.uuid4()
     await record_route_active(db, rid, sid, ROUTES)
-
-    row = await record_route_reconciled(db, rid, sid, EDITED_ROUTES, ROUTES)
-    assert row.status == "ACTIVE"
-    assert row.routes == EDITED_ROUTES, "unlike record_route_active, this DOES advance the pin"
-
-
-async def test_record_route_reconciled_returns_none_when_no_active_row(db):
-    """The caller guarantees a reconcile item targets an already-ACTIVE switch;
-    this is a no-op safety net, not an expected path."""
-    from app.services.route_service import record_route_reconciled
-
-    row = await record_route_reconciled(db, uuid.uuid4(), uuid.uuid4(), EDITED_ROUTES, ROUTES)
-    assert row is None
+    step, claims = await _start_delta(db, rid, sid, EDITED_ROUTES, ROUTES)
+    row = await _pin(db, rid)
+    assert (row.id, row.status, row.intended) == (step.row_id, "FAILED", "ACTIVE")
+    assert row.routes == ROUTES + EDITED_ROUTES
+    assert row.last_error == PROVISION_STARTED and row.claimed_until is not None
+    assert row.attempts == 0 and step.row_id in claims.held
 
 
-async def test_record_route_reconciled_frozen_parks_failed_intended_released(db):
-    """A reconcile whose reservation is frozen when it is recorded does not advance the
-    ACTIVE pin: the pin is parked FAILED intended RELEASED with its prior routes and those
-    the delta configured, so the release channel removes both."""
+async def test_a_delta_that_succeeded_advances_the_pin(db):
+    rid, sid = uuid.uuid4(), uuid.uuid4()
+    await record_route_active(db, rid, sid, ROUTES)
+    await _start_delta(db, rid, sid, EDITED_ROUTES, ROUTES)
+    row = await record_route_active(db, rid, sid, EDITED_ROUTES)
+    assert (row.status, row.routes, row.claimed_until) == ("ACTIVE", EDITED_ROUTES, None)
+
+
+async def test_a_delta_that_succeeded_after_the_end_is_a_pending_removal(db):
+    """The reservation ended while the delta ran: the pin keeps its prior routes and those the
+    delta configured, so the release channel removes both."""
     from app.models.reservation_wiring_state import ReservationWiringState
-    from app.services.route_service import FROZEN_PROVISION_PENDING_REMOVAL, record_route_reconciled
+    from app.services.route_service import FROZEN_PROVISION_PENDING_REMOVAL
 
-    rid = uuid.uuid4()
-    sid = uuid.uuid4()
+    rid, sid = uuid.uuid4(), uuid.uuid4()
     await record_route_active(db, rid, sid, ROUTES)
+    await _start_delta(db, rid, sid, EDITED_ROUTES, ROUTES)
     await db.merge(ReservationWiringState(reservation_id=rid, frozen=True))
     await db.commit()
 
-    row = await record_route_reconciled(db, rid, sid, EDITED_ROUTES, ROUTES)
-    assert row.status == "FAILED"
-    assert row.intended == "RELEASED"
+    row = await record_route_active(db, rid, sid, EDITED_ROUTES)
+    assert (row.status, row.intended) == ("FAILED", "RELEASED")
     assert row.routes == ROUTES + EDITED_ROUTES
     assert row.last_error == FROZEN_PROVISION_PENDING_REMOVAL
 
 
-async def test_record_route_reconciled_stale_previous_routes_is_a_noop(db):
-    """Review fix P2 (issue #34 phase 3 review): when the row's CURRENT routes no
-    longer equal `previous_routes` (a faster concurrent writer already moved it),
-    this call is a no-op that returns None and never overwrites the row, even
-    though an ACTIVE row exists."""
-    from app.services.route_service import record_route_reconciled
+@pytest.mark.parametrize("state", ["moved", "failed", "gone", "ended"])
+async def test_a_delta_on_a_pin_that_is_not_what_it_read_is_not_started(db, state):
+    """The pin has other routes by now, is not ACTIVE any more, or is gone, or the reservation
+    has ended: nothing may be driven, and nothing is written."""
+    from app.models.reservation_wiring_state import ReservationWiringState
 
-    rid = uuid.uuid4()
-    sid = uuid.uuid4()
-    await record_route_active(db, rid, sid, ROUTES)
-
-    # previous_routes does not match the row's actual current routes (ROUTES).
-    row = await record_route_reconciled(db, rid, sid, EDITED_ROUTES, EDITED_ROUTES)
-    assert row is None
-
-    survivor = (
-        (
-            await db.execute(
-                select(RouteAssignment).where(
-                    RouteAssignment.reservation_id == rid,
-                    RouteAssignment.device_id == sid,
-                )
-            )
-        )
-        .scalars()
-        .one()
-    )
-    assert survivor.status == "ACTIVE"
-    assert survivor.routes == ROUTES, "the stale writer's call never touched the row"
-
-
-async def test_record_route_reconciled_matching_previous_routes_succeeds(db):
-    """The CAS's positive case: when `previous_routes` matches exactly what is
-    currently pinned, the write proceeds normally."""
-    from app.services.route_service import record_route_reconciled
-
-    rid = uuid.uuid4()
-    sid = uuid.uuid4()
-    await record_route_active(db, rid, sid, ROUTES)
-
-    row = await record_route_reconciled(db, rid, sid, EDITED_ROUTES, ROUTES)
-    assert row is not None
-    assert row.routes == EDITED_ROUTES
+    rid, sid = uuid.uuid4(), uuid.uuid4()
+    previous = EDITED_ROUTES if state == "moved" else ROUTES
+    if state != "gone":
+        await record_route_active(db, rid, sid, ROUTES)
+        row = await _pin(db, rid)
+        if state == "failed":
+            row.status = "FAILED"
+        if state == "ended":
+            await db.merge(ReservationWiringState(reservation_id=rid, frozen=True))
+        await db.commit()
+        before = (row.status, row.intended, row.routes, row.last_error, row.claimed_until)
+    step, claims = await _start_delta(db, rid, sid, EDITED_ROUTES, previous)
+    assert step is None and not claims.held and not db.in_transaction()
+    if state != "gone":
+        row = await _pin(db, rid)
+        after = (row.status, row.intended, row.routes, row.last_error, row.claimed_until)
+        assert after == before
 
 
 async def test_record_route_reconcile_failed_keeps_previous_pin(db):
@@ -516,36 +518,27 @@ async def test_possibly_installed_routes_ignores_an_active_pin(db):
     assert await possibly_installed_routes(db, rid, sid) == []
 
 
-async def test_record_route_reconcile_failed_records_possibly_installed_routes(db):
-    """After a partial drive the row records what may be on the switch, not the previous
-    pin; the compare-and-swap still runs against the previous pin first."""
-    from app.services.route_service import record_route_reconcile_failed
+async def test_a_delta_that_failed_records_what_may_be_installed(db):
+    """After a partial drive the pin records what may be on the switch, not the previous pin."""
+    from app.services.route_service import record_route_failed
 
-    rid = uuid.uuid4()
-    sid = uuid.uuid4()
+    rid, sid = uuid.uuid4(), uuid.uuid4()
     await record_route_active(db, rid, sid, ROUTES)
-    row = await record_route_reconcile_failed(
-        db, rid, sid, 1, "boom", ROUTES, possibly_installed=ROUTES + EDITED_ROUTES
+    step, claims = await _start_delta(db, rid, sid, EDITED_ROUTES, ROUTES)
+    row = await record_route_failed(
+        db,
+        rid,
+        sid,
+        EDITED_ROUTES,
+        1,
+        "boom",
+        intended="ACTIVE",
+        row_id=step.row_id,
+        claims=claims,
+        holder_or_unclaimed=True,
     )
-    assert row.status == "FAILED"
-    assert row.intended == "ACTIVE"
-    assert row.routes == ROUTES + EDITED_ROUTES
-
-
-async def test_record_route_reconcile_failed_stale_writer_ignores_possibly_installed(db):
-    from app.services.route_service import record_route_reconcile_failed
-
-    rid = uuid.uuid4()
-    sid = uuid.uuid4()
-    await record_route_active(db, rid, sid, ROUTES)
-    assert (
-        await record_route_reconcile_failed(
-            db, rid, sid, 1, "boom", EDITED_ROUTES, possibly_installed=EDITED_ROUTES
-        )
-        is None
-    )
-    row = (await db.execute(select(RouteAssignment))).scalars().one()
-    assert (row.status, row.routes) == ("ACTIVE", ROUTES)
+    assert (row.status, row.intended, row.routes) == ("FAILED", "ACTIVE", EDITED_ROUTES)
+    assert (row.attempts, row.last_error, row.claimed_until) == (1, "boom", None)
 
 
 # --- Issue #1004: a FAILED row with no routes records nothing applied -------------

@@ -20,6 +20,7 @@ from app.config import settings
 from app.database import Base
 from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.reservation_wiring_state import ReservationWiringState
+from app.services import nats_consumer
 from app.services.nats_consumer import (
     WIRING_DRIVER_ATTEMPTS,
     WIRING_NOT_SIMPLE_CHAIN_REASON,
@@ -813,8 +814,8 @@ async def test_scheduler_start_respects_enable_flag(monkeypatch):
 @pytest.mark.asyncio
 async def test_tick_build_racing_terminal_freeze_does_not_strand_active_row():
     """The exact issue #461 interleaving, pinned at unit level (black-box reproduction
-    is unforceable, the PR #414 precedent): the tick selects a FAILED build row while
-    frozen is still false, the terminal handler's freeze lands while the build is in
+    is unforceable, the PR #414 precedent): the tick starts the connect of a FAILED build row
+    while frozen is still false, the terminal handler's freeze lands while the build is in
     flight, and the connect succeeds on hardware. The record path must re-check frozen
     and park the row FAILED intended RELEASED instead of flipping it ACTIVE, because
     the teardown pass has already snapshotted the ledger and will never release it."""
@@ -826,27 +827,20 @@ async def test_tick_build_racing_terminal_freeze_does_not_strand_active_row():
     fid = await _seed_failed("0/0/1", "0/0/2", attempts=0, intended="ACTIVE")
 
     frozen_landed = {}
+    real = nats_consumer._run_driver_with_retry
 
-    async def _device_then_freeze(device_id, client=None):
-        # The first device resolve (a revalidation wire endpoint since issue #491) is
-        # awaited after row selection and before the driver call: the deterministic
-        # seam for a freeze landing inside the in-flight window.
-        if not frozen_landed:
+    async def _the_freeze_lands_in_the_call(driver_path, action, *args, **kwargs):
+        if action == "connect_ports" and not frozen_landed:
             async with TestSessionLocal() as s:
                 await freeze_reservation_wiring(s, uuid.UUID(RES_ID))
             frozen_landed["done"] = True
-        return SWITCH_DATA if str(device_id) == SWITCH_ID else _dut_data(device_id)
+        return await real(driver_path, action, *args, **kwargs)
 
     execute_fn, calls = _sandbox_recorder()
-    reader = StubUpstreamReader(
-        devices=_device_then_freeze,
-        templates=always(TEMPLATE_DATA),
-        fork_intents=always(_wires_for_pairs([("0/0/1", "0/0/2")])),
+    ps, reader = _patches(execute_fn, [("0/0/1", "0/0/2")])
+    ps.append(
+        patch.object(nats_consumer, "_run_driver_with_retry", new=_the_freeze_lands_in_the_call)
     )
-    ps = [
-        patch("app.services.driver_loader.load_driver", new=AsyncMock(return_value="/tmp/driver")),
-        patch("app.services.driver_sandbox.execute_driver_method", side_effect=execute_fn),
-    ]
     for p in ps:
         p.start()
     try:

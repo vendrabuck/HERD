@@ -33,13 +33,13 @@ from app.services.l2_join_numbers import (
 from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
     JOIN_MOVED_PENDING_REMOVAL,
-    JOIN_STARTED,
     JOIN_UNDO_PENDING_REMOVAL,
 )
 from app.services.nats_consumer import WIRING_UNRESOLVABLE_REASON
 from app.services.vlan_service import VlanAllocationContended
 from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_claim import WiringRowClaims
+from app.services.wiring_due import JOIN_STARTED
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool

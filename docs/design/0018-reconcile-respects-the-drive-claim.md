@@ -131,8 +131,8 @@ compare-and-swap immediately before the row's own driver call
 (`WiringRowClaims.claim` in `services/execution/app/services/wiring_claim.py`): the
 update matches the row id, status `FAILED`, and a stamp that is null or in the past,
 and writes now plus a budget: 5 minutes for an L1 or L2 row at the defaults, and since
-PR #1490 `l3_pin_claim_budget` of the pin's drive sequence for an L3 pin (19 minutes
-for 10 route operations). Issue #817 added it so the retry tick and the manual retry
+PR #1490 a budget of the pin's whole drive sequence for an L3 pin (19 minutes for 10
+route operations; since #2619 the same 5 minutes, renewed between its calls, WIRE-CLAIM-13). Issue #817 added it so the retry tick and the manual retry
 never drive one row at once. Issue #1479 (PR #1486) made every failure write and every
 settle a retry pass makes respect it (`claim_write_clauses`, `write_guard`), judged by
 the stamp in the database (WIRE-CLAIM-8, WIRE-CLAIM-9).
@@ -635,6 +635,12 @@ exchange for deleting code, is the wrong trade in this area. `WiringRowClaims`,
 `claim_write_clauses`, `write_guard`, `holder_or_unclaimed`, and `l3_pin_claim_budget`
 are not touched by any phase after phase 1. Under the lease a retry pass claims its
 rows as it does today, and the two retry channels are excluded twice.
+
+Changed since (#2619): every pass now claims an L3 pin, a save too, and a claim for the whole
+drive kept the pin from every other pass for hours after a pass that died. So the pin's claim is
+one row's and is renewed between the calls (WIRE-CLAIM-13), and `l3_pin_claim_budget` is gone. The
+slack this decision names is given up with it: one call that outlives its own worst case by more
+than about a minute and a half can lose the pin.
 
 The reconcile, the teardown, and the settle pass still take no row claim and do not
 test one, as on main. A dead retry holder's row claim therefore blocks only retries of

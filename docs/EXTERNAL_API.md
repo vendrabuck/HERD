@@ -281,7 +281,11 @@ Response:
   `id`, `switch_device_id`, `switch_name` (the switch's name, or null when HERD
   could not read it, for example because the switch has since been deleted),
   `layer`, `status` (`ACTIVE` applied, `RELEASED`
-  removed, `FAILED` the driver call failed), `intended` (`ACTIVE` the row's
+  removed, `FAILED` the driver call failed, or, while `in_progress` is true, the
+  switch has not answered yet), `in_progress` (boolean: HERD is changing this
+  row's line, so the row has not failed; after HERD was stopped during the change it
+  stays true for up to 5 minutes, 7 for a port that was joining a VLAN, at the default
+  driver timeout, and HERD then tries again by itself), `intended` (`ACTIVE` the row's
   last write was a build, `RELEASED` it was a release), `attempts`,
   `last_error` (string or null), `retryable` (boolean, read it on a `FAILED` row:
   true when HERD can try the row again, false when the recorded intent can no

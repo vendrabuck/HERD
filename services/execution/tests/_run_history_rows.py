@@ -6,6 +6,7 @@ the migration reads, and `migrate()` runs the real migration on its database.
 """
 
 import uuid
+from dataclasses import replace
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -19,6 +20,7 @@ from sqlalchemy import select
 
 from tests._held_allocation_stage import P1, P2
 from tests._migration_module import load_migration
+from tests._port_clearance import under_a_step
 from tests._started_join_stage import PINNED, JoinStage
 
 migration = load_migration("0036_joins_of_the_run_history_have_rows")
@@ -26,8 +28,9 @@ T0 = datetime(2026, 1, 1, tzinfo=timezone.utc)
 WIRING = NO_ALLOCATION = uuid.UUID(int=0)
 
 
-async def _no_row_first(*_args, claims, row_id=None, **_kwargs):
-    return row_id or uuid.uuid4()
+async def _no_row_first(_db, _res, _va, switch, port, *, row_id=None, **_kwargs):
+    step = under_a_step("add_to_vlan", switch, port)
+    return replace(step, row_id=row_id) if row_id else step
 
 
 class RunHistoryStage(JoinStage):

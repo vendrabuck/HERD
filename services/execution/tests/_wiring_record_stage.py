@@ -35,8 +35,6 @@ from app.services.l2_membership_service import (
 from app.services.route_service import (
     record_route_active,
     record_route_failed,
-    record_route_reconcile_failed,
-    record_route_reconciled,
 )
 from app.services.wiring_claim import WiringRowClaims
 from app.services.wiring_retry_service import (
@@ -80,7 +78,7 @@ SUCCESSES = {
     "l2 join, failed row": ("l2", "FAILED"),
     "l3 provision, new pin": ("l3", None),
     "l3 provision, failed pin": ("l3", "FAILED"),
-    "l3 delta": ("l3", "ACTIVE"),
+    "l3 provision, held pin": ("l3", HELD),
 }
 FAILURES = {
     "l1 failure, new row": ("l1", None),
@@ -91,7 +89,7 @@ FAILURES = {
     "l2 failure, held row": ("l2", HELD),
     "l3 failure, new pin": ("l3", None),
     "l3 failure, failed pin": ("l3", "FAILED"),
-    "l3 delta failure": ("l3", "ACTIVE"),
+    "l3 failure, held pin": ("l3", HELD),
 }
 WRITERS = {**SUCCESSES, **FAILURES}
 STATE_ROW = {"with a state row": True, "with no state row": False}
@@ -182,15 +180,17 @@ async def write(db, writer, reservation_id, allocation_id):
         return await record_l2_membership_active(
             db, reservation_id, allocation_id, SWITCH_ID, PORTS[0]
         )
-    if before == "ACTIVE":
-        if failed:
-            return await record_route_reconcile_failed(
-                db, reservation_id, SWITCH_ID, 3, "driver timeout", OLD, possibly_installed=NEW
-            )
-        return await record_route_reconciled(db, reservation_id, SWITCH_ID, NEW, OLD)
     if failed:
         return await record_route_failed(
-            db, reservation_id, SWITCH_ID, NEW, 3, "driver timeout", intended="ACTIVE"
+            db,
+            reservation_id,
+            SWITCH_ID,
+            NEW,
+            3,
+            "driver timeout",
+            intended="ACTIVE",
+            holder_or_unclaimed=bool(held),
+            **held,
         )
     return await record_route_active(db, reservation_id, SWITCH_ID, NEW)
 
@@ -467,8 +467,8 @@ async def a_build_is_recorded_during_the_login(
                 outcomes = [result["outcome"] for result in done["results"]]
         assert logins == ["login"]
         if moved:
-            assert outcomes == ["still_failed"]
-            assert stage.calls == [("remove_from_vlan", SHARED, 8)]
+            assert outcomes == ["in_progress"]  # a later pass drives what the row says now
+            assert stage.calls == []
             assert await stage.rows(layer) == [("FAILED", "RELEASED")]
             return
         settles = recorded and number == 8
