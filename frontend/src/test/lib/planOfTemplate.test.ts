@@ -81,6 +81,9 @@ describe("which plans with a new template the page shows (AI-PLAN-29)", () => {
     ["a template that is null", { ...planOfBoth(), new_template: null }],
     ["a template of another name than the plan's", { ...planOfBoth(), template_name: "Another" }],
     ["no topology type beside devices", planOfBoth({ topology_type: null })],
+    ["no topology type beside one device", planOfBoth({ rows: [row(1)], topology_type: null })],
+    ["a stored template that is said not to be created", { ...plan(), creates_template: false }],
+    ["a field of the list with a part nobody knows", planOfBoth({ fields: [{ ...plan().fields[0], group: "Leaves" } as never] })],
     ["no topology type and no devices on a stored template", { ...plan({ rows: [] }), topology_type: null }],
     ["no end of its template, although it is done", planOfTemplate({ state: "done" })],
     ["a row with a part nobody knows", planOfBoth({ rows: [{ ...row(1), group: "Leaves" } as never] })],
@@ -94,6 +97,7 @@ describe("which plans with a new template the page shows (AI-PLAN-29)", () => {
     ["a default that is no value", withField({ default: { a: 1 } })],
     ["a template that ended in an unknown way", withTemplate(planOfTemplate({}, "created"), { result: "renamed" })],
     ...Object.keys(plannedTemplate()).map((part): [string, unknown] => [`no ${part} of its template`, without(part)]),
+    ...Object.keys(plannedTemplate().sections[0].fields[0]).map((part): [string, unknown] => [`no ${part} of a field of its template`, withField({ [part]: undefined })]),
   ];
   it.each(refused)("%s keeps the whole plan from being shown", (_what, made) => {
     expect(isDevicePlan(JSON.parse(JSON.stringify(made)))).toBe(false);

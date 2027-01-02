@@ -118,6 +118,13 @@ describe("a proposal fills the structure, and the page sets a yes where somethin
     }
   });
 
+  it("takes no default from the choices, however many were proposed", () => {
+    for (const count of [0, 1, 2, 5]) {
+      const options = Array.from({ length: count }, (_each, at) => ({ value: `${at}G`, marks: [] }));
+      for (const secret of [null, true] as const) expect(proposed({ ...field, type: "dropdown", secret, options })[0].defaultText).toBe("");
+    }
+  });
+
   it("carries no choices and no default of a field it set to yes into the request, and a no brings the choices back", () => {
     const options = [{ value: "a", marks: [] }, { value: "b", marks: [] }];
     for (const type of KINDS.filter((kind) => kind !== "boolean")) {

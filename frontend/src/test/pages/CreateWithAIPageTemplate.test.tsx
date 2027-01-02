@@ -10,6 +10,7 @@ vi.mock("react-hot-toast", () => {
 });
 
 import { PASSWORD_MANAGER_OPT_OUT } from "@/components/admin/secretFieldGuards";
+import apiClient from "@/api/client";
 import { CONFIRM_WITH_TEMPLATE_MS } from "@/api/devicePlans";
 import { NEW_PLAN_LOST_TEXT } from "@/lib/devicePlans";
 import { KIND_LABELS, NOT_ANSWERED_TEXT, PROPOSAL_LOST_TEXT, type FieldKind } from "@/lib/templateDrafts";
@@ -697,6 +698,37 @@ describe("Create with AI: changing the template of a plan (AI-PLAN-28)", () => {
     expect(planIt()).toBeEnabled();
   });
 
+  it("finds them after Start over too, and says nothing any more of what the assistant wrote of the form before", async () => {
+    const service = fakeService();
+    service.answers.template = () => {
+      // As the service plans what is sent: the SNMP community answered with a no.
+      const fields = (service.bodiesOf("template").at(-1) as PlanTemplateRequest).sections[0].fields.map(
+        ({ secret, type, ...field }) => ({ ...field, type: secret ? ("password" as const) : type, warning: null }) as never,
+      );
+      const made = planOfTemplate({ new_template: plannedTemplate({ description: null, part_number: null, sections: [{ name: "Login", fields }] }) });
+      service.stored.set(PLAN_A, made);
+      return HttpResponse.json(made, { status: 201 });
+    };
+    const { user } = renderCreateWithAI(undefined, NEW);
+    await propose(user);
+    await pickDriver(user);
+    for (const label of ["IP address", "SNMP community", "Speed"]) await answer(user, label, "No");
+    await user.click(planIt());
+    await user.click(await screen.findByRole("link", { name: "Back to all plans" }));
+    await user.click(await screen.findByRole("link", { name: "Plan a new template" }));
+    await user.click(button("Start over"));
+    service.answers.propose = () => HttpResponse.json({ ...proposal({ name: "Another", explanation: "Of another one." }), sections: [] });
+    await user.click(screen.getByLabelText("Device model"));
+    await user.paste("x");
+    await user.click(button("Propose the fields"));
+    expect(await screen.findByText("Of another one.")).toBeVisible();
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await user.click(await screen.findByRole("link", { name: "New template Arista 7280" }));
+    await user.click(await screen.findByRole("button", { name: "Change the template" }));
+    expect(within(questionOf("SNMP community")).getByRole("radio", { name: "No" })).toBeChecked();
+    expect(screen.queryByText("Of another one.")).toBeNull();
+  });
+
   it("after a reload fills the form from the plan, and asks every question again", async () => {
     fakeService(planOfTemplate());
     const { user } = renderCreateWithAI(PLAN_A);
@@ -889,6 +921,7 @@ describe("Create with AI: a confirm that takes long (AI-PLAN-31, AI-PLAN-25)", (
   ])("a sign-in that %s is renewed first, once", async (_what, seconds, refreshes) => {
     const service = fakeService(planOfTemplate());
     const jwt = (left: number) => `${btoa("{}")}.${btoa(JSON.stringify({ sub: "alice", exp: Math.floor(Date.now() / 1000) + left }))}.s`;
+    const post = vi.spyOn(apiClient, "post");
     let seen = 0;
     server.use(
       http.post("/api/auth/refresh", () => {
@@ -903,6 +936,9 @@ describe("Create with AI: a confirm that takes long (AI-PLAN-31, AI-PLAN-25)", (
     await user.click(await screen.findByRole("button", { name: "Create 1 template" }));
     await screen.findByText("Template: created.");
     expect([seen, service.bodiesOf("confirm").length]).toEqual([refreshes, 1]);
+    // The browser waits as long as the service may take.
+    expect(post.mock.calls.filter(([path]) => path.endsWith("/confirm")).map(([, , config]) => config)).toEqual([expect.objectContaining({ limitMs: CONFIRM_WITH_TEMPLATE_MS })]);
+    post.mockRestore();
   });
 
   it.each([
