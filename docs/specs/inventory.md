@@ -2474,7 +2474,8 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   SHARE`. So a change or a delete that is under way when a row is judged makes the row wait, and it
   is judged on what was committed; one that arrives after the judgment waits until the row is
   stored or refused, and counts for the next row. Two imports on one template do not wait for each
-  other. A refused row lets go of the template at once. In a dry run, which judges the same way, a
+  other; a change beside several of them waits for a moment when none has a row in hand, at the
+  latest until they end. A refused row lets go of the template at once. In a dry run, which judges the same way, a
   change of the template waits until the dry run ends, since it is one transaction (INV-BULK-11).
   Each row stands on its own as INV-BULK-7 says: the rows before the change stay stored. \
   Every write of a template moves its `updated_at`, whichever field it sends (`onupdate` of the
