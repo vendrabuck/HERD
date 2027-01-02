@@ -86,16 +86,13 @@ async def validate_port_template(db: AsyncSession, port_template_id: uuid.UUID) 
 
 
 async def port_template_for(db: AsyncSession, template: DeviceTemplate) -> DeviceTemplate:
-    """The port template of the dynamic `template`'s instances, its row held until the
-    caller commits. It is there: the foreign key keeps one that is named, and
+    """The port template of the dynamic `template`'s instances. The caller holds the row of
+    `template`, so the one it names stays named, which keeps it stored (INV-TPL-19), and
     "Network card" cannot be deleted. Were it gone all the same, the answer is a 503, which
     execution tries again, and no instance is stored without its ports."""
-    found = await db.execute(
-        select(DeviceTemplate)
-        .where(DeviceTemplate.id == (template.port_template_id or NETWORK_CARD_TEMPLATE_ID))
-        .with_for_update(read=True, key_share=True, of=DeviceTemplate)
+    port_template = await db.get(
+        DeviceTemplate, template.port_template_id or NETWORK_CARD_TEMPLATE_ID
     )
-    port_template = found.scalar_one_or_none()
     if port_template is None:
         raise HTTPException(status_code=503, detail=NETWORK_CARD_MISSING_DETAIL)
     return port_template

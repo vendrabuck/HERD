@@ -42,7 +42,11 @@ from app.models.device import Device, DeviceStatus
 from app.models.port import Port
 from app.models.template import DeviceTemplate
 from app.services.live_ledger import ROW_BUSY_DETAIL, hold_recipe
-from app.services.network_card import NETWORK_CARD_TEMPLATE_ID, ensure_network_card_template
+from app.services.network_card import (
+    NETWORK_CARD_TEMPLATE_ID,
+    PORT_TEMPLATE_UNKNOWN_DETAIL,
+    ensure_network_card_template,
+)
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete, func, select, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -262,6 +266,27 @@ async def test_a_port_templates_delete_beside_a_template_that_names_it(lab):
                 "Cannot delete template: dynamic templates still name it for their ports"
             )
             await lab.send("PUT", path, 200, json={"port_template_id": None})
+
+
+async def test_a_naming_waits_for_an_open_delete_of_the_port_template(lab):
+    """And then answers that it does not exist, in its own words, with nothing stored."""
+    eth = (await lab.template("eth", "port"))["id"]
+    template = await lab.dynamic()
+    path = f"/templates/{template['id']}"
+    refs = {key: template[key] for key in ("driver_id", "hypervisor_id", "sections")}
+    body = {"name": lab.name("new"), "template_type": "dynamic", "port_template_id": eth, **refs}
+    async with lab.sessions() as other:
+        await other.execute(delete(DeviceTemplate).where(DeviceTemplate.id == uuid.UUID(eth)))
+        writes = [
+            asyncio.create_task(lab.send("PUT", path, json={"port_template_id": eth})),
+            asyncio.create_task(lab.send("POST", "/templates", json=body)),
+        ]
+        done, _ = await asyncio.wait(writes, timeout=0.5)
+        assert not done
+        await other.commit()
+    for resp in await asyncio.gather(*writes):
+        assert (resp.status_code, resp.json()["detail"]) == (422, PORT_TEMPLATE_UNKNOWN_DETAIL)
+    assert (await lab.send("GET", path, 200)).json()["port_template_id"] is None
 
 
 async def test_a_refused_delete_of_a_port_template_changes_no_row(pg, lab):
