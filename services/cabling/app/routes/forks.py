@@ -70,6 +70,7 @@ from app.services.canvas_shape import (
     stored_canvas_problem,
 )
 from app.services.fork_device_set import take_device_set
+from app.services.fork_instances import draw_instances
 from app.services.fork_save_service import (
     DEVICE_TYPES_UNAVAILABLE_DETAIL,
     LINKS_UNWIREABLE_MESSAGE,
@@ -133,13 +134,17 @@ async def _saved_canvas_in_its_place(latest: ForkVersion | None) -> dict | None:
     return await readable_canvas_or_none(latest.canvas_data, kind="fork_version", row_id=latest.id)
 
 
-async def _answered_draft(fork: ReservationFork, latest: ForkVersion | None) -> dict | None:
+async def _answered_draft(
+    db: AsyncSession, fork: ReservationFork, latest: ForkVersion | None
+) -> dict | None:
     """The canvas the fork read answers: the draft when it has the shape; when it
-    does not, ``_saved_canvas_in_its_place`` (TOPO-SHAPE-8)."""
+    does not, ``_saved_canvas_in_its_place`` (TOPO-SHAPE-8), with the instances that
+    version may lack. No canvas stays none, also then: it says the draft is unreadable."""
     draft = await readable_canvas_or_none(fork.canvas_data, kind="fork", row_id=fork.id)
     if draft is not None or fork.canvas_data is None:
         return draft
-    return await _saved_canvas_in_its_place(latest)
+    saved = await _saved_canvas_in_its_place(latest)
+    return None if saved is None else await draw_instances(db, fork.id, saved)
 
 
 async def _latest_fork_version(db: AsyncSession, fork: ReservationFork) -> ForkVersion | None:
@@ -290,6 +295,8 @@ def _to_delta(spec: WireSpec) -> ForkConnectionDelta:
 
 
 @router.post("", response_model=ForkCreateResponse, status_code=status.HTTP_201_CREATED)
+# The instances it names carry two names each, which together can pass the default.
+@extends_body_limit(lambda: LARGE_JSON_BODY_BYTES)
 async def create_fork_internal(
     body: ForkCreate,
     x_internal_token: str = Header(..., alias="X-Internal-Token"),
@@ -299,7 +306,8 @@ async def create_fork_internal(
 
     Idempotent on reservation_id (a retried activation returns the existing fork).
     Deep-copies the pinned parent canvas, snapshots the parent's relevant physical
-    connections into fork_connections, and writes fork_versions v1.
+    connections into fork_connections, and writes fork_versions v1. The fork it returns
+    draws each of ``instances``, the draft of an existing one included (TOPO-INST-1).
     """
     _check_internal_token(x_internal_token)
 
@@ -311,6 +319,7 @@ async def create_fork_internal(
         member_device_ids=set(body.member_device_ids),
         created_by=body.created_by or "system",
         device_set_number=body.device_set_number,
+        instances=body.instances,
     )
 
     version_number = (
@@ -643,7 +652,7 @@ async def get_fork_internal(
         # version's canvas, or as null, never refused: the wiring, versions, and
         # routes beside it are what execution reads (TOPO-SHAPE-8).
         canvas_data=strip_device_nodes(
-            await _answered_draft(fork, versions[0] if versions else None)
+            await _answered_draft(db, fork, versions[0] if versions else None)
         ),
         draft_restored_from_id=fork.draft_restored_from_id,
         created_at=fork.created_at,
@@ -752,7 +761,9 @@ async def restore_fork_version_internal(
     # version.canvas_data was already stripped when that version was written;
     # strip again anyway (cheap, idempotent) since this copies it onto the
     # fork's own draft, a write boundary in its own right.
-    restored_canvas = strip_device_nodes(version.canvas_data)
+    # A version from before an instance was drawn, or since it was given up, is stored
+    # with the instances the reservation holds now (TOPO-INST-2).
+    restored_canvas = await draw_instances(db, fork.id, strip_device_nodes(version.canvas_data))
     fork.canvas_data = restored_canvas
     fork.draft_restored_from_id = version.id
     # Same validation the loose canvas PUT runs, on the same terms: reported, not
@@ -810,7 +821,7 @@ async def update_fork_canvas_internal(
     await take_turn(db, fork.id, body.write_order, body.apply_by)
     await _refuse_empty_canvas_over_unreadable_draft(db, fork, body.canvas_data)
 
-    stripped_canvas = strip_device_nodes(body.canvas_data)
+    stripped_canvas = await draw_instances(db, fork.id, strip_device_nodes(body.canvas_data))
     fork.canvas_data = stripped_canvas
     edge_validation = await validate_canvas_edges(stripped_canvas, db)
     fork_id = fork.id

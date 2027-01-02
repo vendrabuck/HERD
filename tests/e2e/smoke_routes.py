@@ -221,6 +221,11 @@ ROUTES: tuple[SmokeRoute, ...] = (
 # their own, each with the reason. A key is the path exactly as routes.tsx
 # spells it (a `path={CONSTANT}` route under the constant's value).
 EXEMPT: dict[str, str] = {
+    "/topology/reservation": (
+        "the editor of /topology/:id on the fork of a reservation that names no topology: it "
+        "needs a running reservation of dynamic instances, and is opened from one by "
+        "tests/e2e/test_reservation_instances_playwright.py"
+    ),
     "/": "redirects (Navigate) to /login; renders no page of its own",
     "/login": (
         "loaded and judged by test_admin_signs_in_through_the_login_page in "

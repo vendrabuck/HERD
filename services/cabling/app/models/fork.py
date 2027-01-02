@@ -20,6 +20,7 @@ from datetime import datetime
 
 from sqlalchemy import (
     JSON,
+    Boolean,
     DateTime,
     ForeignKey,
     Index,
@@ -236,6 +237,24 @@ class ForkDeviceSet(Base):
 
     reservation_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
     number: Mapped[int] = mapped_column(Integer, nullable=False)
+
+
+class ForkInstance(Base):
+    """A device one of the reservation's dynamic requests made, as its fork draws it
+    (TOPO-INST-1). ``device`` is what a node made for it stores. ``held`` is false once the
+    reservation gave it up: the row stays, so that an older canvas cannot bring it back.
+    Written only by ``app/services/fork_instances.py``, under the fork's row lock or in the
+    transaction that makes the fork."""
+
+    __tablename__ = "fork_instances"
+    __table_args__ = ({"schema": _schema},) if _schema else ()
+
+    fork_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey(_fork_fk, ondelete="CASCADE"), primary_key=True
+    )
+    device_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True)
+    device: Mapped[dict] = mapped_column(JSON, nullable=False)
+    held: Mapped[bool] = mapped_column(Boolean, nullable=False)
 
 
 class ForkL3Route(Base):

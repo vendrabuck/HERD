@@ -189,6 +189,22 @@ describe("ReservationDetailModal Edit topology button", () => {
     );
   });
 
+  it.each([
+    ["ACTIVE", "Edit topology"],
+    ["COMPLETED", "View as-built"],
+  ] as const)("opens the fork of an %s reservation that names no topology and booked instances", (status, name) => {
+    renderModal({
+      ...BASE,
+      status,
+      topology_id: null,
+      dynamic_requests: [{ id: "request-1", template_id: "template-1" }],
+    });
+    fireEvent.click(screen.getByRole("button", { name }));
+    expect(navigateSpy).toHaveBeenCalledWith(
+      "/topology/reservation?reservationId=11111111-2222-3333-4444-555555555555",
+    );
+  });
+
   it("View as-built opens the same fork view for an ended reservation", () => {
     renderModal({ ...BASE, status: "COMPLETED" });
     fireEvent.click(screen.getByRole("button", { name: "View as-built" }));

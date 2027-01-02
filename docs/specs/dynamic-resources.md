@@ -1071,10 +1071,16 @@ Admins author dynamic templates in the template editor.
   Enforced in: `frontend/src/components/topology-editor/nodes/DynamicPlaceholderNode.tsx` (`DynamicPlaceholderNode`, `clampCount`); `frontend/src/stores/topologyStore.ts` (`setDynamicPlaceholderCount`) \
   Pinned by: `frontend/src/test/components/DynamicPlaceholderNode.test.tsx` (`renders the template name, DYNAMIC tag, and dashed purple ghost styling`, `writes an edited count back to the store node`, `clamps the count to the 1..50 backend bounds`)
 - **DYN-UI-12.** A connection to or from a placeholder is refused with the toast
-  "Dynamic placeholders have no ports until the reservation activates", and no edge is
+  "Dynamic placeholders have no ports, so no line can be drawn to one", and no edge is
   added. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`isValidConnection`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`refuses a connection to a placeholder with a toast and creates no edge`)
+- **DYN-UI-22.** Once the reservation is `ACTIVE` its instances are in its topology, each a
+  node with its name, also when it was booked with no topology. What draws and keeps them is
+  `topology.md` (TOPO-INST-1 to TOPO-INST-7), and how the dialog opens it is `reservations.md`
+  (RES-FORK-19). A Commit there never destroys one (TOPO-INST-4). \
+  Enforced in: `services/cabling/app/services/fork_instances.py` (`canvas_with_instances`); `frontend/src/lib/reservationStatus.ts` (`canEditForkAs`) \
+  Pinned by: `tests/e2e/test_reservation_instances_playwright.py` (`test_two_booked_instances_are_in_the_running_topology_and_stay_booked`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_each_instance_is_drawn_once_and_no_save_loses_one`)
 - **DYN-UI-13.** Saving the parent topology leaves placeholder nodes out of
   `canvas_data` and keeps them on the open canvas; the success toast then reads
   "Topology saved. Dynamic placeholders are not saved; reserve to keep them". By
@@ -1286,7 +1292,7 @@ Browser refusals (toasts and inline alerts, no request sent):
 | Status | Error key or detail | When | Rule |
 |---|---|---|---|
 | client | `A reservation can include at most 50 dynamic instances` | rows total more than 50 | DYN-UI-3 |
-| client | `Dynamic placeholders have no ports until the reservation activates` | a connection to a placeholder | DYN-UI-12 |
+| client | `Dynamic placeholders have no ports, so no line can be drawn to one` | a connection to a placeholder | DYN-UI-12 |
 | client | `Dynamic instances are set when the reservation is created` | a drop on a live reservation's canvas | DYN-UI-10 |
 | client | `Dynamic templates must have a recipe driver`, `Dynamic templates must have a hypervisor` | template save without either | DYN-UI-17 |
 

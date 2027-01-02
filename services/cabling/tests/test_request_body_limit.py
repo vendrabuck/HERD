@@ -244,6 +244,7 @@ def test_the_larger_routes_are_exactly_the_import_the_large_json_routes_and_the_
         ("POST", "/templates"): large,
         ("PUT", "/templates/{template_id}"): large,
         ("POST", "/connections/bulk"): large,
+        ("POST", "/internal/forks"): large,
         ("PUT", "/internal/forks/{reservation_id}/canvas"): large + FORWARD_ENVELOPE_BYTES,
         ("POST", "/internal/forks/{reservation_id}/save"): large + FORWARD_ENVELOPE_BYTES,
     }

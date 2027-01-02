@@ -688,7 +688,9 @@ async def test_a_booking_with_an_instance_keeps_the_drawing_it_named(
         device_id = _dynamic_device_id(active, fresh_device["id"])
         fork = await admin_client.get(f"/reservations/{reservation['id']}/fork")
         assert fork.status_code == 200, fork.text
-        assert [n["position"]["x"] for n in fork.json()["canvas_data"]["nodes"]] == [100]
+        drawn = fork.json()["canvas_data"]["nodes"]
+        assert [n["data"]["device"]["id"] for n in drawn] == [fresh_device["id"], device_id]
+        assert drawn[0]["position"] == {"x": 100, "y": 0}
     finally:
         if reservation is not None:
             await _cancel_and_drain(admin_client, reservation["id"], device_id)
@@ -1814,13 +1816,13 @@ async def test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit(
 
 
 @pytest.mark.timeout(180)
-async def test_an_instance_the_canvas_does_not_draw_stays_through_a_commit(
+async def test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn(
     admin_client, dynamic_template, fresh_devices
 ):
-    """Issue #2320 (TOPO-UIFORK-17): the requests a live-edit Commit sends for a
-    reservation whose topology draws its physical device alone. The fork holds no node for
-    the instance, a Commit that adds a device and one that takes it off name the instance
-    in the set, and it is never torn down."""
+    """Issues #2320 and #2652 (TOPO-UIFORK-17, TOPO-INST-2): the requests a live-edit Commit
+    sends. A canvas with no node for the instance, as an editor of an older release holds it,
+    is refused and nothing is stored (TOPO-INST-7). A Commit that adds a device and one that
+    takes it off name the instance in the set, and it is never torn down."""
     first, second = (d["id"] for d in await fresh_devices(2))
 
     def canvas(*device_ids: str) -> dict:
@@ -1845,8 +1847,12 @@ async def test_an_instance_the_canvas_does_not_draw_stays_through_a_commit(
         active = await _poll_reservation_status(admin_client, reservation_id, "ACTIVE")
         assert active is not None, "reservation never became ACTIVE"
         instance_id = _dynamic_device_id(active, first)
-        fork = (await admin_client.get(f"/reservations/{reservation_id}/fork")).json()
-        assert [n["data"]["device"]["id"] for n in fork["canvas_data"]["nodes"]] == [first]
+
+        async def drawn() -> list[str]:
+            fork = (await admin_client.get(f"/reservations/{reservation_id}/fork")).json()
+            return sorted(n["data"]["device"]["id"] for n in fork["canvas_data"]["nodes"])
+
+        assert await drawn() == sorted([first, instance_id])
 
         async def patch(device_ids: list[str]) -> None:
             resp = await admin_client.patch(
@@ -1856,11 +1862,15 @@ async def test_an_instance_the_canvas_does_not_draw_stays_through_a_commit(
             assert set(resp.json()["device_ids"]) == set(device_ids)
 
         async def save(*device_ids: str) -> None:
-            resp = await admin_client.post(
-                f"/reservations/{reservation_id}/fork/save",
-                json={"canvas_data": canvas(*device_ids)},
-            )
+            before = await drawn()
+            path = f"/reservations/{reservation_id}/fork/save"
+            resp = await admin_client.post(path, json={"canvas_data": canvas(*device_ids)})
+            assert resp.status_code == 409, resp.text
+            assert await drawn() == before
+            whole = {"canvas_data": canvas(*device_ids, instance_id)}
+            resp = await admin_client.post(path, json=whole)
             assert resp.status_code == 200, resp.text
+            assert await drawn() == sorted([*device_ids, instance_id])
 
         await save(first)
         await patch([first, instance_id, second])

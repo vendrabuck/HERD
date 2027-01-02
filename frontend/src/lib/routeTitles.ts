@@ -15,6 +15,7 @@ export const ROUTE_TITLES: readonly (readonly [pattern: string, title: string])[
   ["/templates/:id", "Template"],
   ["/topology", "Topology"],
   ["/topology-templates", "Topology templates"],
+  ["/topology/reservation", "Topology editor"],
   ["/topology/:id", "Topology editor"],
   ["/reservations/calendar", "Reservation calendar"],
   ["/reservations", "Reservations"],

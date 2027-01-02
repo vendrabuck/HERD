@@ -63,7 +63,7 @@ describe("connectionRefusal (issue #1323: one rule for a drag and for Connect se
 
   it("refuses a dynamic placeholder on either end, first of all", () => {
     const refusal = {
-      message: "Dynamic placeholders have no ports until the reservation activates",
+      message: "Dynamic placeholders have no ports, so no line can be drawn to one",
       toastId: "dynamic-placeholder",
     };
     expect(connectionRefusal(placeholder("p"), device("a"))).toEqual(refusal);
@@ -134,7 +134,7 @@ describe("connectSelectedState (issue #1323)", () => {
       note: "Cannot connect PHYSICAL and CLOUD devices: topology types must match",
     });
     expect(connectSelectedState([device("a", "PHYSICAL", true), placeholder("p", true)]).note).toBe(
-      "Dynamic placeholders have no ports until the reservation activates",
+      "Dynamic placeholders have no ports, so no line can be drawn to one",
     );
     expect(connectSelectedState([element("v", true), element("w", true)]).note).toBe(
       "Network elements cannot be linked to each other",
