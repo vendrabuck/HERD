@@ -70,7 +70,9 @@ in `reservations.md` (RES-DYN-4 to RES-DYN-9, RES-SWEEP-6).
 **Statuses.**
 
 - `CREATING`: a create was started; an instance may or may not exist. `instance_ref` is
-  set once the recipe returned one.
+  set once the recipe returned one, and `device_id` once inventory answered with the
+  instance's device. A `CREATING` row that names no device says nothing about whether
+  inventory has one (DYN-DESTROY-18).
 - `ACTIVE`: the instance exists and is materialized as the row's device.
 - `DESTROYED`: the recipe destroyed the instance, or confirmed none exists, and any
   device was deleted. Terminal.
@@ -83,6 +85,7 @@ in `reservations.md` (RES-DYN-4 to RES-DYN-9, RES-SWEEP-6).
 |---|---|---|---|---|---|
 | (none) | `CREATING` | `provision_requested` handler (`insert_or_get_creating`) | no row with this request id | nothing | DYN-LEDGER-1, DYN-LEDGER-2 |
 | `CREATING`, `ACTIVE` | same status, `instance_ref` recorded | `provision_requested` handler (`set_instance_ref`) | row live | nothing | DYN-LEDGER-3 |
+| `CREATING`, `ACTIVE` | same status, `device_id` recorded | `provision_requested` handler, and a teardown that found a device the row does not name (`record_device`) | row live | nothing | DYN-LEDGER-10 |
 | `CREATING`, `ACTIVE` | `ACTIVE` | `provision_requested` handler (`mark_active`) | row live | nothing | DYN-LEDGER-4 |
 | `CREATING`, `ACTIVE` | `DESTROYED` | teardown on a terminal or `updated` event (`mark_destroyed`) | row live, and `instance_ref` and `device_id` equal what teardown read | nothing | DYN-LEDGER-5, DYN-LEDGER-8 |
 | `CREATING` | `DESTROYED` | `provision_requested` handler, its hold read (`retire_unstarted`) | row `CREATING` with no `instance_ref` and no `device_id`, and the hold read found the template or the row's hypervisor gone | nothing | DYN-HOLD-4 |
@@ -128,8 +131,8 @@ the hypervisor a row names, through an inventory route.
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_mark_destroyed_cas_matches_status_ref_and_device`, `test_mark_destroyed_is_noop_for_unknown_request_id`)
 - **DYN-LEDGER-6.** A `DESTROYED` row is never written again: every ledger update
   matches live statuses only. By decision (issue #896; the ledger section of ADR 0004). \
-  Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`LIVE_STATUSES`, `set_instance_ref`, `mark_active`, `mark_destroyed`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_ledger_cas_refuses_destroyed_row`, `test_mark_destroyed_cas_matches_status_ref_and_device`)
+  Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`LIVE_STATUSES`, `set_instance_ref`, `record_device`, `mark_active`, `mark_destroyed`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_ledger_cas_refuses_destroyed_row`, `test_mark_destroyed_cas_matches_status_ref_and_device`); `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_naming_a_device_is_a_compare_and_swap_on_a_live_row`)
 - **DYN-LEDGER-7.** A reservation's teardown candidates are its `CREATING` and `ACTIVE`
   rows; `DESTROYED` rows are never returned. \
   Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`list_teardown_candidates`) \
@@ -140,7 +143,7 @@ the hypervisor a row names, through an inventory route.
   retired without a destroy call. By decision (issue #937; the ledger section of ADR
   0004). The one other writer of `DESTROYED` is the create's retire of a row no recipe
   step can have run for (DYN-HOLD-4). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`, `_retire_destroyed`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_happy_path_destroys_and_marks_destroyed`, `test_teardown_driver_failure_leaves_active_and_acks`, `test_teardown_creating_without_instance_ref_runs_keyed_destroy`, `test_keyed_destroy_driver_failure_leaves_row_creating_and_logs`)
 - **DYN-LEDGER-9.** A row names the hypervisor its instance was, or may have been,
   created on: the insert writes `hypervisor_id` (the template's hypervisor as read
@@ -161,8 +164,15 @@ the hypervisor a row names, through an inventory route.
   meets it nacks, and the next one keeps the row's hypervisor and runs every recipe
   step, teardown included, with the template's current driver on the row's original
   hypervisor, which stays undeletable until the instance is torn down (DYN-HOLD-3). \
-  Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`insert_or_get_creating`, `set_instance_ref`, `mark_active`, `mark_destroyed`); `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`) \
+  Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`insert_or_get_creating`, `set_instance_ref`, `record_device`, `mark_active`, `mark_destroyed`); `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_teardown_attempt`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`, `test_compensation_acts_on_and_records_under_the_rows_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`)
+- **DYN-LEDGER-10.** Naming a row's device writes `device_id` alone and is a
+  compare-and-swap with the same live-row guard and return value as DYN-LEDGER-3; the
+  status stays as it is. Two writers use it: the create, as soon as inventory has answered
+  (DYN-CREATE-33), and a teardown that found a device its row does not name
+  (DYN-DESTROY-18, DYN-DESTROY-19). \
+  Enforced in: `services/execution/app/services/dynamic_instance_service.py` (`record_device`) \
+  Pinned by: `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_naming_a_device_is_a_compare_and_swap_on_a_live_row`)
 
 ## 5. API surface
 
@@ -195,12 +205,12 @@ reads `reservation_id`, `user_id`, and `dynamic_requests[].id` and `.template_id
 | GET | `/internal/dynamic-instances/live-count?template_id=` or `?hypervisor_id=` (execution) | `X-Internal-Token` | inventory (a dynamic template's driver or hypervisor change, a dynamic template delete, a hypervisor delete) | `{live_rows}` | DYN-HOLD-1 |
 | GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` (inventory) | `X-Internal-Token` | execution (the create's hold read) | `{template_found, driver_id, hypervisor_id, hypervisor_found}`; a gone template is `template_found` false, never a 404 | DYN-HOLD-3 |
 
-Execution also calls two inventory routes that exist only for this area,
-`POST /devices/internal` and `DELETE /devices/{device_id}/internal`; their behavior,
-answers, and errors are specified in `inventory.md` (section 7, rules INV-DYN-1 to
-INV-DYN-9). What execution sends them and how it treats each answer are DYN-CREATE-21
-to DYN-CREATE-23, DYN-DEVICE-9, DYN-DESTROY-6, DYN-DESTROY-11, DYN-DESTROY-12, and
-DYN-COMP-3. The reservations callback `POST /internal/{reservation_id}/provision-result`
+Execution also calls three inventory routes that exist only for this area,
+`POST /devices/internal`, `POST /devices/internal/requests/{request_id}/close`, and
+`DELETE /devices/{device_id}/internal`; their behavior, answers, and errors are specified
+in `inventory.md` (section 7, rules INV-DYN-1 to INV-DYN-9 and INV-DYN-16). What execution sends them and how it treats each answer are DYN-CREATE-21
+to DYN-CREATE-23, DYN-DEVICE-9, DYN-DESTROY-6, DYN-DESTROY-11, DYN-DESTROY-12,
+DYN-DESTROY-18, DYN-DESTROY-19, DYN-COMP-3, and DYN-COMP-8. The reservations callback `POST /internal/{reservation_id}/provision-result`
 is specified in `reservations.md` (section 7).
 
 ## 8. Features
@@ -468,7 +478,8 @@ goes live.
   `TransientUpstreamError`; a 201 returns the device, whether inventory created it or
   returned the one the request id already has (`inventory.md`, INV-DYN-4). A 201 whose body
   is not a JSON object with a UUID `id` raises `TransientUpstreamError` too (issue #2032):
-  the device exists, and the redelivery's same request id is answered with it. Any other
+  the device exists, and the redelivery's same request id is answered with it. A 410 says
+  that the request's teardown has begun (DYN-COMP-8). Any other
   status, a 200 or a 409 included, returns nothing. Any exception from building the
   request, a body that cannot be encoded, raises `PermanentEventError`
   `create dynamic device: the request body cannot be encoded (<ClassName>)` and sends
@@ -478,11 +489,11 @@ goes live.
 - **DYN-CREATE-23.** When inventory refuses the device create, the handler raises
   `PermanentEventError`; the row keeps its `instance_ref` in `CREATING`, so teardown
   destroys the instance by ref once the reservation fails. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_materialize_device`) \
   Pinned by: `services/execution/tests/test_dynamic_instance_edges.py` (`test_an_inventory_refusal_of_the_device_create_is_permanent_and_named`)
-- **DYN-CREATE-24.** After the device exists the row is marked `ACTIVE` with the device
+- **DYN-CREATE-24.** Once the row names the device (DYN-CREATE-33) it is marked `ACTIVE` with the device
   id (DYN-LEDGER-4) and the device id is the request's result. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_materialize_device`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`)
 - **DYN-CREATE-25.** Only when every request returned a device id does execution post
   the success callback `{succeeded: true, device_ids, error: null}`, with up to three
@@ -492,7 +503,7 @@ goes live.
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_handle_provision_requested`, `_post_provision_result_best_effort`, `_post_provision_result`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`, `test_callback_retries_then_succeeds`, `test_callback_persistent_failure_is_swallowed`, `test_post_provision_result_posts_body_and_raises_for_status`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_success_callback_that_keeps_failing_is_tried_three_times_then_logged`, `test_the_provision_result_callback_carries_the_token_and_ten_seconds`)
 - **DYN-CREATE-26.** A request that is refused (DYN-CREATE-6), skipped (DYN-CREATE-3),
-  or undone (DYN-COMP-1, DYN-COMP-2, DYN-COMP-4) abandons the event: no callback is posted,
+  or undone (DYN-COMP-1, DYN-COMP-2, DYN-COMP-4, DYN-COMP-8) abandons the event: no callback is posted,
   `dynamic_provision_abandoned` is logged, and the event is acked. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_handle_provision_requested`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_over_every_ledger_state`, `test_teardown_between_create_and_instance_ref_destroys_created_instance`)
@@ -549,6 +560,14 @@ goes live.
   DYN-CREATE-9 or DYN-CREATE-29; neither falls back to the template's (issue #1976). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_require_recipe_deps`, `_fetch_recipe_deps`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_redelivered_create_acts_on_the_rows_hypervisor_at_every_ledger_state`, `test_a_row_another_delivery_inserts_meanwhile_keeps_its_hypervisor`, `test_a_row_another_delivery_inserts_meanwhile_on_a_disabled_hypervisor_is_refused`, `test_template_moved_between_deliveries_creates_and_destroys_on_one_hypervisor`); `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (`test_redelivered_create_and_teardown_act_on_the_rows_hypervisor`, `test_a_row_another_delivery_commits_after_our_reads_keeps_its_hypervisor`)
+- **DYN-CREATE-33.** As soon as inventory has answered the device create, the device's id is
+  written on the row (DYN-LEDGER-10), in a write of its own before the row is made `ACTIVE`.
+  Nothing else is made for the device before that write, and nothing at all when the write
+  loses (DYN-COMP-2), so a row that names no device has at most the device itself to be found
+  (DYN-DESTROY-18; issue #2674). A create in which nothing goes wrong makes the same calls as
+  without this write. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_materialize_device`) \
+  Pinned by: `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_a_create_that_stopped_is_undone_by_the_end_of_its_reservation`, `test_a_device_stored_after_the_named_one_was_deleted_is_found`, `test_a_create_and_a_teardown_in_which_nothing_went_wrong`)
 
 **Out of scope.** The consumer's ack, nak, and dead-letter mechanics
 (`provisioning-and-wiring.md`); what reservations does with the callback (RES-DYN-6 to
@@ -716,7 +735,8 @@ reservation, which is why its numbering starts at DYN-DEVICE-9.
 **Rules.**
 
 - **DYN-DEVICE-9.** Execution treats a delete answer of 204 or 404 as done (404 meaning
-  already gone), raises `TransientUpstreamError` on a 5xx or transport error, and treats
+  already gone, after which a teardown asks whether the request has another device,
+  DYN-DESTROY-19), raises `TransientUpstreamError` on a 5xx or transport error, and treats
   any other answer, a 409 included, as not deleted; a 499 is not a 5xx. The delete
   carries the internal token and a 10 second timeout. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_delete_dynamic_device`) \
@@ -756,16 +776,18 @@ instance or device is left behind without a ledger row.
   `dynamic_instance_create_lost_to_teardown`, and abandons the event (DYN-CREATE-26). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_destroy_orphaned_instance`, `_log_lost_to_teardown`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_between_create_and_instance_ref_destroys_created_instance`)
-- **DYN-COMP-2.** When the `ACTIVE` flip loses, the create destroys the instance by ref,
+- **DYN-COMP-2.** When the write that names the device, or the `ACTIVE` flip after it, loses, the create destroys the instance by ref,
   then deletes the device it just created, logs
   `dynamic_instance_create_lost_to_teardown`, and abandons the event. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_delete_dynamic_device`, `_destroy_orphaned_instance`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_between_instance_ref_and_active_flip_leaves_no_orphan`)
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_materialize_device`, `_provision_one_instance`, `_delete_dynamic_device`, `_destroy_orphaned_instance`) \
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_between_instance_ref_and_active_flip_leaves_no_orphan`); `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_a_teardown_beside_a_create_leaves_nothing`); `services/execution/tests/test_an_instances_device_goes_with_its_teardown_live_pg.py` (`test_a_row_retired_before_its_device_is_named_undoes_the_create`)
 - **DYN-COMP-3.** In that branch the destroy runs before the device delete and never
   raises, so a failing delete cannot skip it. A delete that answers neither 204 nor 404,
   or fails with a 5xx or transport error, is not raised (a redelivery would be refused by
   the corroboration gate): `dynamic_instance_compensation_device_left` is logged with the
-  request id, reservation id, and device id (issue #1028). \
+  request id, reservation id, and device id (issue #1028). The teardown that retired the
+  row has dealt with the device by then (DYN-DESTROY-18), so the delete answers 404; the log
+  line remains for a row an execution from before issue #2674 retired. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`, `_delete_compensated_device`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_lost_active_flip_destroys_even_when_the_device_delete_fails`)
 - **DYN-COMP-4.** A create that failed or returned no ref re-reads its row; when
@@ -783,14 +805,21 @@ instance or device is left behind without a ledger row.
 - **DYN-COMP-6.** The compensating destroy often repeats a destroy teardown already
   made; that is safe only because `destroy_instance` must be idempotent. By decision
   (Determinism contract in [DRIVERS.md](../DRIVERS.md); the comment at the `ACTIVE`-flip
-  branch of `_provision_one_instance`). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_provision_one_instance`) \
+  branch of `_materialize_device`). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_materialize_device`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_between_instance_ref_and_active_flip_leaves_no_orphan`)
 - **DYN-COMP-7.** When the compensation's `login` fails (DYN-CREATE-17), neither
   `destroy_instance` nor `logout` runs, and `dynamic_instance_compensation_failed` is
   logged. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_destroy_orphaned_instance`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_compensation_login_failure_runs_no_destroy`)
+- **DYN-COMP-8.** When inventory answers the device create with 410, the request is closed
+  (`inventory.md`, INV-DYN-16): its teardown has begun, whether or not it has retired the row
+  yet. The create destroys the instance by its ref, gets no device, logs
+  `dynamic_instance_create_lost_to_teardown`, and abandons the event; no failure is reported
+  and the event is not dead-lettered. The row is left to the teardown. \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_create_dynamic_device`, `_materialize_device`); `services/execution/app/services/instance_device.py` (`InstanceRequestClosed`) \
+  Pinned by: `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_a_create_refused_by_a_closed_request_undoes_its_machine`, `test_a_teardown_beside_a_create_leaves_nothing`)
 
 **Out of scope.** Instances the recipe created under a name not derived from the request
 id: HERD cannot find them (DYN-CONTRACT-3).
@@ -813,10 +842,12 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   live row of the reservation (DYN-LEDGER-7). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_reservation_event`, `DYNAMIC_TEARDOWN_EVENTS`, `_execute_dynamic_teardown`) \
   Pinned by: `services/execution/tests/test_nats_consumer.py` (`test_handle_cancelled_event_dispatches_ledger_teardown`); `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_happy_path_destroys_and_marks_destroyed`); `tests/integration/test_dynamic_resources.py` (`test_cancel_tears_down_the_dynamic_instance`)
-- **DYN-DESTROY-2.** `reservation.updated` tears down only the live rows whose device
-  id is in `removed_device_ids`; a row with no device is never selected this way. \
+- **DYN-DESTROY-2.** `reservation.updated` tears down only the `ACTIVE` rows whose device
+  id is in `removed_device_ids`. A `CREATING` row is never selected this way, also when it
+  names its device: its create is still to succeed or to fail, and a reservation holds no
+  instance before its row is `ACTIVE`. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`handle_reservation_event`, `_execute_dynamic_teardown`) \
-  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_updated_only_removed_devices`); `services/execution/tests/test_nats_consumer.py` (`test_updated_removed_devices_drive_dynamic_teardown_only`)
+  Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_updated_only_removed_devices`); `services/execution/tests/test_nats_consumer.py` (`test_updated_removed_devices_drive_dynamic_teardown_only`); `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_an_edit_that_names_the_device_waits_until_the_instance_is_active`)
 - **DYN-DESTROY-3.** With no candidate row, teardown makes no call. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_execute_dynamic_teardown`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_destroyed_row_is_noop`)
@@ -831,17 +862,18 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   ([DRIVERS.md](../DRIVERS.md), Determinism contract; CHANGELOG, issue #937). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_happy_path_destroys_and_marks_destroyed`, `test_teardown_creating_without_instance_ref_runs_keyed_destroy`, `test_keyed_destroy_on_active_row_without_ref_destroys_and_deletes_device`); `tests/integration/test_dynamic_resources.py` (`test_failed_create_is_destroyed_by_keyed_teardown`)
-- **DYN-DESTROY-6.** After a successful destroy, a row with a device has the device
+- **DYN-DESTROY-6.** After a successful destroy, the device the row names is
   deleted through the internal route (DYN-DEVICE-9); then the row is marked `DESTROYED`
-  against the snapshot teardown read (DYN-LEDGER-5). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
+  against the snapshot teardown read (DYN-LEDGER-5). A row that names no device by then has
+  none: inventory was asked before the destroy (DYN-DESTROY-18). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`, `_retire_destroyed`, `_delete_device_of_row`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_happy_path_destroys_and_marks_destroyed`, `test_keyed_destroy_on_active_row_without_ref_destroys_and_deletes_device`); `tests/integration/test_dynamic_resources.py` (`test_cancel_tears_down_the_dynamic_instance`)
 - **DYN-DESTROY-7.** A missing template, hypervisor, or secret (DYN-CREATE-9; a token
   refusal is DYN-DESTROY-17's), a broken recipe package
   (`DriverPackageError`), a failed `login` (DYN-CREATE-17), a failed or raising
   `destroy_instance`, or a device delete that answers neither 204 nor 404 leaves the row
   in its status and the event is acked; nothing is raised. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`, `_retire_destroyed`, `_delete_device_of_row`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_driver_failure_leaves_active_and_acks`, `test_keyed_destroy_that_cannot_run_leaves_row_creating`, `test_keyed_destroy_login_failure_leaves_row_creating`, `test_legacy_recipe_keyed_destroy_raises_row_stays_creating`, `test_teardown_broken_package_still_acks_with_row_live`, `test_teardown_login_payload_failure_leaves_row_live`); `tests/integration/test_dynamic_resources.py` (`test_failed_keyed_destroy_leaves_ledger_row_creating`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_teardown_that_cannot_read_a_recipe_resource_leaves_the_row_live`)
 - **DYN-DESTROY-8.** Any other recipe load failure during teardown, a package download
   failure (`RuntimeError` from `load_driver`) first of all, a download that does not
@@ -867,17 +899,17 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   with `request_id`, `reservation_id`, `device_id`, and the row's real `ledger_status`,
   for a row with or without a ref; the keyed action is not logged, since the destroy
   succeeded (issue #1027). \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_delete_device_of_row`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_device_delete_failure_after_destroy_logs_fixed_action`)
 - **DYN-DESTROY-12.** A 5xx or transport error deleting the device after a successful
   destroy raises `TransientUpstreamError`, so the event is nacked and the row is left as
   it was. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_attempt`, `_delete_dynamic_device`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_delete_device_of_row`, `_delete_dynamic_device`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_transient_delete_raises`)
 - **DYN-DESTROY-13.** When the `DESTROYED` compare-and-swap loses, teardown re-reads the
   row: a row that is gone or no longer live ends the loop, otherwise it tears down what
   the row now holds. \
-  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_one_instance`) \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_teardown_one_instance`); `services/execution/app/services/instance_device.py` (`live_row`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_loses_cas_to_a_landing_create_then_destroys_what_it_holds`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_row_removed_while_its_destroy_ran_ends_the_teardown_after_one_destroy`)
 - **DYN-DESTROY-14.** After three passes that each lose the compare-and-swap, the row is
   left live and `dynamic_instance_teardown_contended` is logged with the request id,
@@ -903,6 +935,26 @@ guidance: [TROUBLESHOOTING.md](../TROUBLESHOOTING.md).
   destroys the instance (#1203 for the template, #1216 and #2032 for the hypervisor and secret). \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_fetch_recipe_deps`, `_teardown_attempt`); `services/execution/app/services/wiring/upstream.py` (`_raise_if_token_refused`, `_object_body`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_auth_error_raises_and_leaves_row_unchanged`, `test_teardown_config_read_5xx_or_transport_error_raises_and_leaves_row_unchanged`, `test_teardown_with_an_unusable_secret_body_leaves_the_row_then_redelivery_destroys`, `test_a_terminal_message_with_an_unusable_secret_body_is_naked`)
+- **DYN-DESTROY-18.** Before each teardown pass, a row that names no device has its request
+  closed in inventory (`POST /devices/internal/requests/{request_id}/close`, internal token,
+  10 seconds a phase and 20 in all), which answers the device the request has and stores none
+  for it from then on (`inventory.md`, INV-DYN-16). A device answered is written on the row
+  (DYN-LEDGER-10) before any recipe call and logged as `dynamic_instance_unrecorded_device`.
+  So whatever step a create stopped at, its teardown deletes the device it made, and a
+  teardown that stops, or cannot destroy the instance, leaves a row that names the device.
+  The device is found by the request id alone, never by its name. The answer "no device" is
+  read only from a 200 whose object holds the `request_id` that was asked about and a null
+  `device_id`; any other answer, a 404 included (an inventory without the route), and no
+  answer raise `TransientUpstreamError`: nothing is destroyed or deleted, the row stays as it
+  is, and the event is nacked. A row that names a device is not asked about. Issue #2674. \
+  Enforced in: `services/execution/app/services/instance_device.py` (`row_naming_its_device`, `name_unrecorded_device`, `close_instance_request`, `_device_answered`); `services/execution/app/services/nats_consumer.py` (`_teardown_one_instance`) \
+  Pinned by: `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_a_create_that_stopped_is_undone_by_the_end_of_its_reservation`, `test_a_teardown_beside_a_create_leaves_nothing`, `test_no_answer_about_the_device_is_never_read_as_no_device`, `test_no_answer_about_the_device_is_a_transient_error`, `test_an_ask_that_never_ends_is_given_up`, `test_the_ask_carries_the_token_and_ten_seconds`, `test_only_this_requests_device_is_deleted`, `test_a_teardown_that_cannot_destroy_leaves_a_row_that_names_the_device`, `test_the_found_device_is_logged_by_id`, `test_a_row_retired_while_its_device_was_asked_for_ends_the_teardown`, `test_a_create_and_a_teardown_in_which_nothing_went_wrong`); `services/execution/tests/test_an_instances_device_goes_with_its_teardown_live_pg.py` (`test_a_create_that_finishes_while_its_device_is_asked_for_is_torn_down`, `test_creates_and_teardowns_that_meet_at_random_leave_nothing`); `tests/integration/test_dynamic_resources.py` (`test_a_device_its_create_never_recorded_goes_with_the_cancelled_booking`)
+- **DYN-DESTROY-19.** When the delete of the device a row names answers 404, the request is
+  closed and asked about in the same way: a create sent again after someone else deleted that
+  device may have stored another. One that is found is written on the row, and the teardown
+  goes again from there (DYN-DESTROY-13). \
+  Enforced in: `services/execution/app/services/nats_consumer.py` (`_delete_device_of_row`) \
+  Pinned by: `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (`test_a_device_stored_after_the_named_one_was_deleted_is_found`)
 
 **Out of scope.** The wiring freeze and wiring teardown that run first
 (`provisioning-and-wiring.md`); the device release reservations makes
@@ -1311,8 +1363,9 @@ Browser refusals (toasts and inline alerts, no request sent):
 | Out | secrets | `GET /internal/secrets/{id}/value` (internal token, 10 s) | the credential for the recipe | As the hypervisor read, on create and on teardown; a 200 whose body is not an object holding an object `data` of strings nacks, and an empty `data` is the only "no keys" (DYN-CREATE-10) |
 | Out | inventory | recipe package download (`load_driver`) | the recipe | Create: a broken package dead-letters, a download failure nacks. Teardown: any failure leaves the row live and acks (DYN-DESTROY-8) |
 | Out | recipe driver | `login`, `create_instance`, `destroy_instance`, `logout` in the sandbox (`RECIPE_TIMEOUT_SECONDS`) | create and destroy the instance | Create: a failure nacks. Teardown: a failure leaves the row live and acks. Compensation: logged |
-| Out | inventory | `POST /devices/internal` (internal token, 30 s) | materialize the instance | 5xx and transport nack; any other refusal dead-letters, and so does a `field_data` or body that cannot be sent, before any request (DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31) |
-| Out | inventory | `DELETE /devices/{id}/internal` (internal token, 10 s) | delete the instance device | 204 and 404 done; 5xx and transport nack; any other answer leaves the row live in teardown and is ignored in compensation (DYN-COMP-3) |
+| Out | inventory | `POST /devices/internal` (internal token, 30 s) | materialize the instance | 5xx and transport nack; a 410 undoes the create (DYN-COMP-8); any other refusal dead-letters, and so does a `field_data` or body that cannot be sent, before any request (DYN-CREATE-22, DYN-CREATE-23, DYN-CREATE-31) |
+| Out | inventory | `POST /devices/internal/requests/{request_id}/close` (internal token, 10 s) | the teardown of a row that names no device, or whose device is gone: which device the request has | A 200 about the request is the answer; every other answer, a 404 included, and transport nack (DYN-DESTROY-18) |
+| Out | inventory | `DELETE /devices/{id}/internal` (internal token, 10 s) | delete the instance device | 204 done; 404 done once the close says there is no other (DYN-DESTROY-19); 5xx and transport nack; any other answer leaves the row live in teardown and is ignored in compensation (DYN-COMP-3) |
 | Out | reservations | `POST /internal/{id}/provision-result` (internal token, 10 s) | report success or failure | Success: three attempts, then logged. Failure: one attempt, then logged. A lost callback is covered by the timeout backstop (RES-SWEEP-6) |
 
 ## 11. Configuration
@@ -1340,8 +1393,8 @@ row.
 
 | Level | Where | Notes |
 |---|---|---|
-| Unit | `services/execution/tests/test_nats_consumer_dynamic.py` (in-memory SQLite, sandbox stubbed, plus a stateful recipe double run through the real sandbox); `services/execution/tests/test_recipe_run_output.py` (the rule of a run's output, DYN-CTX-6) and `services/execution/tests/test_recipe_runs_follow_the_field_types.py` (migration 0037); `services/execution/tests/test_nats_consumer.py`; `services/execution/tests/test_nats_consumer_event_verification.py`; `tests/unit/test_mock_hypervisor_driver.py`; the frontend tests named in section 8.10 | Compare-and-swap races are driven by interleaving inside one process, not by concurrent replicas |
-| Functional (through the service API) | `services/reservations/tests/test_dynamic_requests.py`, `services/inventory/tests/test_devices_internal.py`, and `services/inventory/tests/test_live_ledger_rows.py` (httpx against the app, execution's count stubbed at the HTTP layer); `services/execution/tests/test_dynamic_instance_live_rows.py` (the live-count route through the app); `services/execution/tests/test_recipe_run_output.py` (recipe runs of a real driver child read through `GET /runs`, `GET /runs/{id}`, and `POST /execute`); live Postgres: `services/execution/tests/test_recipe_runs_follow_the_field_types_live_pg.py` (migration 0037 on every shape of run), `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (the consumer's create and teardown handlers called directly, against the real `execution.dynamic_instances` table), `services/execution/tests/test_dynamic_instance_live_rows_live_pg.py` (the count, its partial indexes and plan, the retire), and `services/inventory/tests/test_live_ledger_hold_live_pg.py` (each admin write and the hold read in both orders on one cluster) | The live suites run in the `make master` and `make everything` gates (`_gate-pg-live-tests`); no live suite covers the ledger's other compare-and-swaps |
+| Unit | `services/execution/tests/test_nats_consumer_dynamic.py` (in-memory SQLite, sandbox stubbed, plus a stateful recipe double run through the real sandbox); `services/execution/tests/test_recipe_run_output.py` (the rule of a run's output, DYN-CTX-6) and `services/execution/tests/test_recipe_runs_follow_the_field_types.py` (migration 0037); `services/execution/tests/test_nats_consumer.py`; `services/execution/tests/test_nats_consumer_event_verification.py`; `tests/unit/test_mock_hypervisor_driver.py`; the frontend tests named in section 8.10; `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py` (each step a create can stop at, against each time its reservation can end, through the real message handler with an inventory and a hypervisor that remember what exists) | Compare-and-swap races are driven by interleaving inside one process, not by concurrent replicas |
+| Functional (through the service API) | `services/reservations/tests/test_dynamic_requests.py`, `services/inventory/tests/test_devices_internal.py`, and `services/inventory/tests/test_live_ledger_rows.py` (httpx against the app, execution's count stubbed at the HTTP layer); `services/execution/tests/test_dynamic_instance_live_rows.py` (the live-count route through the app); `services/execution/tests/test_recipe_run_output.py` (recipe runs of a real driver child read through `GET /runs`, `GET /runs/{id}`, and `POST /execute`); live Postgres: `services/execution/tests/test_recipe_runs_follow_the_field_types_live_pg.py` (migration 0037 on every shape of run), `services/execution/tests/test_dynamic_instance_hypervisor_live_pg.py` (the consumer's create and teardown handlers called directly, against the real `execution.dynamic_instances` table), `services/execution/tests/test_dynamic_instance_live_rows_live_pg.py` (the count, its partial indexes and plan, the retire), `services/execution/tests/test_an_instances_device_goes_with_its_teardown_live_pg.py` (a create and a teardown that meet on the real ledger), and `services/inventory/tests/test_live_ledger_hold_live_pg.py` (each admin write and the hold read in both orders on one cluster) | The live suites run in the `make master` and `make everything` gates (`_gate-pg-live-tests`); `services/inventory/tests/test_instance_requests_live_pg.py` runs inventory's half of the last one |
 | Integration (running stack) | `tests/integration/test_dynamic_resources.py` | Uses `drivers/mock_hypervisor/`; three tests upload a recipe of their own (a broken one, and two that change what the mock's create returns). `test_provision_requested_redelivery_is_idempotent` replays the event while the reservation is `ACTIVE`, so the corroboration gate refuses it before the ledger is consulted; its docstring says so and points at the unit pin for the ledger guard (issue #1032) |
 | Stress and load | None | `tests/load/locustfile.py` books no dynamic request; ADR 0004 skipped load testing because creation is bound by the hypervisor. The live-count query is checked instead to plan on a partial live-row index (`test_the_count_statement_is_planned_on_the_partial_index`); the four admin writes that ask it are driven by no load profile |
 | Browser end-to-end | `tests/e2e/test_flows_effects_playwright.py` (`test_reservation_create_dynamic_via_modal`), `tests/e2e/test_dynamic_template_authoring_playwright.py` | The placeholder flow on the canvas has no browser test; nothing checks in a browser that the instance device is deleted after cancel |
@@ -1400,6 +1453,13 @@ None at present. (#2004 and #2005 are resolved by DYN-HOLD-1 to DYN-HOLD-4.)
   event; there is no sweep (DYN-DESTROY-15). Recorded in `docs/TROUBLESHOOTING.md`
   (`dynamic_instance_keyed_destroy_failed`) and issue #937 (option B, a sweep, not
   taken).
+- A keyed destroy can come before the machine it is to destroy. With more than one
+  execution replica, a teardown can run whole on one while `create_instance` is under way on
+  another: it finds no machine and retires the row. The create then undoes its machine
+  (DYN-COMP-1, DYN-COMP-4). When that replica stops before it does, the machine stays on the
+  hypervisor and no live row names it. One replica handles one event at a time and cannot
+  get there. Nothing holds the two apart (`_MACHINE_OVERTAKEN` in
+  `services/execution/tests/test_an_instances_device_goes_with_its_teardown.py`).
 - The keyed destroy is required of every recipe; there is no capability flag, so a
   recipe written before it leaves rows without a ref live on every teardown
   (DYN-DESTROY-5). Recorded in [DRIVERS.md](../DRIVERS.md) (Determinism contract) and

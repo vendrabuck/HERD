@@ -1322,6 +1322,35 @@ event as described under `dynamic_instance_keyed_destroy_failed`: `destroy_insta
 idempotent by contract, so the replay destroys nothing twice and deletes the device. A
 5xx on the same delete is not logged here; it NAKs the event and is retried.
 
+### Log action `dynamic_instance_unrecorded_device`
+
+Meaning: a teardown found a device in inventory that the instance's ledger row did not name:
+the create had stopped after inventory stored the device and before execution recorded it (a
+restart, a lost connection). Nothing to do: the row names the device now (`recorded` is true),
+and the same teardown deletes it once the instance is destroyed. If it cannot destroy the
+instance, the lines above say what to do. `recorded` is false when another teardown retired the
+row meanwhile; it has dealt with the device.
+
+### An instance device is left from before this was so
+
+Before issue #2674 such a device stayed in inventory, `RESERVED`, with no reservation and no
+instance, and its template refused to be deleted or to change its driver or hypervisor. The
+upgrade does not remove devices that were left behind. To list them:
+
+```bash
+docker compose exec -T postgres psql -U "$POSTGRES_USER" -d "$POSTGRES_DB" -c \
+  "SELECT d.id, d.name, d.status, t.name AS template, i.reservation_id
+     FROM inventory.devices d
+     JOIN inventory.device_templates t ON t.id = d.template_id
+     JOIN execution.dynamic_instances i ON i.request_id = d.request_id
+    WHERE i.status = 'DESTROYED';"
+```
+
+Each is a device whose instance HERD has destroyed. Delete it as an administrator on its
+inventory page (or `DELETE /api/inventory/devices/<id>`), which refuses a device that a live
+reservation holds or a connection names. Run it while no reservation with instances is
+ending: a teardown under way deletes its device just before it marks the row.
+
 ### Log action `dynamic_instance_compensation_device_left`
 
 Meaning: a create lost its ledger row to a concurrent teardown after it had already

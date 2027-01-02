@@ -2161,6 +2161,21 @@ against the template's fields but tolerates unknown keys, since the recipe's
 `create_instance` result carries instance attributes (e.g. a management address) that
 are not template fields. Returns HTTP 201.
 
+A create may carry `request_id`, the booking's dynamic-request id: a repeated create answers
+the device that is there. HTTP 410 says that the request is closed (below) and gets no device.
+
+### Close a dynamic request (internal)
+
+```
+POST /api/inventory/devices/internal/requests/{request_id}/close
+X-Internal-Token: <internal-api-token>
+```
+
+Used by the execution service when it tears an instance down whose device its ledger does not
+name. Answers HTTP 200 `{"request_id": "...", "device_id": "..."}` with the device the request
+has, or a null `device_id`, and stores no device for the request from then on. It deletes
+nothing and may be repeated.
+
 ### Delete a dynamic instance (internal, ADR 0004)
 
 ```
@@ -2391,6 +2406,7 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/inventory/devices/{id}/status` | POST | internal | internal | internal |
 | `/api/inventory/devices/status/batch` | POST | internal | internal | internal |
 | `/api/inventory/devices/internal` | POST | internal | internal | internal |
+| `/api/inventory/devices/internal/requests/{request_id}/close` | POST | internal | internal | internal |
 | `/api/inventory/devices/{id}/internal` | DELETE | internal | internal | internal |
 | `/api/inventory/drivers/{id}/internal-download` | GET | internal | internal | internal |
 | `/api/inventory/hypervisors` | GET | | yes | yes |

@@ -398,7 +398,10 @@ materializes the instance as a real inventory device (status `RESERVED`, joined 
 parameters and the recipe's result), and the outcome is recorded in execution's
 `dynamic_instances` ledger (id, reservation_id, template_id, hypervisor_id, device_id,
 instance_ref, status `CREATING`/`ACTIVE`/`DESTROYED`, error, timestamps): the direct peer
-of the L2 `VlanAssignment` and L3 `RouteAssignment` applied-state ledgers. A recipe must
+of the L2 `VlanAssignment` and L3 `RouteAssignment` applied-state ledgers. The row names the
+device as soon as inventory has answered, before it is `ACTIVE`; a teardown of a row that
+names none asks inventory which device the request has, and inventory stores none for it from
+then on (`POST /devices/internal/requests/{request_id}/close`, issue #2674). A recipe must
 derive its hypervisor-side resource name deterministically from the request's
 `HERD_request_id` context key, so a NATS redelivery of the same create converges on the
 same instance rather than leaking a duplicate (see [DRIVERS.md](DRIVERS.md) for the full

@@ -54,6 +54,7 @@ redaction) are numbered rules in section 8.
 | Device group | A named set of devices, granted to user groups. `user_group_id` is a bare auth-service id, no foreign key | inventory | `device_groups`, `device_group_devices`, `device_group_permissions` |
 | No Pool | The default device group every new device joins | inventory | a `device_groups` row named `No Pool` |
 | Dynamic-instance device | A device materialized from a `dynamic` template by execution; `request_id` is the booking's dynamic-request id, a bare reservations id | inventory (created on execution's request) | `devices.request_id` |
+| Instance request | One row for each dynamic request a device was asked for or that was closed, kept after the device is gone; `closed_at` says that it gets no device any more (INV-DYN-16) | inventory | `instance_requests` (`InstanceRequest` in `services/inventory/app/models/instance_request.py`) |
 | Config versions and apply jobs | Device configuration history and scheduled applies | inventory | `device_config_versions`, `device_config_apply_jobs`; specified in `device-configuration.md` |
 
 ## 4. State model
@@ -288,8 +289,9 @@ Every route here requires `X-Internal-Token` (INV-INT-1).
 | POST | `/internal/devices/batch` | `X-Internal-Token` | cabling (L3 intent validation; device types; the names at the ends of the cables it lists; the names a topology export writes), execution (the switch names of the wiring status; whether the device of a health row still exists, and its poll interval), reservations (the status of the held devices, once a tick) | list of `{id, name, connection_type, status, exclusive, resolved_poll_interval_seconds}` | INV-INT-1, INV-INT-3, INV-INT-4 |
 | POST | `/devices/resolve-by-name` | `X-Internal-Token` | cabling (topology import) | `{resolved: {name: id}}` | INV-INT-1, INV-INT-5 |
 | GET | `/devices/health-config` | `X-Internal-Token` | execution (health scheduler) | list of `{device_id, resolved_interval_seconds}` | INV-INT-1, INV-POLL-3 |
-| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19, INV-COL-8 |
-| DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8 |
+| POST | `/devices/internal` | `X-Internal-Token` | execution (dynamic provisioning) | the created or existing device | INV-INT-1, INV-DYN-1 to INV-DYN-6, INV-DYN-9, INV-DYN-16, INV-STATUS-3, INV-COL-1 to INV-COL-3, INV-COL-7, INV-DEV-19, INV-COL-8 |
+| POST | `/devices/internal/requests/{request_id}/close` | `X-Internal-Token` | execution (the teardown of an instance whose device its ledger does not name) | `{request_id, device_id}`; a request with no device is a null `device_id`, never a 404 | INV-INT-1, INV-DYN-16 |
+| DELETE | `/devices/{id}/internal` | `X-Internal-Token` | execution (dynamic teardown) | 204 | INV-INT-1, INV-DYN-7, INV-DYN-8, INV-DYN-16 |
 | GET | `/templates/{id}/internal` | `X-Internal-Token` | execution, ai-orchestrator | the template, password-field defaults in clear | INV-INT-1, INV-TPL-20, INV-RED-5, INV-TPL-34 |
 | GET | `/templates/{template_id}/recipe-hold/{hypervisor_id}/internal` | `X-Internal-Token` | execution (a dynamic instance create's hold read) | `{template_found, driver_id, hypervisor_id, hypervisor_found}` | INV-INT-1, INV-DYN-12 |
 | GET | `/drivers/{id}/internal-download` | `X-Internal-Token` | execution (driver loader) | the archive bytes | INV-INT-1, INV-DRV-2 |
@@ -3051,7 +3053,8 @@ convention, not a service rule.
 hypervisor and then asks inventory to record it as a device; when the booking ends,
 execution asks inventory to delete that device.
 
-**Surfaces.** Routes `POST /devices/internal` and `DELETE /devices/{id}/internal`. The
+**Surfaces.** Routes `POST /devices/internal`,
+`POST /devices/internal/requests/{request_id}/close`, and `DELETE /devices/{id}/internal`. The
 instance lifecycle is `dynamic-resources.md`'s.
 
 **Rules.**
@@ -3145,6 +3148,23 @@ instance lifecycle is `dynamic-resources.md`'s.
   is under its 20 s deadline for the whole read. \
   Enforced in: `services/inventory/app/routers/templates.py` (`get_template_recipe_hold_internal`); `services/inventory/app/services/live_ledger.py` (`hold_recipe`, `set_lock_timeout`, `RECIPE_HOLD_LOCK_TIMEOUT_MS`, `RECIPE_HOLD_BUSY_DETAIL`); `services/inventory/app/schemas/template.py` (`TemplateRecipeHoldResponse`) \
   Pinned by: `services/inventory/tests/test_live_ledger_rows.py` (`test_the_hold_read_answers_the_recipe_and_whether_the_hypervisor_exists`, `test_the_hold_read_of_a_gone_template_says_so_in_a_200`, `test_a_hold_read_past_its_lock_wait_is_503`); `services/inventory/tests/test_live_ledger_hold_live_pg.py` (`test_a_write_holding_its_row_makes_the_hold_read_wait_and_see_it`, `test_an_open_hold_read_makes_the_write_wait_then_count_the_row`, `test_a_hold_read_past_its_lock_wait_raises_the_lock_timeout`); `services/inventory/tests/test_refusal_wording.py` (`test_a_wrong_internal_token_answers_403_invalid_internal_token`, `test_the_routes_that_do_not_refuse_an_unknown_id_answer_200`); `tests/unit/test_recipe_hold_timeouts.py` (`test_a_write_holds_its_row_for_less_than_the_hold_read_waits_for_one_lock`, `test_the_hold_routes_worst_case_is_below_the_clients_timeout`, `test_the_clients_timeout_is_below_its_read_deadline`)
+- **INV-DYN-16.** A dynamic request can be closed, and a closed request gets no device any
+  more (issue #2674). `POST /devices/internal/requests/{request_id}/close` closes it and
+  answers 200 `{request_id, device_id}`: the device the request has, which stays as it is,
+  or null when it has none and never will. The internal delete closes the request of the
+  device it deletes, in the same transaction; an admin's `DELETE /devices/{id}` closes
+  nothing. A create with a closed request's `request_id` answers 410 `This request's instance
+  was torn down; it gets no device` and stores nothing, unless the request still has its
+  device, which it answers as INV-DYN-4 says. A close is repeatable and keeps the time of the
+  first one. Every create that stores a device writes the request's row in
+  `instance_requests` in its own transaction, before the device and again after an insert that
+  was refused and rolled back, and every close writes the same row before it looks for, or
+  deletes, the device: so the two take turns, a close waits for a create under way and sees
+  its device, and a create waits for a close under way and is refused. The row is never
+  deleted: it is what keeps a create that arrives late, from a caller that is gone, from
+  storing a device nobody would delete. A create without a `request_id` writes no row. \
+  Enforced in: `services/inventory/app/services/instance_request.py` (`claim_for_device`, `close_request`, `close_and_find_device`, `INSTANCE_REQUEST_CLOSED_DETAIL`); `services/inventory/app/services/inventory_service.py` (`_insert_dynamic_device`, `delete_dynamic_instance_device`); `services/inventory/app/routers/devices.py` (`close_instance_request_internal`); `services/inventory/app/models/instance_request.py` (`InstanceRequest`); `services/inventory/migrations/versions/0031_instance_requests.py` (`upgrade`) \
+  Pinned by: `services/inventory/tests/test_instance_requests.py` (`test_a_closed_request_gets_no_device_however_often_it_asks`, `test_a_close_answers_the_device_and_leaves_it`, `test_the_internal_delete_closes_the_request_of_its_device`, `test_an_admins_delete_closes_nothing`, `test_a_device_without_a_request_is_created_and_deleted_as_before`, `test_a_request_is_closed_once`, `test_a_refused_create_stores_no_claim`, `test_a_close_needs_the_internal_token`, `test_a_create_and_a_delete_each_take_one_statement_for_the_request`); `services/inventory/tests/test_instance_requests_live_pg.py` (`test_a_close_waits_for_a_create_under_way_and_finds_its_device`, `test_a_create_waits_for_a_close_under_way`, `test_a_create_claims_the_request_again_for_its_next_name`, `test_a_delete_takes_the_request_before_the_device`, `test_creates_closes_and_deletes_of_one_request_at_once_leave_nothing`); `tests/integration/test_dynamic_resources.py` (`test_a_device_its_create_never_recorded_goes_with_the_cancelled_booking`)
 
 **Out of scope.** The execution ledger, retries, and teardown order
 (`dynamic-resources.md`).
@@ -3451,6 +3471,7 @@ other error carries `detail` as a string or as the object shown.
 | 409 | `Port violates a database constraint` | a port create, bulk create, or update the database refuses at its commit, for any reason but a create's device being gone (its template deleted after the read, for one) | INV-PORT-3, INV-PORT-7 |
 | 409 | `Could not generate a unique device name for prefix '<prefix>'` | the dynamic-instance name search ran out | INV-DYN-9 |
 | 409 | `Device is not a dynamic instance` | internal delete of a non-dynamic device | INV-DYN-7 |
+| 410 | `This request's instance was torn down; it gets no device` | internal create with the `request_id` of a closed request that has no device | INV-DYN-16 |
 | 409 | `Template with name '<name>' already exists` or `Template violates a database constraint` | duplicate template name; another integrity error | INV-TPL-3 |
 | 409 | `Cannot delete template: devices still reference it` or `... ports still reference it` | template delete while referenced, a reference committed after its counts included | INV-TPL-19 |
 | 409 | `Cannot delete template: execution still tracks an instance of it (one being created, or one whose teardown has not finished)` | a dynamic template delete, no device or port referencing it, while execution counts a live ledger row of it | INV-TPL-19 |
