@@ -45,6 +45,10 @@ def upgrade() -> None:
 
 
 def downgrade() -> None:
+    # A confirm that commits between the count and the delete would lose its plan: whoever writes
+    # is waited for here, and nobody writes until this ends.
+    if op.get_bind().dialect.name == "postgresql":
+        op.execute(f"LOCK TABLE {_table} IN ACCESS EXCLUSIVE MODE")
     confirmed = f"SELECT count(*) FROM {_table} WHERE new_template IS NOT NULL AND state <> 'open'"
     if count := op.get_bind().execute(sa.text(confirmed)).scalar():
         raise RuntimeError(

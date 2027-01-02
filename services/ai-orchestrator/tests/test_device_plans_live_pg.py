@@ -946,6 +946,12 @@ async def test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_w
             assert (await world.confirm(plan)).json()["outcomes"] == {"created": 2}
 
 
+async def test_a_template_confirmed_while_its_migration_goes_back_is_not_deleted(world):
+    plan = await _plan_of_both(world, "late")
+    migration = _migration("device_plans_create_a_template")
+    await _is_refused_beside_a_confirm(world, plan, migration)
+
+
 async def test_a_plan_is_on_a_stored_template_or_creates_its_own(world):
     """The table itself asks for exactly one of the two."""
     stored, new = await world.plan(), await world.template_plan()
