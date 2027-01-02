@@ -715,6 +715,20 @@ async def _run(world, step) -> None:
         await db.commit()
 
 
+async def _is_refused_beside_a_confirm(world, plan, migration) -> None:
+    """The way back of a migration counts the confirmed plans and then deletes the open ones. A
+    confirm that commits after it began is waited for, and then refuses it."""
+    async with world.factory() as db:
+        confirmed = update(DevicePlan).values(state="confirmed")
+        await db.execute(confirmed.where(DevicePlan.id == uuid.UUID(plan["id"])))
+        going_back = asyncio.create_task(_run(world, migration.downgrade))
+        await _until_one_waits_for_the_row(world)
+        await db.commit()
+    with pytest.raises(RuntimeError, match=r"^1 confirmed plan\(s\) in device_plans"):
+        await going_back
+    assert (await _plan_row(world, plan)).state == "confirmed"
+
+
 OUTCOMES = ("created", "refused", "not_known", "not_tried", "changed_existing")
 
 

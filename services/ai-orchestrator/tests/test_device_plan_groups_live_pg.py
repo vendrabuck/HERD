@@ -39,7 +39,7 @@ from tests._plan_world import (
     make_world,
     outcomes,
 )
-from tests.test_device_plans_live_pg import _migration, _run
+from tests.test_device_plans_live_pg import _is_refused_beside_a_confirm, _migration, _run
 
 _PG = pg_live_target()
 PG_DSN = _PG.dsn
@@ -312,6 +312,11 @@ async def test_plans_stored_before_a_plan_could_create_groups_stay_as_they_were(
             assert said[mark] == plan
             typed = {"password": TYPED} if plan["rows"] else {}
             assert (await world.confirm_all(plan, passwords=typed)).json()["state"] == "done"
+
+
+async def test_a_plan_confirmed_while_the_migration_goes_back_is_not_deleted(world):
+    made = await _grouped(world, "late")
+    await _is_refused_beside_a_confirm(world, made, _migration("device_plans_create_groups"))
 
 
 async def test_a_plan_a_release_before_this_one_stores_beside_it_creates_no_group(world):
