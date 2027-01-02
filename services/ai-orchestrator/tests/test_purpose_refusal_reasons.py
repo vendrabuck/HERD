@@ -290,6 +290,20 @@ async def test_every_refusal_says_whose_it_is(wire_name, refusal, monkeypatch):
         assert len(wire.requests) <= 2 + refusal.refuses_forced
 
 
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+@pytest.mark.parametrize(("name", "tokens"), [("no-call", 10), ("cut-on-the-retry", 20)])
+async def test_a_refusal_books_every_request_that_was_answered(
+    wire_name, name, tokens, monkeypatch
+):
+    """Each answered request of the scripted SDKs reports ten tokens."""
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 1_000_000)
+    [refusal] = [r for r in REFUSALS if r.id == name]
+    client = AIClient(provider=_wire(wire_name, refusal).provider(), max_tokens=64)
+    app.dependency_overrides[get_ai_client] = lambda: client
+    await _post(ROUTES["classify-internal"][2]())
+    assert await _booked(INTERNAL_BODY["user_id"]) == tokens
+
+
 async def test_the_owners_quota_is_the_owners(monkeypatch):
     monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 100)
     async with AsyncSessionLocal() as db:
