@@ -390,6 +390,7 @@ async def test_the_migration_says_what_each_draft_was_made_from(engine, sessions
         "one that names no number": ({"n": 9, "draftOfVersion": "two"}, "ACTIVE", 1),
         "one that names a number too long": ({"n": 9, "draftOfVersion": 10**12}, "ACTIVE", 1),
         "an edited one of an older release": ({"n": 9}, "ACTIVE", 1),
+        "one that holds a NUL": ({**two, "note": "\0", "draftOfVersion": 2}, "ACTIVE", 2),
         "no object": ([1], "ACTIVE", 1),
         "none": (None, "ACTIVE", 1),
         "an archived one": (three, "ARCHIVED", 1),
