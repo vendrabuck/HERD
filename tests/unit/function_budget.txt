@@ -76,13 +76,13 @@ services/execution/app/services/nats_consumer.py::_apply_l3_adjacency 207 46 234
 
 services/execution/app/services/nats_consumer.py::_apply_wiring_pairs 291 43 e8bc7aba
 
-services/execution/app/services/nats_consumer.py::_provision_one_instance 236 32 44379d61
+services/execution/app/services/nats_consumer.py::_provision_one_instance 203 31 e3630edf
 
 services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 28 99a5afc3
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 146 36 122041ab
 
-services/execution/app/services/nats_consumer.py::_teardown_attempt 145 18 fa71e9dd
+services/execution/app/services/nats_consumer.py::_teardown_attempt 129 16 22613d41
 
 services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 177 55 c2343785
 

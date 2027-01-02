@@ -1349,6 +1349,57 @@ async def _delete_compensated_device(client, device_id: str, request_id, reserva
     )
 
 
+async def _materialize_device(
+    ctx: UpstreamReader,
+    get_db_session,
+    *,
+    template_id: str,
+    reservation_id: str,
+    request_id: str,
+    field_data: dict,
+    instance_ref: str,
+    undo: Callable[..., Awaitable[None]],
+) -> str | None:
+    """Store a created instance as a device and make its ledger row ACTIVE; the last steps
+    of `_provision_one_instance`. Returns the device id, or None when teardown has the
+    request: then `undo(db, instance_ref, device_id)` destroys what the create made.
+    """
+    from app.services.dynamic_instance_service import mark_active
+
+    device = await _create_dynamic_device(
+        ctx.client, template_id, reservation_id, field_data, request_id
+    )
+    if device is None:
+        raise PermanentEventError(
+            f"inventory rejected dynamic device create for request {request_id}"
+        )
+    device_id = device["id"]
+
+    async with get_db_session() as db:
+        won = await mark_active(db, request_id, device_id, instance_ref)
+        if not won:
+            # Teardown ran between create_instance and this flip. Undo both the
+            # device and the hypervisor instance so nothing is orphaned. Teardown
+            # saw the instance_ref set_instance_ref recorded, so it has usually
+            # destroyed the instance already and this destroy is a repeat; that
+            # is safe because destroy_instance is idempotent by driver contract
+            # (docs/DRIVERS.md, the same rule a redelivered teardown relies on),
+            # and it covers a keyed teardown destroy that found nothing because
+            # it ran before create_instance named the instance (issue #937).
+            # The destroy runs first and never raises, so a device delete that
+            # fails cannot skip it (issue #1028); the delete's answer is then
+            # acted on rather than discarded.
+            await undo(db, instance_ref, device_id)
+            return None
+
+    logger.info(
+        "Materialized dynamic instance for request %s as device %s",
+        request_id,
+        device_id,
+    )
+    return str(device_id)
+
+
 async def _provision_one_instance(
     req: dict,
     reservation_id: str,
@@ -1389,7 +1440,6 @@ async def _provision_one_instance(
     from app.services.dynamic_instance_service import (
         get_by_request_id,
         insert_or_get_creating,
-        mark_active,
         set_instance_ref,
     )
     from app.services.execution_service import (
@@ -1504,6 +1554,25 @@ async def _provision_one_instance(
     user_uuid = uuid.UUID(user_id)
     res_uuid = uuid.UUID(reservation_id)
 
+    async def _undo_lost_create(db, instance_ref: str | None, device_id=None) -> None:
+        """Teardown has the request: destroy what this create made, and its device."""
+        await _destroy_orphaned_instance(
+            db,
+            hypervisor_uuid,
+            template,
+            user_uuid,
+            redacted,
+            res_uuid,
+            driver_path,
+            context,
+            password_keys,
+            request_id,
+            instance_ref,
+        )
+        if device_id is not None:
+            await _delete_compensated_device(ctx.client, str(device_id), request_id, reservation_id)
+        _log_lost_to_teardown(request_id)
+
     async with get_db_session() as db:
         try:
             driver_path = await load_driver(
@@ -1583,20 +1652,7 @@ async def _provision_one_instance(
             async with get_db_session() as fresh:
                 current = await get_by_request_id(fresh, request_id, reservation_id=reservation_id)
             if current is not None and current.status == "DESTROYED":
-                await _destroy_orphaned_instance(
-                    db,
-                    hypervisor_uuid,
-                    template,
-                    user_uuid,
-                    redacted,
-                    res_uuid,
-                    driver_path,
-                    context,
-                    password_keys,
-                    request_id,
-                    None,
-                )
-                _log_lost_to_teardown(request_id)
+                await _undo_lost_create(db, None)
                 return None
         if not create_succeeded:
             raise RuntimeError(
@@ -1634,20 +1690,7 @@ async def _provision_one_instance(
         if not await set_instance_ref(db, request_id, instance_ref):
             # Teardown retired the row while create_instance ran: the instance
             # is untracked, destroy it and create no device (issue #896).
-            await _destroy_orphaned_instance(
-                db,
-                hypervisor_uuid,
-                template,
-                user_uuid,
-                redacted,
-                res_uuid,
-                driver_path,
-                context,
-                password_keys,
-                request_id,
-                instance_ref,
-            )
-            _log_lost_to_teardown(request_id)
+            await _undo_lost_create(db, instance_ref)
             return None
 
     problem = field_data_problem(create)
@@ -1678,52 +1721,16 @@ async def _provision_one_instance(
             f"inventory for request {request_id}: {problem}"
         )
 
-    device = await _create_dynamic_device(
-        ctx.client, template_id, reservation_id, field_data, request_id
+    return await _materialize_device(
+        ctx,
+        get_db_session,
+        template_id=template_id,
+        reservation_id=reservation_id,
+        request_id=request_id,
+        field_data=field_data,
+        instance_ref=instance_ref,
+        undo=_undo_lost_create,
     )
-    if device is None:
-        raise PermanentEventError(
-            f"inventory rejected dynamic device create for request {request_id}"
-        )
-    device_id = device["id"]
-
-    async with get_db_session() as db:
-        won = await mark_active(db, request_id, device_id, instance_ref)
-        if not won:
-            # Teardown ran between create_instance and this flip. Undo both the
-            # device and the hypervisor instance so nothing is orphaned. Teardown
-            # saw the instance_ref set_instance_ref recorded, so it has usually
-            # destroyed the instance already and this destroy is a repeat; that
-            # is safe because destroy_instance is idempotent by driver contract
-            # (docs/DRIVERS.md, the same rule a redelivered teardown relies on),
-            # and it covers a keyed teardown destroy that found nothing because
-            # it ran before create_instance named the instance (issue #937).
-            # The destroy runs first and never raises, so a device delete that
-            # fails cannot skip it (issue #1028); the delete's answer is then
-            # acted on rather than discarded.
-            await _destroy_orphaned_instance(
-                db,
-                hypervisor_uuid,
-                template,
-                user_uuid,
-                redacted,
-                res_uuid,
-                driver_path,
-                context,
-                password_keys,
-                request_id,
-                instance_ref,
-            )
-            await _delete_compensated_device(ctx.client, str(device_id), request_id, reservation_id)
-            _log_lost_to_teardown(request_id)
-            return None
-
-    logger.info(
-        "Materialized dynamic instance for request %s as device %s",
-        request_id,
-        device_id,
-    )
-    return str(device_id)
 
 
 async def _handle_provision_requested(
@@ -1808,6 +1815,35 @@ def _log_keyed_destroy_failed(row, reservation_id: str, reason: str) -> None:
     )
 
 
+async def _delete_device_of_row(row, reservation_id: str, client) -> bool:
+    """Delete the device a destroyed instance's row names, if it names one (404 = already
+    gone). False when inventory refused (a 4xx other than 404): the caller keeps the row
+    live, since retiring it would leave the device with no record, while a live row lets a
+    re-published terminal event retry (destroy_instance is idempotent, then the delete
+    runs again). Same fixed action for a keyed row and a row with a ref, since the destroy
+    itself succeeded (issue #1027).
+    """
+    if row.device_id is None:
+        return True
+    device_id = str(row.device_id)
+    if await _delete_dynamic_device(client, device_id):
+        return True
+    logger.error(
+        "Device %s delete failed for request %s after destroy_instance; leaving ledger row %s",
+        device_id,
+        row.request_id,
+        row.status,
+        extra={
+            "action": "dynamic_instance_device_delete_failed",
+            "request_id": str(row.request_id),
+            "reservation_id": str(reservation_id),
+            "device_id": device_id,
+            "ledger_status": row.status,
+        },
+    )
+    return False
+
+
 async def _teardown_attempt(
     row,
     reservation_id: str,
@@ -1847,7 +1883,6 @@ async def _teardown_attempt(
     )
 
     request_id = row.request_id
-    device_id = str(row.device_id) if row.device_id is not None else None
     # One call shape everywhere: instance_ref is always passed, None when the
     # ledger never learned it (the keyed destroy, docs/DRIVERS.md).
     instance_ref = row.instance_ref or None
@@ -1977,31 +2012,9 @@ async def _teardown_attempt(
         )
         return "left_live"
 
-    # Instance is gone hypervisor-side; retire its device (404 = already gone).
-    if device_id is not None:
-        deleted = await _delete_dynamic_device(ctx.client, device_id)
-        if not deleted:
-            # The instance is gone but its device is not (inventory refused the
-            # delete with a 4xx other than 404). Keep the row live: retiring it
-            # would leave the device with no record, while a live row lets a
-            # re-published terminal event retry (destroy_instance is idempotent,
-            # then the delete runs again). Same fixed action for a keyed row and
-            # a row with a ref, since the destroy itself succeeded (issue #1027).
-            logger.error(
-                "Device %s delete failed for request %s after destroy_instance; "
-                "leaving ledger row %s",
-                device_id,
-                request_id,
-                row.status,
-                extra={
-                    "action": "dynamic_instance_device_delete_failed",
-                    "request_id": str(request_id),
-                    "reservation_id": str(reservation_id),
-                    "device_id": device_id,
-                    "ledger_status": row.status,
-                },
-            )
-            return "left_live"
+    # Instance is gone hypervisor-side; retire its device.
+    if not await _delete_device_of_row(row, reservation_id, ctx.client):
+        return "left_live"
 
     async with get_db_session() as db:
         won = await mark_destroyed(
