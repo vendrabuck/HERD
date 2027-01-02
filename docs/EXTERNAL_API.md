@@ -201,7 +201,10 @@ Request fields:
   `detail.current_revision`, or `topology_gone` when the topology was deleted. Every write
   moves the revision, a rename included: read the topology again, check that it is still
   what you want, and send the new revision. Without the field, the topology is booked as it
-  is stored when the request arrives. A revision without a `topology_id` is `422`.
+  is stored when the request arrives, and one that was deleted is refused with the same
+  `topology_gone`. A topology deleted while the request is being handled is refused so too;
+  the reservation then stays in your list as `FAILED`, and you book again from another
+  topology. A revision without a `topology_id` is `422`.
 - `purpose_category` (string, optional): a lab purpose classification (issue
   #646 phase 1). Must be one of the server's configured categories, a list not
   currently enumerated by any `/api/v1` endpoint; an unrecognized value is

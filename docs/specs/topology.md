@@ -203,7 +203,7 @@ written (TOPO-EDIT-7); every other write of the row moves the revision (TOPO-EDI
 | POST | `/topologies` | any signed-in user | 201 | TOPO-CRUD-1, TOPO-TVER-2 |
 | GET | `/topologies/{id}` | any signed-in user | 200 | TOPO-CRUD-2, TOPO-STRIP-3, TOPO-SHAPE-6 |
 | PUT | `/topologies/{id}` | creator, or any admin | 200 | TOPO-EDIT-1 to TOPO-EDIT-8, TOPO-TVER-1, TOPO-STRIP-2, TOPO-STRIP-4, TOPO-SHAPE-5, TOPO-SHAPE-6 |
-| DELETE | `/topologies/{id}` | creator, or any admin | 204 | TOPO-DEL-1, TOPO-DEL-2, TOPO-DEL-3, TOPO-TVER-5 |
+| DELETE | `/topologies/{id}` | creator, or any admin | 204 | TOPO-DEL-1 to TOPO-DEL-4, TOPO-TVER-5 |
 | POST | `/topologies/{id}/clone` | any signed-in user | 201 | TOPO-CLONE-1, TOPO-TVER-2, TOPO-SHAPE-6 |
 | POST | `/topologies/{id}/validate` | creator, or any admin | 200 | TOPO-VAL-1 to TOPO-VAL-11, TOPO-VAL-13, TOPO-SHAPE-6 |
 | GET | `/topologies/{id}/versions` | any signed-in user | 200 | TOPO-VER-1 |
@@ -242,6 +242,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
 | GET | `/internal/protected-ports?device_id&device_id` | `X-Internal-Token` | execution (protected-port check, ADR 0019; not yet called on main) | `{devices: [{device_id, ports}]}` | TOPO-SHARE-10 |
 | POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `StoredTopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-VAL-16, TOPO-SHAPE-6 |
+| GET | `/topologies/{id}/stored/internal` | `X-Internal-Token` | reservations (a booking once its row is stored, and a scheduled start) | `{topology_id}` | TOPO-DEL-5 |
 | POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-ORDER-3, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-INST-1, TOPO-INST-5 |
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
@@ -745,6 +746,23 @@ Delete); routes `POST /topologies/{id}/clone` and `DELETE /topologies/{id}`.
   nothing is deleted. \
   Enforced in: `services/cabling/app/services/reservation_guard.py` (`find_blocking_reservations_strict`, `_KNOWN_STATUSES`, `TOPOLOGY_DELETE_UNVERIFIABLE_DETAIL`) \
   Pinned by: `services/cabling/tests/test_topology_delete_guard.py` (`test_unverifiable_answer_is_503_and_nothing_deleted`)
+
+- **TOPO-DEL-4.** A delete holds the topology's row (`SELECT ... FOR UPDATE`) from before it
+  asks reservations until it has deleted or is refused, so that a booking stored meanwhile can
+  wait for its end (TOPO-DEL-5; issue #2669). The question takes at most 5 seconds in all,
+  however its answer arrives. Nothing of a delete that was refused, failed, or stopped halfway
+  is left: the lock ends with its transaction. A second delete waits, and is 404 when the first
+  one deleted; a save or a restore of the topology waits as long and is then made, or is 404. \
+  Enforced in: `services/cabling/app/routes/topologies.py` (`delete_topology`); `services/cabling/app/services/version_service.py` (`hold_topology_for_delete`); `services/cabling/app/services/reservation_guard.py` (`TOPOLOGY_DELETE_CHECK_SECONDS`, `find_blocking_reservations_strict`) \
+  Pinned by: `services/cabling/tests/test_topology_delete_guard.py` (`test_a_delete_that_did_not_delete_leaves_the_topology_bookable`, `test_a_topology_another_delete_took_first_is_404_without_asking_reservations`, `test_the_question_ends_in_the_time_a_booking_waits_for`); `services/reservations/tests/test_booking_beside_topology_delete_live_pg.py` (`test_a_booking_while_a_delete_is_under_way_waits_for_its_end`, `test_a_delete_that_stopped_halfway_refuses_no_booking`)
+- **TOPO-DEL-5.** `GET /topologies/{id}/stored/internal` answers another service whether the
+  topology is stored once no delete of it is under way: 200 with its id, or 404 `Topology not
+  found`; a wrong token is 403. It reads the row `FOR KEY SHARE`, which waits for a delete
+  (TOPO-DEL-4) and not for a save, a rename, or a restore. For a reservation that is committed
+  before the question the answer is final: every later delete asks reservations after that and
+  is refused (TOPO-DEL-2). What reservations does with it is RES-TOPO-10 and RES-TOPO-11. \
+  Enforced in: `services/cabling/app/routes/topologies.py` (`read_topology_is_stored`); `services/cabling/app/services/version_service.py` (`topology_stays_stored`) \
+  Pinned by: `services/cabling/tests/test_topology_delete_guard.py` (`test_the_internal_read_says_whether_the_topology_is_stored`); `services/reservations/tests/test_booking_beside_topology_delete_live_pg.py` (`test_a_booking_and_the_delete_of_its_topology_at_the_same_moment`, `test_a_booking_does_not_wait_for_a_save`)
 
 **Out of scope.** Deleting a topology does not touch any fork: a fork keeps its own copy
 of the canvas and its pin to a version id.

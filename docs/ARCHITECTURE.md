@@ -245,6 +245,10 @@ that a path exists between its endpoints. The same validation runs in two places
    topology.
    A booking that names the topology's revision, as the editor's does, is also
    refused with a 409 when the topology has been written since (issue #2427).
+   Once the reservation is stored, `GET /cabling/topologies/{id}/stored/internal`
+   says whether the topology is still there, after any delete under way has
+   ended; a booking whose topology was deleted meanwhile is refused with a 409
+   (issue #2669).
 
 The validator is exposed via two topology endpoints sharing one implementation, and a
 third that judges a reservation's fork:

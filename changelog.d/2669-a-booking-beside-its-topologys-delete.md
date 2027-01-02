@@ -1,0 +1,4 @@
+- Fixed: a reservation booked at the moment its topology is deleted is refused, or the delete is. Both used to succeed, and the reservation then held its devices with no drawing or an empty one. The refusal is a 409 `topology_gone` and says `The topology was deleted after it was read, so nothing was booked`; the attempt stays in the list as `FAILED` and holds nothing (#2669).
+- Changed: a booking through the API that names no `topology_revision` is refused with the same 409 when its topology does not exist. Before, it was made with an empty drawing (#2669).
+- Changed: a scheduled reservation whose topology is gone at its start ends `FAILED` and its owner is notified; it became `ACTIVE` with an empty drawing. While cabling does not answer, a scheduled reservation with a topology stays `PENDING` and starts once it does (#2669).
+- Upgrade: upgrade cabling before reservations. Until cabling has the new route, every booking that names a topology is answered 503 (#2669).

@@ -2493,6 +2493,7 @@ Every route of every service is in the table, with three exceptions: the per-ser
 | `/api/cabling/templates/from-topology/{topology_id}` | POST | yes | yes | yes |
 | `/api/cabling/templates/{id}/instantiate` | POST | yes | yes | yes |
 | `/api/cabling/topologies/{id}/validate/internal` | POST | internal | internal | internal |
+| `/api/cabling/topologies/{id}/stored/internal` | GET | internal | internal | internal |
 | `/api/cabling/connections/internal` | GET | internal | internal | internal |
 | `/api/cabling/connections/internal/by-port` | GET | internal | internal | internal |
 | `/api/cabling/fabric/internal` | GET | internal | internal | internal |
