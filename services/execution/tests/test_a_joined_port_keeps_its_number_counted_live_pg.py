@@ -148,19 +148,23 @@ async def _record_join(stage, sessions) -> None:
     assert row.status == "ACTIVE"
 
 
-async def _pending(stage) -> uuid.UUID:
-    """P1's join is on its way on N1, and the cable to S1 is gone."""
+async def _not_joined(stage, **values) -> None:
+    """The cable to S1 is gone, and P1's row on N1 is not ACTIVE but as `values` say."""
     row_id = await stage.joined(cable=False)
     async with stage.sessions() as s:
         row = await s.get(L2PortAssignment, row_id)
-        row.status, row.last_error = "FAILED", "join started"
+        for name, value in values.items():
+            setattr(row, name, value)
         await s.commit()
-    return row_id
+
+
+SETTLED = {"status": "RELEASED", "intended": "RELEASED"}
+STARTED = {"status": "FAILED", "last_error": "join started"}
 
 
 @pytest.mark.parametrize("when", ["before_the_first_read", "before_the_read_under_the_lock"])
 async def test_a_join_recorded_before_the_read_is_counted(stage, makers, when):
-    await _pending(stage)
+    await _not_joined(stage, **SETTLED)
     if when == "before_the_first_read":
         await _record_join(stage, makers[1])
         number = await stage.assigned(reservation_preferring(N))
@@ -171,8 +175,16 @@ async def test_a_join_recorded_before_the_read_is_counted(stage, makers, when):
 
 
 async def test_a_join_recorded_before_the_release_s_check_keeps_the_vlan(stage, makers):
-    await _pending(stage)
+    await _not_joined(stage, **SETTLED)
     assert not await stage.left_by_a_release()
+    await _record_join(stage, makers[1])
+    assert await stage.left_by_a_release()
+
+
+async def test_a_started_join_keeps_the_vlan_before_and_after_its_record(stage, makers):
+    await _not_joined(stage, **STARTED)
+    assert await stage.left_by_a_release()
+    assert await stage.assigned(reservation_preferring(N)) != N
     await _record_join(stage, makers[1])
     assert await stage.left_by_a_release()
 

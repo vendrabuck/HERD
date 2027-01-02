@@ -82,8 +82,6 @@ services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 146 36 122041ab
 
-services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 104 21 6b776684
-
 services/execution/app/services/nats_consumer.py::_teardown_attempt 145 18 fa71e9dd
 
 services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 177 55 c2343785
