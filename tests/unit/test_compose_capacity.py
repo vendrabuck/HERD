@@ -17,7 +17,7 @@ Two settings that `make prod` used to leave at defaults:
 - Connections outside the pools (issue #2175). The outbox relay's `LISTEN` in
   execution, inventory, and reservations, execution's wiring pass locks, auth's LDAP
   sync lock, and the Postgres health check each open connections that no pool counts:
-  7 with one replica of each service, so 172 in all.
+  8 with one replica of each service, so 173 in all.
 
 What is checked, without a stack or Docker (YAML and Python ASTs only):
 
@@ -174,6 +174,11 @@ OUTSIDE_POOL_SITES = {
         ("app/main.py", "start_outbox_relay", "run_outbox_relay"): ("outbox listener", 1),
         (_CONSUMER, "handle_wiring_changed", "wiring_pass_slot"): ("consumer's pass lock", 1),
         (_CONSUMER, "reconcile_lagging_wiring", "wiring_pass_slot"): ("sweep's pass lock", 1),
+        # A manual retry's, one at a time; the tick's turn shares the sweep's, which follows it.
+        ("app/services/vlan_define_retry.py", "drive_owed_defines", "wiring_pass_slot"): (
+            "manual retry's pass lock",
+            1,
+        ),
         (_CONSUMER, "wiring_pass_slot", "_replica_pass_lock"): (AT_CALLERS, 0),
         (_CONSUMER, "_replica_pass_lock", "dedicated_connection"): (AT_CALLERS, 0),
     },
@@ -741,29 +746,29 @@ def test_health_check_clients_counts_each_check_that_logs_in():
 
 
 def test_documented_sums_count_each_extra_replica():
-    assert documented_sums(11, 5, 10, 7, 200) == [
-        "165 + 7 = 172",
-        "200 - 172 = 28",
-        "15 + 3 = 18",
+    assert documented_sums(11, 5, 10, 8, 200) == [
+        "165 + 8 = 173",
+        "200 - 173 = 27",
+        "15 + 4 = 19",
         "15 + 1 = 16",
-        "172 + 18 = 190",
-        "172 + 16 = 188",
-        "172 + 2 x 15 = 202",
-        "172 + 2 x 16 = 204",
-        "172 + 18 + 16 = 206",
-        "172 + 2 x 18 = 208",
+        "173 + 19 = 192",
+        "173 + 16 = 189",
+        "173 + 2 x 15 = 203",
+        "173 + 2 x 16 = 205",
+        "173 + 19 + 16 = 208",
+        "173 + 2 x 19 = 211",
         "DB_MAX_OVERFLOW=9",
-        "13 x (5 + 9) + 7 + 2 x 3 = 195",
+        "13 x (5 + 9) + 8 + 2 x 4 = 198",
     ]
 
 
 def test_documented_sums_advise_a_lower_overflow_only_below_the_default(monkeypatch):
-    def advice(limit, outside=7):
+    def advice(limit, outside=8):
         sums = documented_sums(11, 5, 10, outside, limit)
         return [s for s in sums if "13 x" in s or "FLOW" in s]
 
-    assert advice(207) == ["DB_MAX_OVERFLOW=9", "13 x (5 + 9) + 7 + 2 x 3 = 195"]
-    assert advice(208) == []
+    assert advice(210) == ["DB_MAX_OVERFLOW=9", "13 x (5 + 9) + 8 + 2 x 4 = 198"]
+    assert advice(211) == []
     # The two extra replicas are of the service that opens the most, whichever it is.
     site = ("app/main.py", "lifespan", "run_outbox_relay")
     monkeypatch.setitem(OUTSIDE_POOL_SITES, "inventory", {site: ("listeners", 5)})
@@ -837,17 +842,17 @@ def test_pool_budget_check_sums_defaults_and_compares_with_max_connections():
     ]
     services["postgres"]["command"] = "postgres -c max_connections=25"
     assert pool_budget(services)[-1] == []
-    # The same pools under two names that open connections outside theirs, 3 and 1,
+    # The same pools under two names that open connections outside theirs, 4 and 1,
     # and a health check of Postgres, 1.
     services["execution"], services["auth"] = services.pop("a"), services.pop("b")
     services["postgres"]["healthcheck"] = {"test": ["CMD", "pg_isready"]}
-    services["postgres"]["command"] = "postgres -c max_connections=29"
+    services["postgres"]["command"] = "postgres -c max_connections=30"
     assert pool_budget(services)[-1] == [
         "2 database services can open 25 connections with the compose defaults, "
-        "and 5 more are opened outside their pools, over max_connections=29"
+        "and 6 more are opened outside their pools, over max_connections=30"
     ]
-    services["postgres"]["command"] = "postgres -c max_connections=30"
-    assert pool_budget(services) == (["execution", "auth"], 25, 5, 30, [])
+    services["postgres"]["command"] = "postgres -c max_connections=31"
+    assert pool_budget(services) == (["execution", "auth"], 25, 6, 31, [])
     services["a"], services["b"] = services.pop("execution"), services.pop("auth")
     services["postgres"]["command"] = ["postgres"]
     (problem,) = pool_budget(services)[-1]

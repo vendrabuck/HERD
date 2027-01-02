@@ -15,6 +15,7 @@ VLANs is left to do so, and one that arrives meanwhile waits and reads what came
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import uuid
 from collections.abc import Iterable
@@ -33,6 +34,11 @@ from app.services.wiring_claim import claim_is_live
 from app.services.wiring_due import STARTED_REASONS, reservation_frozen, retryable_reason
 
 logger = logging.getLogger(__name__)
+
+# One manual retry at a time in a replica holds a pass slot here, which is a database connection
+# outside the pool (docs/OPERATIONS.md, "Scaling and sizing"). The tick's turn comes before the lag
+# sweep and never beside it, so the two share the one counted for the sweep.
+_ONE_MANUAL_TURN = asyncio.Lock()
 
 
 @dataclass(frozen=True)
@@ -265,7 +271,10 @@ async def retry_owed_defines_of(
             told.append(("not_retryable", one))
         else:
             drivable.append(one)
-    busy = await drive_owed_defines(drivable, get_db_session, reader) if drivable else set()
+    busy: set[uuid.UUID] = set()
+    if drivable:
+        async with _ONE_MANUAL_TURN:
+            busy = await drive_owed_defines(drivable, get_db_session, reader)
     told += await outcomes_of(drivable, busy, get_db_session)
     statuses = {"reconnected": "ACTIVE", "released": "RELEASED"}
     return [
