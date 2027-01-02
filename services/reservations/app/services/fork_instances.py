@@ -26,10 +26,10 @@ READ_SECONDS = 3.0
 # whole image: the editor reads it with the device.
 _SHOWN = ("topology_type", "connection_type", "template_name")
 
-# The number of the device set whose instances cabling was told, by reservation. In memory:
-# after a restart each live reservation is told once more, which changes nothing that is
-# drawn already.
-_told: dict[uuid.UUID, int] = {}
+# The number of the device set whose instances cabling was told, and those instances, by
+# reservation. In memory: after a restart each live reservation is told once more, which
+# changes nothing that is drawn already.
+_told: dict[uuid.UUID, tuple[int, frozenset[uuid.UUID]]] = {}
 
 
 @dataclass(frozen=True)
@@ -79,16 +79,19 @@ def _as_named(device_id: uuid.UUID, device: dict) -> dict:
     return {"id": str(device_id), "name": usable_device_name(device.get("name")), **shown}
 
 
-def note_instances_told(reservation_id: uuid.UUID, devices: DeviceSet) -> None:
-    _told[reservation_id] = devices.number
+def note_instances_told(
+    reservation_id: uuid.UUID, devices: DeviceSet, instances: HeldInstances
+) -> None:
+    named = frozenset(uuid.UUID(device["id"]) for device in instances.devices)
+    _told[reservation_id] = (devices.number, named)
 
 
-def instances_drawn(reservation: Reservation) -> bool:
-    """Whether nothing is owed: the reservation booked no instance, or cabling was told of
-    those in its present device set."""
-    if not reservation.dynamic_requests:
-        return True
-    return _told.get(reservation.id) == reservation.device_set_number
+def instances_drawn(reservation: Reservation, seen: Collection[uuid.UUID] | None = None) -> bool:
+    """Whether cabling was told of the instances in the reservation's present device set.
+    Given `seen`, the devices its canvas was just read to draw, they must be among them: a
+    cabling from before it drew them took no notice."""
+    number, named = _told.get(reservation.id, (None, frozenset()))
+    return number == reservation.device_set_number and (seen is None or named <= set(seen))
 
 
 def forget_instances_told(live: Collection[uuid.UUID]) -> None:

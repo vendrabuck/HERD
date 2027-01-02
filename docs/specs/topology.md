@@ -54,6 +54,7 @@ each route.
 | Fork version | An immutable snapshot of a fork canvas at create, save, or prune | cabling | `fork_versions` (`ForkVersion`) |
 | Canvas mark | The number of the newest canvas a fork has stored from one page session (TOPO-ORDER-1): a random session id, the number, and when it was last raised. It names no person | cabling | `fork_canvas_marks` (`ForkCanvasMark`, migration 0018) |
 | Told device set number | The highest number of a reservation's device set that cabling was told (TOPO-ORDER-3), kept by reservation, also before it has a fork | cabling | `fork_device_sets` (`ForkDeviceSet`, migration 0019) |
+| Fork instance | A device one of the reservation's dynamic requests made, as its node stores it, and whether the reservation still holds it (TOPO-INST-1) | cabling | `fork_instances` (`ForkInstance`, migration 0020) |
 | Fork route | One resolved route of the fork's routing intent, keyed by device and route identity | cabling | `fork_l3_routes` (`ForkL3Route`) |
 | Restore marker | `draft_restored_from_id`: the fork version the current draft was restored from, until the next save | cabling | `reservation_fork.draft_restored_from_id` |
 | Port claim | A physical `(device, port)` endpoint held by a fork connection of an `ACTIVE` fork, unless it is an end of a `shared` connection | cabling (derived) | `fork_connections` joined to `reservation_fork` |
@@ -241,18 +242,18 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
 | GET | `/internal/protected-ports?device_id&device_id` | `X-Internal-Token` | execution (protected-port check, ADR 0019; not yet called on main) | `{devices: [{device_id, ports}]}` | TOPO-SHARE-10 |
 | POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `StoredTopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-VAL-16, TOPO-SHAPE-6 |
-| POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-ORDER-3, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5 |
+| POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-ORDER-3, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-INST-1, TOPO-INST-5 |
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
 | POST | `/internal/forks/devices/batch` | `X-Internal-Token` | reservations (utilization report) | `{devices: {reservation_id: [device_id]}}` | TOPO-DEVB-1 |
 | GET | `/internal/forks/{reservation_id}` | `X-Internal-Token` | reservations (fork read), execution (intended wiring), ai-orchestrator (purpose signals) | fork detail | TOPO-FORK-9, TOPO-FORK-25, TOPO-SHAPE-8 |
 | GET | `/internal/forks/{reservation_id}/versions/{version_id}` | `X-Internal-Token` | reservations | one fork version with its canvas | TOPO-FORK-10, TOPO-SHAPE-8 |
-| POST | `/internal/forks/{reservation_id}/versions/{version_id}/restore` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges, draft_restored_from_id}` | TOPO-FORK-12, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-MARKER-1, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-8 |
-| PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8 |
-| POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11 |
+| POST | `/internal/forks/{reservation_id}/versions/{version_id}/restore` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges, draft_restored_from_id}` | TOPO-FORK-12, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-MARKER-1, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-8, TOPO-INST-2, TOPO-INST-3 |
+| PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-INST-2, TOPO-INST-3 |
+| POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-INST-2 |
 | POST | `/internal/forks/{reservation_id}/validate` | `X-Internal-Token` | reservations (device-set PATCH of an `ACTIVE` reservation) | `TopologyValidationResponse` | TOPO-FORK-26 |
 | PUT | `/internal/forks/{reservation_id}/device-set` | `X-Internal-Token` | reservations (an edit of an `ACTIVE` reservation's devices, before it commits) | 204 | TOPO-ORDER-3 |
-| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-5, TOPO-ORDER-3, TOPO-FVER-4, TOPO-SHAPE-8 |
+| POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-5, TOPO-ORDER-3, TOPO-FVER-4, TOPO-SHAPE-8, TOPO-INST-3 |
 | POST | `/internal/forks/{reservation_id}/archive` | `X-Internal-Token` | reservations (terminal transitions, sweep) | `{fork_id, reservation_id, status}` or 204 | TOPO-FSTATE-2 |
 
 ## 8. Features
@@ -1224,7 +1225,7 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   Enforced in: `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_update_fork_canvas_stores_draft_without_reconcile_or_version`, `test_update_fork_canvas_reports_invalid_without_gating`, `test_update_fork_canvas_404_when_absent`)
 - **TOPO-FORK-12.** Restore copies the version's stripped canvas onto the draft
-  unchanged, touches no fork connection or route, and answers the edge pass's verdict;
+  unchanged, its instances aside (TOPO-INST-2), touches no fork connection or route, and answers the edge pass's verdict;
   the next save wires it. \
   Enforced in: `services/cabling/app/routes/forks.py` (`restore_fork_version_internal`) \
   Pinned by: `services/cabling/tests/test_fork_versions.py` (`test_restore_replaces_draft_canvas_byte_for_byte`, `test_restore_does_not_touch_fork_connections`, `test_restore_404_for_a_foreign_version`); `services/cabling/tests/test_route_handlers_direct.py` (`test_restore_fork_version_handler_sets_marker_and_reports_validation`)
@@ -1402,13 +1403,52 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
     once it is told. A write that fails leaves the number as it was. A save and a prune that
     try again after a version race take it again, and a save and a create take it before the
     port locks of TOPO-CLAIM-2.
-  - A create that finds the fork made already answers it whatever its number: it writes
-    nothing. A draft and a restore carry no number: neither wires anything.
+  - A create that finds the fork made already and names no instance answers it whatever its
+    number: it writes nothing. One that names some is compared (TOPO-INST-1). A draft and a restore carry no number: neither wires anything.
   - A write that carries none is compared with nothing, as from a reservations service from
     before this rule. A number is a whole number from 0 to 2,147,483,647; anything else is
     422, and so is a `PUT .../device-set` with none. \
   Enforced in: `services/cabling/app/services/fork_device_set.py` (`take_device_set`); `services/cabling/app/models/fork.py` (`ForkDeviceSet`); `services/cabling/app/schemas/fork.py` (`NamesDeviceSet`, `DeviceSetTold`); `services/cabling/app/services/fork_save_service.py` (`assert_endpoints_are_members_of_the_newest_set`, `save_fork`, `prune_fork_devices`); `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/app/routes/forks.py` (`save_fork_internal`, `tell_device_set_internal`); `services/common/herd_common/fork_device_set.py` (`FORK_DEVICE_SET_CHANGED_ERROR`, `MAX_DEVICE_SET_NUMBER`); `services/cabling/migrations/versions/0019_fork_device_sets.py` (`upgrade`) \
-  Pinned by: `services/cabling/tests/test_fork_device_set.py` (`test_the_highest_number_is_kept`, `test_a_lower_number_is_refused_and_the_highest_named`, `test_the_numbers_come_in_any_order_and_the_highest_stays`, `test_a_number_belongs_to_the_transaction_that_took_it`, `test_an_edit_tells_the_number_with_or_without_a_fork`, `test_an_edits_call_needs_the_token`, `test_an_edits_call_that_names_no_number_is_refused`, `test_a_save_for_an_older_device_set_stores_nothing`, `test_a_save_for_the_newest_device_set_or_that_names_none_is_stored`, `test_a_save_that_fails_leaves_the_number_as_it_was`, `test_the_first_fork_is_judged_by_a_number_told_before_there_was_one`, `test_a_create_that_chooses_its_paths_again_takes_the_number_again`, `test_a_number_is_judged_before_the_devices_and_both_before_the_write`, `test_a_create_asked_for_again_answers_the_fork_there_is`, `test_every_body_that_is_judged_by_the_device_set_carries_its_number`, `test_a_number_no_column_holds_is_refused`); `services/cabling/tests/test_fork_device_set_live_pg.py` (`test_a_write_waits_for_a_higher_number_and_is_refused_once_it_is_told`, `test_a_write_that_waited_for_a_number_given_up_is_carried_out`, `test_a_higher_number_waits_for_a_write_under_way`, `test_a_write_that_lost_its_version_number_takes_the_number_again`, `test_a_save_and_a_create_take_the_number_before_the_ports`, `test_of_twenty_numbers_at_once_the_highest_stays`); `services/cabling/tests/test_fork_prune.py` (`test_a_prune_for_an_older_device_set_changes_nothing`, `test_a_prune_for_the_newest_device_set_is_carried_out_each_time_it_comes`, `test_a_prune_that_finds_nothing_leaves_its_number`, `test_a_prune_that_carries_no_number_is_carried_out`); `services/cabling/tests/test_migration_chain.py` (`test_head_is_0019_fork_device_sets`)
+  Pinned by: `services/cabling/tests/test_fork_device_set.py` (`test_the_highest_number_is_kept`, `test_a_lower_number_is_refused_and_the_highest_named`, `test_the_numbers_come_in_any_order_and_the_highest_stays`, `test_a_number_belongs_to_the_transaction_that_took_it`, `test_an_edit_tells_the_number_with_or_without_a_fork`, `test_an_edits_call_needs_the_token`, `test_an_edits_call_that_names_no_number_is_refused`, `test_a_save_for_an_older_device_set_stores_nothing`, `test_a_save_for_the_newest_device_set_or_that_names_none_is_stored`, `test_a_save_that_fails_leaves_the_number_as_it_was`, `test_the_first_fork_is_judged_by_a_number_told_before_there_was_one`, `test_a_create_that_chooses_its_paths_again_takes_the_number_again`, `test_a_number_is_judged_before_the_devices_and_both_before_the_write`, `test_a_create_asked_for_again_answers_the_fork_there_is`, `test_every_body_that_is_judged_by_the_device_set_carries_its_number`, `test_a_number_no_column_holds_is_refused`); `services/cabling/tests/test_fork_device_set_live_pg.py` (`test_a_write_waits_for_a_higher_number_and_is_refused_once_it_is_told`, `test_a_write_that_waited_for_a_number_given_up_is_carried_out`, `test_a_higher_number_waits_for_a_write_under_way`, `test_a_write_that_lost_its_version_number_takes_the_number_again`, `test_a_save_and_a_create_take_the_number_before_the_ports`, `test_of_twenty_numbers_at_once_the_highest_stays`); `services/cabling/tests/test_fork_prune.py` (`test_a_prune_for_an_older_device_set_changes_nothing`, `test_a_prune_for_the_newest_device_set_is_carried_out_each_time_it_comes`, `test_a_prune_that_finds_nothing_leaves_its_number`, `test_a_prune_that_carries_no_number_is_carried_out`); `services/cabling/tests/test_migration_chain.py` (`test_head_is_0020_fork_instances`)
+- **TOPO-INST-1.** A reservation's instances, the devices its dynamic requests made (ADR 0004),
+  are drawn in its fork, each exactly once, since no topology draws them (issue #2652). A
+  fork create names them in `instances`, each with its name, types, and template name.
+  - A new fork draws those among `member_device_ids` in its draft and in version 1, in a
+    canvas of their own when there is no topology.
+  - A create of a fork that exists draws those its draft lacks. What is there stays as it is:
+    nodes, places, lines, and every version. It is judged by its `device_set_number`
+    (TOPO-ORDER-3), and it changes no archived fork. A draft without the shape is left as it
+    is, and the version the fork read answers in its place (TOPO-SHAPE-8) is answered with
+    them.
+  - Cabling keeps which devices are instances in `fork_instances`, so a repeated create, two at
+    one moment, and a restart draw none twice.
+  - A device that is not an instance is never drawn by this rule, and the parent topology is
+    never written. A create that names none stores what it stored before this rule.
+  - The node stores the device's name, which the as-built record shows once the device is
+    deleted. \
+  Enforced in: `services/cabling/app/services/fork_instances.py` (`canvas_with_instances`, `keep_instances`, `draw_in_existing_fork`); `services/cabling/app/services/fork_service.py` (`create_fork`, `_make_fork`); `services/cabling/app/models/fork.py` (`ForkInstance`); `services/cabling/app/schemas/fork.py` (`InstanceDevice`, `ForkCreate`); `services/cabling/app/routes/forks.py` (`_answered_draft`); `services/cabling/migrations/versions/0020_fork_instances.py` (`upgrade`) \
+  Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_a_new_fork_draws_each_instance_once_and_its_first_version_too`, `test_the_parent_topology_is_never_written`, `test_a_physical_device_nobody_drew_is_not_drawn`, `test_an_instance_the_reservation_does_not_hold_is_not_drawn`, `test_a_reservation_with_no_instance_gets_the_fork_it_always_got`, `test_an_existing_fork_gets_them_and_keeps_what_the_person_left`, `test_an_existing_fork_with_no_canvas_gets_them`, `test_an_instance_the_person_placed_stays_where_it_is`, `test_an_archived_fork_is_left_as_it_is`, `test_a_create_for_an_older_device_set_draws_nothing`, `test_a_draft_that_cannot_be_read_is_left_and_the_answer_draws_them`, `test_a_fork_with_no_canvas_that_can_be_read_still_says_so`); `services/cabling/tests/test_fork_instances_live_pg.py` (`test_two_creates_at_once_draw_each_instance_once`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_each_instance_is_drawn_once_and_no_save_loses_one`, `test_a_fork_from_before_is_completed_at_its_next_read`, `test_an_ended_reservation_still_names_its_instances`)
+- **TOPO-INST-2.** Every canvas a fork stores draws every instance the reservation holds. A
+  draft, a restored version, and a save that lack one are stored with it, whoever sent them,
+  and the answer does not say so. A second node of one instance goes and its lines go to the
+  first. A node of an instance sent with no name gets the device's. This is done under the
+  fork's row lock, so an instance drawn while a canvas is on its way stays drawn. A save draws
+  those among its `member_device_ids`. No version that is stored changes. \
+  Enforced in: `services/cabling/app/services/fork_instances.py` (`draw_instances`, `canvas_with_instances`); `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`, `restore_fork_version_internal`); `services/cabling/app/services/fork_save_service.py` (`save_fork`) \
+  Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_a_canvas_is_stored_with_every_instance`, `test_a_restored_version_without_them_is_stored_with_them`, `test_a_restored_version_of_no_canvas_is_stored_with_them`, `test_a_second_node_of_an_instance_goes_and_its_lines_go_to_the_first`, `test_a_second_node_of_any_other_device_stays`, `test_a_node_sent_without_a_name_gets_the_devices`); `services/cabling/tests/test_fork_instances_live_pg.py` (`test_a_canvas_without_them_never_undoes_the_drawing`)
+- **TOPO-INST-3.** An instance the reservation gave up (Edit Resources, RES-FORK-16) leaves the
+  draft with the prune, and no draft or restore brings it back: a canvas that still draws it is
+  stored without it and its lines. A save that names it is refused like any device outside the
+  set (TOPO-FORK-13). \
+  Enforced in: `services/cabling/app/services/fork_instances.py` (`release_instances`, `canvas_with_instances`); `services/cabling/app/services/fork_save_service.py` (`prune_fork_devices`) \
+  Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_an_instance_given_up_goes_and_no_older_canvas_brings_it_back`, `test_an_instance_that_was_given_up_goes_with_its_lines`, `test_a_save_for_the_set_without_it_does_not_draw_it_before_the_prune`, `test_an_instance_that_joins_again_is_drawn_again`); `services/cabling/tests/test_fork_instances_live_pg.py` (`test_a_canvas_that_still_has_it_never_undoes_the_prune`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_an_instance_given_up_with_edit_resources_goes_and_stays_gone`)
+- **TOPO-INST-5.** The nodes cabling adds stand right of everything drawn, its top as theirs,
+  in rows of five in the order of their names. A column is as wide as the longest of the names
+  needs, by an estimate of the font, so none lies on another or on the drawing, for all fifty a
+  booking can make. Nothing that is there moves. A node more than 1,000,000,000 out takes no
+  part in it. \
+  Enforced in: `services/cabling/app/services/fork_instances.py` (`_nodes_beside`, `_corner_beside`, `_width_for`) \
+  Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_no_instance_lies_on_another_or_on_the_drawing`, `test_the_instances_stand_in_rows_of_five_in_the_order_of_their_names`, `test_a_node_too_far_out_to_be_seen_takes_no_instance_with_it`, `test_a_place_the_editor_cannot_read_is_the_origin`, `test_a_node_id_that_is_taken_is_not_used_again`)
 - **TOPO-CLAIM-1.** A wire to build whose `(device, port)` endpoint is already in a wire
   of another `ACTIVE` fork refuses the save or create with 409
   `{message, conflicts: [{reservation_id, device_id, port}]}`, conflicts sorted;
@@ -3613,7 +3653,7 @@ reservation's fork opens read-only.
     such a device is taken off.
 
   Every other booked device stays, and no request leaves it out and no message names it as
-  taken off: a dynamic instance (ADR 0004), a device added with Edit Resources, by its owner or an admin,
+  taken off: a dynamic instance (TOPO-INST-4), a device added with Edit Resources, by its owner or an admin,
   one the topology stopped drawing before activation, one removed and added again since the
   draft's version, which that version still draws when the removal released no wire
   (TOPO-FVER-4), and one that only a version newer than the draft's own draws, since an
@@ -3646,7 +3686,32 @@ reservation's fork opens read-only.
   (TOPO-UIFORK-2). A change made elsewhere between that read and the PATCH is not
   seen: the PATCH names no version of the set. \
   Enforced in: `frontend/src/hooks/useCanvasDevicesHeld.ts` (`useCanvasDevicesHeld`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleDraftReplaced`); `frontend/src/hooks/useLiveEditCommit.tsx` (`devicesTakenOff`, `addDevices`, `removeDevices`); `frontend/src/hooks/useForkVersionPreview.ts` (`onDraftReplaced`); `frontend/src/api/reservations.ts` (`readReservationDeviceIds`, `readReservationAgain`); `frontend/src/lib/deviceSetAfterSave.ts` (`COMMITTED_CANVAS_UNREAD_TEXT`, `RESERVATION_UNREAD_COMMIT_TEXT`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorCommitDeviceSet.test.tsx` (`%s, which the canvas does not hold (issue #2320)`, `a device the person took off the canvas leaves the reservation (issue #2320)`, `a device the person did not take off stays (issue #2320)`, `a Commit that would leave no device is refused before anything is sent`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_joined_after_the_version_that_draws_it`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_the_canvas_does_not_draw_stays_through_a_commit`); `tests/e2e/test_live_edit_removal_playwright.py` (`test_a_booked_device_the_canvas_never_drew_stays_through_a_commit`); `tests/e2e/test_live_edit_older_canvas_playwright.py` (`test_an_instance_committed_in_another_tab_stays_when_an_older_canvas_is_committed`)
+  Pinned by: `frontend/src/test/pages/TopologyEditorCommitDeviceSet.test.tsx` (`%s, which the canvas does not hold (issue #2320)`, `a device the person took off the canvas leaves the reservation (issue #2320)`, `a device the person did not take off stays (issue #2320)`, `a Commit that would leave no device is refused before anything is sent`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_joined_after_the_version_that_draws_it`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn`); `tests/e2e/test_live_edit_removal_playwright.py` (`test_a_booked_device_the_canvas_never_drew_stays_through_a_commit`); `tests/e2e/test_live_edit_older_canvas_playwright.py` (`test_an_instance_committed_in_another_tab_stays_when_an_older_canvas_is_committed`)
+- **TOPO-INST-4.** In live edit no Commit takes a dynamic instance off the reservation, since
+  that destroys the machine; only Edit Resources does (issue #2652).
+  - Delete leaves the node of an instance the reservation holds where it is, with the lines only
+    it would have taken, and takes the rest of the selection. The toast reads `<name> stays on
+    the canvas: this reservation made it, and only Edit Resources on the reservation gives it
+    up.`, or for several `<n> dynamic instances stay on the canvas: this reservation made them,
+    and only Edit Resources on the reservation gives them up.` The editor has no cut.
+  - Clear canvas leaves them too, and its question says how many stay.
+  - Whatever became of its node, the judge of TOPO-UIFORK-17 never answers an instance. For a
+    reservation that booked any, it reads the devices it would take off from inventory and
+    takes off none that is an instance there or that a canvas of this page drew as one. When
+    that read fails nothing is sent, and the page says `Could not read the devices you took off
+    the canvas, so nothing was committed. Commit again to retry.`
+  - After a restore the page shows the draft as it was stored, with the instances the version
+    lacks (TOPO-INST-2), or the version when the draft cannot be read back.
+  - The reservations service cannot tell a Commit's device change from that of Edit Resources,
+    whose request has the same form, so it refuses neither (section 13). \
+  Enforced in: `frontend/src/hooks/useCanvasDevicesHeld.ts` (`useCanvasDevicesHeld`); `frontend/src/hooks/useLiveEditCommit.tsx` (`devicesTakenOff`); `frontend/src/pages/TopologyEditorPage.tsx` (`staysOnCanvas`, `handleBeforeDelete`); `frontend/src/lib/instances.ts` (`withoutStaying`, `instancesStayText`, `clearCanvasText`); `frontend/src/lib/canvasNodes.ts` (`isInstanceDevice`, `isInstanceNode`); `frontend/src/hooks/useForkVersionPreview.ts` (`readRestoredDraft`); `frontend/src/lib/deviceSetAfterSave.ts` (`DEVICES_UNREAD_COMMIT_TEXT`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorInstances.test.tsx` (`leaves an instance where it is and says why, and a Commit takes nothing off`, `takes the physical devices of a selection and leaves its instances`, `Clear canvas leaves the instances, says so, and a Commit takes off the physical devices alone`, `after a restored version without them, which comes back on screen with them`, `after a restored version without them, when the draft cannot be read back`, `with a draft from an earlier visit without one the last version draws`, `sends nothing when inventory cannot be read, and the next Commit carries it out`, `a reservation that booked no instance asks inventory nothing more when a device leaves`); `frontend/src/test/lib/instances.test.ts` (`keeps the node that stays and the lines only it would have taken`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn`); `tests/e2e/test_reservation_instances_playwright.py` (`test_two_booked_instances_are_in_the_running_topology_and_stay_booked`)
+- **TOPO-INST-6.** An instance has no ports, and the editor offers no line to one: its node reads
+  `No ports`, shows no connection point, and none can be dragged from it. Connect selected with
+  an instance is refused with `Dynamic instances have no ports, so no line can be drawn to one`.
+  A line a canvas stored through the API holds is still drawn. \
+  Enforced in: `frontend/src/components/topology-editor/nodes/DeviceNode.tsx` (`KnownDeviceNode`); `frontend/src/lib/canvasConnect.ts` (`connectionRefusal`) \
+  Pinned by: `frontend/src/test/components/DeviceNode.test.tsx` (`a device whose connection type is %s: a line starts on it is %s`); `frontend/src/test/lib/instances.test.ts` (`is refused, to and from %s`, `is not offered by Connect selected, which says why`); `tests/e2e/test_reservation_instances_playwright.py` (`test_two_booked_instances_are_in_the_running_topology_and_stay_booked`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends
   while it is open, with no listing, so every device is named only as the viewer may
@@ -4384,6 +4449,15 @@ TOPO-BULK-4.
 
 ### Limits by decision
 
+- The server does not refuse a device change that leaves a live instance out: Edit Resources
+  gives one up with the same request a Commit sends, a PATCH of `device_ids`, and only a new
+  field in it could tell the two apart. What keeps a Commit from it is the editor
+  (TOPO-INST-4), and that every canvas a fork stores and answers draws the instances
+  (TOPO-INST-2). A caller of the API that leaves one out destroys it, as before.
+- A reservation whose fork cabling refuses (`reservations.md` RES-FORK-2) has no canvas, so its
+  instances are drawn once the refusal clears.
+- A line between two instances does nothing and the editor draws none (TOPO-INST-6); what one
+  should do is issue #2653.
 - A topology PUT stores `data.device.name` and the other display fields as sent, and a
   save that differs from the stored canvas only in them appends no version
   (TOPO-STRIP-4). The JSON and CSV exports write the stored name of a device that was

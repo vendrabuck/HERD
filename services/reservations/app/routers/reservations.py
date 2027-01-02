@@ -119,6 +119,7 @@ from app.services.reservation_service import (
     create_reservation,
     declare_long_running,
     device_holds,
+    fork_canvas_device_ids,
     get_reservation,
     get_reservation_owned_or_admin,
     judge_fork_canvas_devices_for_owner,
@@ -1620,17 +1621,25 @@ async def get_reservation_fork(
     return _relay_cabling_fork_response(resp)
 
 
+def _devices_drawn(read: httpx.Response) -> list[uuid.UUID]:
+    """The devices the canvas of a fork read draws; none for an answer that is no fork,
+    which the relay refuses."""
+    try:
+        return fork_canvas_device_ids(read_json_body(read, expect=dict).get("canvas_data"))
+    except UpstreamBodyUnusable:
+        return []
+
+
 async def _instances_now_drawn(
     db: AsyncSession, reservation: Reservation, read: httpx.Response
 ) -> bool:
     """Have the instances of a live reservation drawn in the fork `read` answered, when
     cabling was not told of them yet: a fork made before they were drawn (RES-FORK-29).
     False when nothing was owed or it could not be done, and `read` is the answer then."""
-    if (
-        read.status_code >= 400
-        or reservation.status != ReservationStatus.ACTIVE
-        or instances_drawn(reservation)
-    ):
+    live = reservation.status == ReservationStatus.ACTIVE
+    if read.status_code >= 400 or not live or not reservation.dynamic_requests:
+        return False
+    if instances_drawn(reservation, _devices_drawn(read)):
         return False
     asked = (reservation.id, reservation.topology_id, str(reservation.user_id))
     await _end_read_transaction(db)

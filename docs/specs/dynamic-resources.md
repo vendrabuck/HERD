@@ -1075,6 +1075,12 @@ Admins author dynamic templates in the template editor.
   added. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`isValidConnection`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`refuses a connection to a placeholder with a toast and creates no edge`)
+- **DYN-UI-22.** Once the reservation is `ACTIVE` its instances are in its topology, each a
+  node with its name, also when it was booked with no topology. What draws and keeps them is
+  `topology.md` (TOPO-INST-1 to TOPO-INST-6), and how the dialog opens it is `reservations.md`
+  (RES-FORK-19). A Commit there never destroys one (TOPO-INST-4). \
+  Enforced in: `services/cabling/app/services/fork_instances.py` (`canvas_with_instances`); `frontend/src/lib/reservationStatus.ts` (`canEditForkAs`) \
+  Pinned by: `tests/e2e/test_reservation_instances_playwright.py` (`test_two_booked_instances_are_in_the_running_topology_and_stay_booked`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_each_instance_is_drawn_once_and_no_save_loses_one`)
 - **DYN-UI-13.** Saving the parent topology leaves placeholder nodes out of
   `canvas_data` and keeps them on the open canvas; the success toast then reads
   "Topology saved. Dynamic placeholders are not saved; reserve to keep them". By

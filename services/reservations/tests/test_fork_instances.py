@@ -127,7 +127,9 @@ class Network:
         self.reads += 1
         if id not in self.forks:
             return httpx.Response(404, json={"detail": "Fork not found"})
-        return httpx.Response(200, json={"drawn": sorted(self.forks[id])})
+        drawn = sorted(self.forks[id])
+        nodes = [{"id": d, "data": {"device": {"id": d}}} for d in drawn]
+        return httpx.Response(200, json={"drawn": drawn, "canvas_data": {"nodes": nodes}})
 
     def _listing(self, request):
         forks = [{"reservation_id": rid, "latest_fork_version": 1} for rid in self.forks]
@@ -231,7 +233,7 @@ async def test_whichever_step_makes_the_fork_names_every_instance_once(
     # A repeated callback, a read, and a sweep send nothing again.
     sent = len(network.creates)
     await _made(client, rid, vms)
-    assert (await client.get(f"/{rid}/fork")).json() == {"drawn": _ids(vms)}
+    assert (await client.get(f"/{rid}/fork")).json()["drawn"] == _ids(vms)
     await _sweep()
     assert len(network.creates) == sent
 
@@ -271,7 +273,7 @@ async def test_a_fork_from_before_is_completed_once(client, network, topology, s
     network.forks[str(rid)] = set()
     for _ in range(3):
         if step == "a read":
-            assert (await client.get(f"/{rid}/fork")).json() == {"drawn": _ids(vms)}
+            assert (await client.get(f"/{rid}/fork")).json()["drawn"] == _ids(vms)
         else:
             await _sweep()
     assert (network.drawn(rid), len(network.creates)) == (_ids(vms), 1)
@@ -332,10 +334,23 @@ async def test_a_read_is_answered_when_the_drawing_fails(client, network):
     network.forks[str(rid)] = set()
     network.cabling_says = httpx.Response(500, json={})
     answer = await client.get(f"/{rid}/fork")
-    assert (answer.status_code, answer.json()) == (200, {"drawn": []})
+    assert (answer.status_code, answer.json()["drawn"]) == (200, [])
     await _sweep()
     network.cabling_says = None
     assert (await client.get(f"/{rid}/fork")).json()["drawn"] != []
+
+
+async def test_a_canvas_that_lacks_what_was_told_is_told_again(client, network):
+    """Cabling was from before it drew them when it was told, and is not any more."""
+    vms = [network.device(instance=True) for _ in range(2)]
+    rid = await _book(devices=vms, requests=2)
+    await _sweep()
+    network.forks[str(rid)] = {str(vms[0])}
+    await _sweep()
+    assert len(network.creates) == 1
+    for _ in range(3):
+        assert (await client.get(f"/{rid}/fork")).json()["drawn"] == _ids(vms)
+    assert len(network.creates) == 2
 
 
 async def test_an_edit_of_the_devices_is_told_once_more(client, network):
@@ -367,7 +382,7 @@ async def test_a_reservation_that_is_not_live_gets_nothing(client, network, stat
     assert (await client.get(f"/{rid}/fork")).status_code == 404
     assert network.creates == []
     network.forks[str(rid)] = set()
-    assert (await client.get(f"/{rid}/fork")).json() == {"drawn": []}
+    assert (await client.get(f"/{rid}/fork")).json()["drawn"] == []
     await _sweep()
     assert network.creates == []
 

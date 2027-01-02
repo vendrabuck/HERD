@@ -2376,12 +2376,12 @@ fork reconcile and pending-prune reconcile on the expiration loop.
 
 **Rules.**
 
-- **RES-FORK-1.** On every transition into `ACTIVE`, a reservation with a parent
-  topology asks cabling to create its fork with its own device set as
-  `member_device_ids`, three attempts; a reservation with no topology gets no fork until
-  first read. \
-  Enforced in: `services/reservations/app/services/reservation_service.py` (`_create_reservation_fork_best_effort`, `_create_reservation_fork`) \
-  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_fork_posts_to_cabling`, `test_create_reservation_fork_skips_when_no_topology`); `services/reservations/tests/test_expiration.py` (`test_activation_threads_booking_user_into_fork`)
+- **RES-FORK-1.** On every transition into `ACTIVE`, a reservation with a parent topology, or
+  one whose dynamic requests made instances, asks cabling to create its fork with its own
+  device set as `member_device_ids`, three attempts. The fork draws the instances
+  (RES-FORK-29). A reservation with neither gets no fork until first read. \
+  Enforced in: `services/reservations/app/services/reservation_service.py` (`_make_fork_of_started_booking`, `_create_reservation_fork_best_effort`, `_create_reservation_fork`) \
+  Pinned by: `services/reservations/tests/test_reservation_service_unit.py` (`test_create_reservation_fork_posts_to_cabling`, `test_no_fork_is_created_at_activation_with_no_topology_and_no_instance`); `services/reservations/tests/test_expiration.py` (`test_activation_threads_booking_user_into_fork`); `services/reservations/tests/test_fork_instances.py` (`test_whichever_step_makes_the_fork_names_every_instance_once`, `test_a_reservation_with_no_dynamic_request_is_asked_about_as_ever`, `test_one_instance_that_fails_fails_the_reservation_and_nothing_is_drawn`, `test_a_callback_after_the_end_makes_no_fork`)
 - **RES-FORK-2.** A cabling 409 or 422 on fork create is not retried within that call, a
   refused device set number aside (RES-FORK-28).
   It is logged `reservation_fork_membership_refused` with cabling's status code, the
@@ -2505,7 +2505,7 @@ fork reconcile and pending-prune reconcile on the expiration loop.
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_heal_wiring_staging`) \
   Pinned by: `services/reservations/tests/test_wiring_changed_staging.py` (`test_heal_stages_when_cabling_exceeds_missing_ledger`, `test_no_heal_when_in_sync`, `test_terminal_reservation_is_not_healed`)
 - **RES-FORK-14.** Each tick asks cabling to create the fork for `ACTIVE` reservations
-  with a topology that cabling has no fork for, giving up on a reservation after 5 of
+  with a topology or with dynamic requests that cabling has no fork for, giving up on a reservation after 5 of
   its creates failed until the process restarts. A refusal (RES-FORK-2) is not a failed
   create: a port claim is asked again at its next turn, and a final refusal is not asked
   again. A tick asks at most 5 reservations (`_FORK_BACKSTOP_BATCH`), each with one try
@@ -2679,8 +2679,28 @@ fork reconcile and pending-prune reconcile on the expiration loop.
     reservation's devices answers 503 `Cabling device set returned 404`, or, from a cabling
     that has no fork validation either (RES-PATCH-8), `Cabling validation returned 404` when
     the reservation has a topology. \
-  Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/app/services/fork_device_set.py` (`for_device_set`, `device_set_to_send`, `told_number`, `DeviceSet`, `DeviceSetKeptChanging`, `DEVICE_SET_TRIES`); `services/reservations/app/routers/reservations.py` (`_forward_fork_save`); `services/reservations/app/services/reservation_service.py` (`_create_reservation_fork`, `_lazy_create_reservation_fork`, `_prune_removed_devices_from_fork`); `services/common/herd_common/fork_device_set.py` (`FORK_DEVICE_SET_CHANGED_ERROR`); `services/reservations/migrations/versions/0027_device_set_number.py` (`upgrade`) \
+  Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/app/services/fork_device_set.py` (`for_device_set`, `device_set_to_send`, `told_number`, `DeviceSet`, `DeviceSetKeptChanging`, `DEVICE_SET_TRIES`); `services/reservations/app/routers/reservations.py` (`_forward_fork_save`); `services/reservations/app/services/reservation_service.py` (`_create_reservation_fork`, `_lazy_create_reservation_fork`, `_send_fork_create`, `_prune_removed_devices_from_fork`); `services/common/herd_common/fork_device_set.py` (`FORK_DEVICE_SET_CHANGED_ERROR`); `services/reservations/migrations/versions/0027_device_set_number.py` (`upgrade`) \
   Pinned by: `services/reservations/tests/test_fork_device_set.py` (`test_a_change_of_the_set_raises_its_number`, `test_devices_that_join_raise_the_number_once`, `test_only_the_two_writers_of_the_set_write_a_membership`, `test_the_set_is_read_with_its_number_and_status`, `test_a_number_goes_past_one_cabling_was_told_and_it_lacks`, `test_there_is_no_set_to_send_for_no_reservation`, `test_a_request_reads_through_its_own_session_and_ends_its_transaction`, `test_only_a_refusal_of_the_number_names_one`, `test_a_refused_call_is_sent_again_for_the_set_there_is_now`, `test_a_call_refused_each_time_is_given_up_and_no_answer_is_made_of_it`, `test_any_other_answer_ends_it`, `test_a_save_carries_the_set_and_its_number_and_is_sent_again_when_refused`, `test_a_save_outrun_each_time_answers_503_and_that_nothing_was_stored`, `test_a_save_is_not_sent_again_for_a_reservation_that_ended_meanwhile`, `test_every_try_of_a_save_falls_under_its_one_time_limit`, `test_a_create_refused_for_its_number_is_never_final`, `test_each_try_of_a_create_reads_the_set_anew`); `services/reservations/tests/test_fork_device_set_live_pg.py` (`test_a_save_under_way_during_an_edit_is_judged_by_the_devices_after_it`, `test_a_save_under_way_during_an_edit_is_stored_when_the_devices_after_it_allow_it`, `test_a_create_under_way_during_an_edit_is_sent_again_for_the_devices_after_it`, `test_a_save_that_draws_a_device_an_edit_added_meanwhile_is_judged_by_the_devices_after_it`, `test_a_create_whose_topology_draws_a_device_an_edit_added_meanwhile_makes_the_fork`); `services/reservations/tests/test_device_set_number_migration.py` (`test_every_row_there_is_and_every_row_of_the_release_before_reads_0`, `test_downgrade_drops_the_column_and_an_upgrade_after_it_starts_at_0`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_reservations_chain_is_linear_and_ends_with_0025_to_0030`)
+- **RES-FORK-29.** Cabling is told which devices of a live reservation are instances, and draws
+  them in its fork (TOPO-INST-1), whichever step makes the fork and also when it exists (issue
+  #2652).
+  - Every fork create of a reservation with dynamic requests reads its devices from inventory
+    for this service, and names those with a `request_id` in `instances`. A reservation with none
+    is asked nothing, and its create carries no such field. A reservation that is not `ACTIVE`
+    names none.
+  - The reads take at most 3 seconds (`READ_SECONDS`), so that wiring does not wait for them. A
+    device that could not be read may be an instance: the fork is made without it, and the
+    instances are owed.
+  - What is owed is told by the next read of the fork, before it is answered, and by the sweep: at
+    most 5 reservations a tick, by id, going on where the tick before stopped. A failed try
+    answers the read with the fork as it is. A read whose canvas lacks an instance that was told
+    tells it again, as after a cabling from before this rule.
+  - What was told lives in process memory, by the device set's number. So each live reservation is
+    told once after a restart and once after an edit of its devices. A fork from before this rule
+    thus gets its instances at its first read after the upgrade, or within n / 5 ticks, for n live
+    reservations with instances. \
+  Enforced in: `services/reservations/app/services/fork_instances.py` (`held_instances`, `instances_drawn`, `note_instances_told`, `READ_SECONDS`); `services/reservations/app/services/reservation_service.py` (`_send_fork_create`, `_fork_create_body`, `_lazy_create_reservation_fork`); `services/reservations/app/routers/reservations.py` (`_instances_now_drawn`); `services/reservations/app/tasks/expiration.py` (`_draw_missing_instances`, `_INSTANCE_DRAW_BATCH`) \
+  Pinned by: `services/reservations/tests/test_fork_instances.py` (`test_whichever_step_makes_the_fork_names_every_instance_once`, `test_a_fork_from_before_is_completed_once`, `test_the_sweep_reaches_every_fork_from_before`, `test_a_fork_that_keeps_failing_holds_no_other_back`, `test_a_fork_cabling_refused_for_good_is_not_asked_for_again`, `test_a_read_is_answered_when_the_drawing_fails`, `test_an_edit_of_the_devices_is_told_once_more`, `test_a_canvas_that_lacks_what_was_told_is_told_again`, `test_a_reservation_that_is_not_live_gets_nothing`, `test_a_set_read_as_not_live_names_no_instance`, `test_an_unread_device_is_asked_for_again_and_one_that_is_gone_is_not`, `test_a_fork_does_not_wait_for_an_inventory_that_hangs`, `test_what_is_kept_goes_with_the_reservation`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_a_fork_from_before_is_completed_at_its_next_read`)
 - **RES-FORK-20.** The pending prune marker is SQL NULL exactly when nothing is pending,
   held by three parts. Every writer stores SQL NULL or a non-empty list, whichever path
   empties the marker (a full clear, a partial clear followed by a full one, a terminal or
@@ -2715,9 +2735,11 @@ fork reconcile and pending-prune reconcile on the expiration loop.
 - **RES-FORK-19.** The detail modal offers Edit topology (an `ACTIVE` reservation) and
   View as-built (an ended one) to the owner and to an admin or superadmin whoever owns
   the reservation, as the API serves them (RES-FORK-4, issue #2164), and only when the
-  reservation has a `topology_id`; a regular user who does not own it sees neither. \
-  Enforced in: `frontend/src/lib/reservationStatus.ts` (`canEditForkAs`, `canViewAsBuiltAs`, `actsOnReservationAs`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`canEditFork`, `canViewAsBuilt`) \
-  Pinned by: `frontend/src/test/components/ReservationDetailModalEditTopology.test.tsx` (`shows Edit topology for the owner of an ACTIVE reservation with a topology_id`, `hides both affordances for a non-owner even with a topology_id`, `hides both affordances when topology_id is null`, `%s on a %s reservation of a regular user`, `an %s's Edit topology on another user's reservation opens the same fork view`); `frontend/src/test/lib/reservationStatus.test.ts` (`the edit helpers by caller and status (issue #2164)`)
+  reservation has a `topology_id` or dynamic requests; a regular user who does not own it sees
+  neither. With no topology the editor opens at `/topology/reservation?reservationId=<id>` and
+  reads none. A reservation with neither has a fork from its first read and no button to it. \
+  Enforced in: `frontend/src/lib/reservationStatus.ts` (`canEditForkAs`, `canViewAsBuiltAs`, `forkDrawsSomething`, `forkEditorPath`, `actsOnReservationAs`); `frontend/src/components/reservations/ReservationDetailModal.tsx` (`canEditFork`, `canViewAsBuilt`) \
+  Pinned by: `frontend/src/test/components/ReservationDetailModalEditTopology.test.tsx` (`shows Edit topology for the owner of an ACTIVE reservation with a topology_id`, `hides both affordances for a non-owner even with a topology_id`, `hides both affordances when topology_id is null`, `opens the fork of an %s reservation that names no topology and booked instances`, `%s on a %s reservation of a regular user`, `an %s's Edit topology on another user's reservation opens the same fork view`); `frontend/src/test/lib/reservationStatus.test.ts` (`the edit helpers by caller and status (issue #2164)`)
 
 - **RES-FORK-21.** A refused fork create (RES-FORK-2), at activation, by the sweep, or
   lazily on read, is stored on the reservation. `wiring_refusal` holds the reason,

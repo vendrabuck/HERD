@@ -1397,7 +1397,7 @@ async def _send_fork_create(
 
     resp, devices = await for_device_set(reservation_id, send)
     if resp.status_code < 400 and devices.books_instances and instances.complete:
-        note_instances_told(reservation_id, devices)
+        note_instances_told(reservation_id, devices, instances)
     return resp
 
 
