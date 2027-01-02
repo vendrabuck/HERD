@@ -70,13 +70,22 @@ class Settings(HerdBaseSettings):
     # the service at startup (issue #1736).
     expiry_reminder_lead_seconds: int = Field(default=3600, ge=0)
 
-    # Dynamic-resource provisioning backstop (ADR 0004, issue #32). A
-    # PENDING_PROVISION reservation carrying dynamic requests that has not
-    # received the execution service's provision-result callback within this
-    # many seconds is failed by the expiration task, so a lost callback never
-    # strands a reservation. 0 disables the backstop; a negative value stops the
-    # service at startup (issue #1736).
+    # Dynamic-resource provisioning backstop (ADR 0004, issues #32 and #2584): the longest
+    # silence. A PENDING_PROVISION reservation carrying dynamic requests is failed by the
+    # expiration task once this service has heard nothing for this many seconds of work on
+    # its instances, or on what is ahead of them in execution's queue
+    # (services/provision_progress.py), so a lost callback, a dead execution, or a create
+    # that hangs never strands a reservation. A physical-only row stranded by a restart is
+    # moved back to PENDING by the same number of seconds, counted from its claim. 0
+    # disables both backstops; a negative value stops the service at startup (issue #1736).
     provision_timeout_seconds: int = Field(default=900, ge=0)
+    # The longest a booking's instances wait behind other work (issue #2584): execution's
+    # work on other events keeps a reservation waiting for this many seconds after it
+    # entered PENDING_PROVISION, and no longer, so a queue that never drains ends too. Work
+    # on the reservation's own instances is not bounded by it. One day: a booking of 50
+    # instances whose recipe steps each take the whole default RECIPE_TIMEOUT_SECONDS
+    # takes 12.5 hours. At least 1; below it the service does not start.
+    provision_queue_limit_seconds: int = Field(default=24 * 3600, ge=1)
 
     # Reservation create-time window validation.
     # A start_time earlier than now minus this grace is rejected, so a user

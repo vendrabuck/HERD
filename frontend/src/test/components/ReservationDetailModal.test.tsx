@@ -993,3 +993,33 @@ describe("ReservationDetailModal wiring refusal", () => {
     expect({ asked, wiring: wiring.n, fork: fork.n }).toEqual(settled);
   });
 });
+
+describe("ReservationDetailModal provisioning (#2584)", () => {
+  const provisioning = { state: "making", made: 2, wanted: 4, failure: null } as const;
+
+  it("says on every tab how many instances are made while the reservation waits", () => {
+    renderModal({ status: "PENDING_PROVISION", provisioning });
+    for (const tab of ["Details", "Inventory", "Schedule"]) {
+      fireEvent.click(screen.getByRole("button", { name: tab, hidden: true }));
+      const notice = screen.getByTestId("provisioning-notice");
+      expect(notice).toHaveAttribute("role", "status");
+      expect(notice).toHaveTextContent("2 of 4 instances made.");
+    }
+  });
+
+  it("says why the reservation failed", () => {
+    renderModal({
+      status: "FAILED",
+      provisioning: { ...provisioning, state: "failed", failure: "step_overran" },
+    });
+    expect(screen.getByTestId("provisioning-notice")).toHaveTextContent(
+      "This reservation failed with 2 of 4 instances made.",
+    );
+    expect(screen.getByTestId("provisioning-notice")).toHaveTextContent("time limit");
+  });
+
+  it("says nothing of instances on a reservation without them", () => {
+    renderModal({ status: "FAILED", provisioning: null });
+    expect(screen.queryByTestId("provisioning-notice")).not.toBeInTheDocument();
+  });
+});

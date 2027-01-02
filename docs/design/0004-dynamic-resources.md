@@ -333,3 +333,27 @@ decision above.
 - Create after teardown: each request re-reads the reservation's status after its
   `CREATING` row is committed and before any recipe call, so a request inserted after
   another replica's teardown listed the rows creates nothing (issue #1028).
+
+## Amendment (2027-01-02): the timeout measures silence (issue #2584)
+
+The timeout backstop above failed a reservation `provision_timeout_seconds` after it was
+booked or claimed. Execution makes instances one after another, so the time spent behind
+other creates counted: a booking of many instances, or the last of many bookings at once, was
+failed while its instances were still being made. The invariant stands (no reservation stays
+in `PENDING_PROVISION` unbounded) and a second one joins it: a reservation is not failed while
+execution is at work on it or on the events ahead of it.
+
+- Execution's consumer stages `provision.progress` events in its outbox, and reservations
+  records them through its durable consumer on `HERD_EXECUTION`. `provision_timeout_seconds`
+  is the longest silence.
+- A sign says that the work moves. A recipe step past its own time limit gives none.
+- Work on other events counts for a waiting reservation for at most
+  `provision_queue_limit_seconds` (default one day), and a reservation is failed when its own
+  end time passes.
+- Considered and not chosen: the place of the request in the stream, which would bound a
+  request lost in front of a busy execution by the short timeout, but needs the relay to store
+  the sequence number the broker gave each event, in every service's outbox; and a heartbeat of
+  the process alone, which a create that hangs would not stop.
+
+The rules are RES-SWEEP-6 and RES-PROGRESS-1 to RES-PROGRESS-6 (`docs/specs/reservations.md`)
+and DYN-SIGN-1 to DYN-SIGN-4 (`docs/specs/dynamic-resources.md`).

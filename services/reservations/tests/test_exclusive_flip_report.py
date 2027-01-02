@@ -276,7 +276,7 @@ async def test_a_create_that_loses_its_activation_to_a_cancel_reports_nothing(ca
 
     real_claim = svc._claim_provision_transition
 
-    async def cancel_first(db, reservation_id, new_status, *, ended_at=None):
+    async def cancel_first(db, reservation_id, new_status, *, ended_at=None, **more):
         await db.execute(
             update(Reservation)
             .where(Reservation.id == reservation_id)
@@ -284,7 +284,7 @@ async def test_a_create_that_loses_its_activation_to_a_cancel_reports_nothing(ca
             .execution_options(synchronize_session=False)
         )
         await db.commit()
-        return await real_claim(db, reservation_id, new_status, ended_at=ended_at)
+        return await real_claim(db, reservation_id, new_status, ended_at=ended_at, **more)
 
     now = datetime.now(timezone.utc).replace(microsecond=0)
     await _insert([D], now, now + H)

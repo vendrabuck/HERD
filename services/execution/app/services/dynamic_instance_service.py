@@ -18,12 +18,21 @@ outcome is unknown is never retired as "nothing to destroy".
 """
 
 import logging
+import uuid
+from datetime import datetime, timezone
 
+from herd_common.outbox import enqueue_event
+from herd_common.provision_progress import (
+    PROVISION_PROGRESS_SUBJECT,
+    ProvisionStage,
+    build_provision_progress,
+)
 from sqlalchemy import func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.models.dynamic_instance import LIVE_PREDICATE, DynamicInstance
+from app.models.outbox import OutboxEvent
 from app.services._uuid_utils import as_uuid as _as_uuid
 
 logger = logging.getLogger(__name__)
@@ -121,6 +130,9 @@ async def mark_active(db: AsyncSession, request_id, device_id, instance_ref: str
     Same compare-and-swap as set_instance_ref (issue #896): a DESTROYED row
     never comes back to life. Returns True when this call won the row, False
     when teardown retired it first (the caller must undo what it created).
+
+    A won row's transaction also stages the sign that one more instance of its
+    reservation is made (issue #2584, DYN-SIGN-2), so the two commit together.
     """
     result = await db.execute(
         update(DynamicInstance)
@@ -135,8 +147,42 @@ async def mark_active(db: AsyncSession, request_id, device_id, instance_ref: str
             error=None,
         )
     )
+    won = result.rowcount == 1
+    if won:
+        reservation_id = await db.scalar(
+            select(DynamicInstance.reservation_id).where(
+                DynamicInstance.request_id == _as_uuid(request_id)
+            )
+        )
+        await stage_progress(db, reservation_id, ProvisionStage.MAKING)
     await db.commit()
-    return result.rowcount == 1
+    return won
+
+
+async def stage_progress(
+    db: AsyncSession, reservation_id: uuid.UUID | None, stage: ProvisionStage
+) -> None:
+    """Stage one sign of the consumer's work in `db`'s transaction (issue #2584,
+    `herd_common.provision_progress`). Commits nothing. With a reservation it carries
+    `stage` and how many of the reservation's rows are ACTIVE, read in the same
+    transaction; with none it says only that the consumer is at work."""
+    made = None
+    if reservation_id is not None:
+        made = await db.scalar(
+            select(func.count())
+            .select_from(DynamicInstance)
+            .where(
+                DynamicInstance.reservation_id == reservation_id,
+                DynamicInstance.status == "ACTIVE",
+            )
+        )
+    payload = build_provision_progress(
+        reservation_id=reservation_id,
+        stage=None if reservation_id is None else stage,
+        made=made,
+        occurred_at=datetime.now(timezone.utc),
+    )
+    await enqueue_event(db, OutboxEvent, PROVISION_PROGRESS_SUBJECT, payload)
 
 
 async def mark_destroyed(

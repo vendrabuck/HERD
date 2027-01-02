@@ -148,7 +148,7 @@ def test_the_model_has_the_column_the_migration_adds():
     assert column.type.length == DEVICE_NAME_MAX_LENGTH == 255
 
 
-def test_reservations_chain_is_linear_and_ends_with_0025_to_0030():
+def test_reservations_chain_is_linear_and_ends_with_0025_to_0031():
     cfg = Config(str(_RES_DIR / "alembic.ini"))
     cfg.set_main_option("script_location", str(_RES_DIR / "migrations"))
     # An unset path_separator is a DeprecationWarning, which
@@ -156,7 +156,8 @@ def test_reservations_chain_is_linear_and_ends_with_0025_to_0030():
     cfg.set_main_option("path_separator", "os")
     script = ScriptDirectory.from_config(cfg)
 
-    assert script.get_heads() == ["0030"]
+    assert script.get_heads() == ["0031"]
+    assert script.get_revision("0031").down_revision == "0030"
     assert script.get_revision("0030").down_revision == "0029"
     assert script.get_revision("0029").down_revision == "0028"
     assert script.get_revision("0028").down_revision == "0027"

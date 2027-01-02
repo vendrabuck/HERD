@@ -399,7 +399,8 @@ def test_every_terminal_status_write_stamps_the_marker():
         ("services/reservation_service.py", "release_reservation"): (1, 1),
         ("tasks/expiration.py", "_complete_expired_rows"): (1, 1),
         # The elapsed-window failure and the dynamic timeout failure.
-        ("tasks/expiration.py", "_run_expiration_cycle"): (2, 2),
+        ("tasks/expiration.py", "_fail_timed_out_provisions"): (1, 1),
+        ("tasks/expiration.py", "_run_expiration_cycle"): (1, 1),
     }
 
 

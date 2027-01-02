@@ -24,7 +24,11 @@ from app.database import AsyncSessionLocal, Base, engine
 from app.models.outbox import OutboxEvent
 from app.routers.purpose_review import router as purpose_review_router
 from app.routers.reservations import router as reservations_router
-from app.services.activity_consumer import start_activity_consumer, stop_activity_consumer
+from app.services.activity_consumer import (
+    hears_execution,
+    start_activity_consumer,
+    stop_activity_consumer,
+)
 
 setup_logging("reservations", level=settings.log_level)
 logger = logging.getLogger(__name__)
@@ -113,7 +117,9 @@ async def lifespan(app: FastAPI):
     # Start expiration background task
     from app.tasks.expiration import expiration_loop, purpose_classify_loop
 
-    expiration_task = asyncio.create_task(expiration_loop(settings.expiration_interval_seconds))
+    expiration_task = asyncio.create_task(
+        expiration_loop(settings.expiration_interval_seconds, lambda: hears_execution(app))
+    )
 
     # Start the purpose-classify reconciler on its own task, at its own
     # interval (issue #702): it is the only sweep reconciler bound by an LLM

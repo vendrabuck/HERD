@@ -122,6 +122,11 @@ export interface Reservation {
   // in src/lib/wiringRefusal.ts, which checks every field it renders.
   // Optional so fixtures and older servers' answers stay valid.
   wiring_refusal?: WiringRefusal | null;
+  // How many of the reservation's instances are made, and why it failed (issue
+  // #2584, RES-PROGRESS-6); null for every other reservation. Read only through
+  // `shownProvisioning` in src/lib/provisioning.ts. Optional so fixtures and older
+  // servers' answers stay valid.
+  provisioning?: Provisioning | null;
   // The name each device had when it joined the reservation, by device id (issue
   // #2150, RES-VIEW-10): empty until the reservation has ended and on another
   // user's reservation (admins excepted), and without an entry for a device whose
@@ -133,6 +138,22 @@ export interface Reservation {
   // `device_names` is. Optional for the same reason; a Commit takes a missing time as
   // not known.
   device_added_at?: Record<string, string>;
+}
+
+export interface Provisioning {
+  state: "waiting" | "making" | "retrying" | "finishing" | "stopped" | "failed";
+  made: number;
+  wanted: number;
+  failure?:
+    | "create_failed"
+    | "not_started"
+    | "queue_too_long"
+    | "stopped"
+    | "step_overran"
+    | "given_up"
+    | "result_lost"
+    | "window_ended"
+    | null;
 }
 
 // A port of the reservation's own devices that another active booking holds.

@@ -1256,7 +1256,7 @@ def test_expiration_loop_awaits_exactly_the_named_steps_and_the_sleep():
 # (old, new) edit of it with the keys the scan must then return.
 _SCAN_BASE = textwrap.dedent(
     """\
-    async def expiration_loop(interval_seconds=60):
+    async def expiration_loop(interval_seconds=60, listening=None):
         while True:
             try:
                 await _run_owed_release_reconcile()
@@ -1451,7 +1451,7 @@ def test_the_step_scan_is_blind_to_each_listed_limit(case):
     assert sorted(_per_tick_awaits(_edited(old, new))) == sorted(_LOOP_AWAITS)
 
 
-_NO_LOOP = "async def expiration_loop(interval_seconds=60):\n    pass\n"
+_NO_LOOP = "async def expiration_loop(interval_seconds=60, listening=None):\n    pass\n"
 _TWO_LOOPS = _SCAN_BASE + _SCAN_BASE.split("\n", 1)[1]
 
 

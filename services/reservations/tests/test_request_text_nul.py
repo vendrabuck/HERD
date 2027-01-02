@@ -63,6 +63,8 @@ COLUMN_EXEMPTIONS = {
     "reservation_devices.device_name": (
         "the device's name from inventory, held to the column by usable_device_name"
     ),
+    "reservations.provision_stage": "a ProvisionStage, parsed from execution's event",
+    "reservations.provision_failure": "a ProvisionFailure the service names in its own code",
     "outbox.subject": "a NATS subject the service names in its own code",
 }
 

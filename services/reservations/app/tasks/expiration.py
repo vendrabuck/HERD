@@ -4,11 +4,11 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 
 from herd_common.outbox import enqueue_event
-from sqlalchemy import Row, and_, exists, func, or_, select
+from sqlalchemy import Row, and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -18,10 +18,9 @@ from app.models.outbox import OutboxEvent
 from app.models.reservation import (
     WIRING_REFUSAL_PORT_CLAIMED,
     Reservation,
-    ReservationDynamicRequest,
     ReservationStatus,
 )
-from app.services import owed_release
+from app.services import owed_release, provision_progress
 from app.services.fork_instances import forget_instances_told, instances_drawn
 from app.services.purpose_service import (
     OWNER_QUOTA_SPENT,
@@ -366,8 +365,121 @@ async def _claim_due_pending_rows(db: AsyncSession, stmt, now: datetime) -> list
     return [res.id for res in claimed]
 
 
-async def _run_expiration_cycle() -> None:
+async def _fail_timed_out_provisions(
+    db: AsyncSession, now: datetime, heard_since: datetime | None
+) -> list[Reservation]:
+    """Timeout backstop (ADR 0004): fail the dynamic-carrying reservations whose wait in
+    PENDING_PROVISION is `provision_progress.overdue`, so a lost provision-result callback
+    never strands a reservation. Returns the rows THIS call failed; the caller commits and
+    releases their devices. reservation.failed drives execution-side instance teardown.
+    Physical-only rows take `_revert_stranded_rows`, not this.
+    """
+    stuck: list[Reservation] = []
+    overdue = provision_progress.overdue(now, heard_since)
+    candidates = list((await db.scalars(select(Reservation).where(overdue))).all())
+    for res in candidates:
+        # Compare-and-swap the transition (issue #276). A provision-result
+        # callback that committed ACTIVE (or FAILED) between the SELECT
+        # above and here wins the row instead, and our conditional UPDATE
+        # matches zero rows: skip it, staging no duplicate reservation.failed
+        # and, crucially, never tearing down instances the callback just
+        # activated. Only rows this call actually failed join `stuck`, so
+        # the release loop below never touches a reservation another
+        # writer just activated. A sign of work that committed in that time keeps
+        # the row too: the UPDATE judges `overdue` again (issue #2584).
+        reason = provision_progress.failure_of(res, now)
+        if not await _claim_provision_transition(
+            db,
+            res.id,
+            ReservationStatus.FAILED,
+            ended_at=now,
+            only_if=overdue,
+            provision_failure=reason,
+        ):
+            continue
+        stuck.append(res)
+        # A terminal-transition site (issue #646 phase 2, ADR 0013 point
+        # 8; the full list is in stamp_purpose_classify_requested's
+        # docstring): marks the row eligible for background purpose
+        # classification. The CAS above bypasses the ORM's
+        # in-memory status sync, but this column is untouched by it, so
+        # setting it here on `res` and committing below is safe.
+        stamp_purpose_classify_requested(res)
+        await enqueue_event(db, OutboxEvent, FAILED_SUBJECT, _reservation_failed_event(res))
+        logger.error(
+            "Provisioning timed out for reservation %s (%s); failing it",
+            res.id,
+            reason.value,
+            extra={
+                "action": "provision_timeout_failed",
+                "reservation_id": str(res.id),
+                "reason": reason.value,
+            },
+        )
+    return stuck
+
+
+async def _revert_stranded_rows(db: AsyncSession, deadline: datetime) -> list[Reservation]:
+    """Restart backstop (issue #318): move the physical-only reservations stranded in
+    PENDING_PROVISION since before `deadline` back to PENDING. Returns the rows THIS call
+    moved; the caller commits and releases their devices."""
+    reverted: list[Reservation] = []
+    # A later cycle's claim path then re-runs the inventory flip and
+    # activation. A physical-only reservation resolves inline (the
+    # immediate create path, or the scheduled claim's
+    # _activate_pending_reservation), never via a callback, so a process
+    # restart between the PENDING_PROVISION commit and that resolving
+    # transition otherwise strands the row forever with nothing to reclaim
+    # it. Unlike the dynamic backstop this reverts rather than fails: no
+    # reservation.created was emitted yet (it commits atomically with the
+    # ACTIVE transition), so no execution provisioning ran and there is
+    # nothing to tear down; re-activation re-flips the exclusive devices
+    # idempotently. PENDING is in the conflict set, so the window stays
+    # held across the revert. A PENDING row holds nothing in inventory
+    # (issue #897), so every later path (cancel, the elapsed-window
+    # failure) assumes there is nothing to release; the devices the
+    # stranded attempt set RESERVED are therefore released below, after
+    # the commit and only for rows whose revert this call won (issue
+    # #993). The NOT EXISTS mirrors the dynamic branch's EXISTS, so the
+    # two backstops partition PENDING_PROVISION and never both touch one
+    # row.
+    result = await db.execute(
+        select(Reservation).where(
+            and_(
+                Reservation.status == ReservationStatus.PENDING_PROVISION,
+                provision_progress.waiting_since() <= deadline,
+                ~provision_progress.has_dynamic_requests(),
+            )
+        )
+    )
+    for res in result.scalars().all():
+        # Same compare-and-swap discipline (issue #276): an in-process
+        # activation that committed ACTIVE (immediate create path or
+        # _activate_pending_reservation) between the SELECT above and here
+        # wins the row, our conditional UPDATE matches zero rows, and we
+        # skip it. The revert only lands when nothing else resolved the
+        # row, i.e. the genuine restart-strand case.
+        if not await _claim_provision_transition(db, res.id, ReservationStatus.PENDING):
+            continue
+        reverted.append(res)
+        logger.warning(
+            "Reclaiming stranded physical reservation %s; reverting to PENDING",
+            res.id,
+            extra={
+                "action": "provision_restart_reclaim",
+                "reservation_id": str(res.id),
+            },
+        )
+    return reverted
+
+
+async def _run_expiration_cycle(
+    heard_since: datetime | None = provision_progress.HEARD_ALWAYS,
+) -> None:
     """Single expiration cycle: activate pending, complete expired.
+
+    `heard_since` is since when this process can hear execution's signs of work, None while
+    it cannot (`provision_progress.Hearing`).
 
     Auto-completion is the normal end-of-life path for a reservation (most end by
     reaching end_time, not by manual release). For each reservation it completes,
@@ -440,114 +552,14 @@ async def _run_expiration_cycle() -> None:
         # device_ids is read here while the row is attached, before the commit.
         completed = await _complete_expired_rows(db, expired, now)
 
-        # Timeout backstop (ADR 0004): fail dynamic-carrying reservations stuck
-        # in PENDING_PROVISION past provision_timeout_seconds, so a lost
-        # provision-result callback never strands a reservation. The clock is
-        # provision_started_at, stamped by every transition INTO PENDING_PROVISION
-        # (issue #997), not updated_at: other writes do touch a stuck row (a
-        # purpose-category PATCH is allowed in every status, and the
-        # self-transition CAS guards rewrite the status), and each would restart
-        # the timeout. Rows that predate migration 0017 have no stamp and fall
-        # back to updated_at. reservation.failed drives execution-side instance
-        # teardown. A timeout of 0 disables both backstops rather than instantly
-        # reclaiming every in-flight provisioning. Physical-only rows take the
-        # revert branch below, not this failing one.
-        stuck: list[Reservation] = []
+        # The two provisioning backstops. A timeout of 0 disables both rather than
+        # instantly reclaiming every in-flight provisioning; a row whose own window
+        # ended is failed all the same.
+        stuck = await _fail_timed_out_provisions(db, now, heard_since)
         reverted: list[Reservation] = []
         if settings.provision_timeout_seconds > 0:
             deadline = now - timedelta(seconds=settings.provision_timeout_seconds)
-            provision_clock = func.coalesce(
-                Reservation.provision_started_at, Reservation.updated_at
-            )
-            result = await db.execute(
-                select(Reservation).where(
-                    and_(
-                        Reservation.status == ReservationStatus.PENDING_PROVISION,
-                        provision_clock <= deadline,
-                        exists().where(ReservationDynamicRequest.reservation_id == Reservation.id),
-                    )
-                )
-            )
-            candidates = list(result.scalars().all())
-            for res in candidates:
-                # Compare-and-swap the transition (issue #276). A provision-result
-                # callback that committed ACTIVE (or FAILED) between the SELECT
-                # above and here wins the row instead, and our conditional UPDATE
-                # matches zero rows: skip it, staging no duplicate reservation.failed
-                # and, crucially, never tearing down instances the callback just
-                # activated. Only rows this call actually failed join `stuck`, so
-                # the release loop below never touches a reservation another
-                # writer just activated.
-                if not await _claim_provision_transition(
-                    db, res.id, ReservationStatus.FAILED, ended_at=now
-                ):
-                    continue
-                stuck.append(res)
-                # A terminal-transition site (issue #646 phase 2, ADR 0013 point
-                # 8; the full list is in stamp_purpose_classify_requested's
-                # docstring): marks the row eligible for background purpose
-                # classification. The CAS above bypasses the ORM's
-                # in-memory status sync, but this column is untouched by it, so
-                # setting it here on `res` and committing below is safe.
-                stamp_purpose_classify_requested(res)
-                await enqueue_event(db, OutboxEvent, FAILED_SUBJECT, _reservation_failed_event(res))
-                logger.error(
-                    "Provisioning timed out for reservation %s; failing it",
-                    res.id,
-                    extra={
-                        "action": "provision_timeout_failed",
-                        "reservation_id": str(res.id),
-                    },
-                )
-
-            # Restart backstop (issue #318): revert physical-only reservations
-            # stranded in PENDING_PROVISION past the same deadline back to PENDING,
-            # so a later cycle's claim path re-runs the inventory flip and
-            # activation. A physical-only reservation resolves inline (the
-            # immediate create path, or the scheduled claim's
-            # _activate_pending_reservation), never via a callback, so a process
-            # restart between the PENDING_PROVISION commit and that resolving
-            # transition otherwise strands the row forever with nothing to reclaim
-            # it. Unlike the dynamic backstop this reverts rather than fails: no
-            # reservation.created was emitted yet (it commits atomically with the
-            # ACTIVE transition), so no execution provisioning ran and there is
-            # nothing to tear down; re-activation re-flips the exclusive devices
-            # idempotently. PENDING is in the conflict set, so the window stays
-            # held across the revert. A PENDING row holds nothing in inventory
-            # (issue #897), so every later path (cancel, the elapsed-window
-            # failure) assumes there is nothing to release; the devices the
-            # stranded attempt set RESERVED are therefore released below, after
-            # the commit and only for rows whose revert this call won (issue
-            # #993). The NOT EXISTS mirrors the dynamic branch's EXISTS, so the
-            # two backstops partition PENDING_PROVISION and never both touch one
-            # row.
-            result = await db.execute(
-                select(Reservation).where(
-                    and_(
-                        Reservation.status == ReservationStatus.PENDING_PROVISION,
-                        provision_clock <= deadline,
-                        ~exists().where(ReservationDynamicRequest.reservation_id == Reservation.id),
-                    )
-                )
-            )
-            for res in result.scalars().all():
-                # Same compare-and-swap discipline (issue #276): an in-process
-                # activation that committed ACTIVE (immediate create path or
-                # _activate_pending_reservation) between the SELECT above and here
-                # wins the row, our conditional UPDATE matches zero rows, and we
-                # skip it. The revert only lands when nothing else resolved the
-                # row, i.e. the genuine restart-strand case.
-                if not await _claim_provision_transition(db, res.id, ReservationStatus.PENDING):
-                    continue
-                reverted.append(res)
-                logger.warning(
-                    "Reclaiming stranded physical reservation %s; reverting to PENDING",
-                    res.id,
-                    extra={
-                        "action": "provision_restart_reclaim",
-                        "reservation_id": str(res.id),
-                    },
-                )
+            reverted = await _revert_stranded_rows(db, deadline)
 
         await db.commit()
 
@@ -1345,8 +1357,13 @@ async def _run_purpose_classify_reconcile() -> None:
     )
 
 
-async def expiration_loop(interval_seconds: int = 60) -> None:
+async def expiration_loop(
+    interval_seconds: int = 60, listening: Callable[[], bool] = lambda: True
+) -> None:
     """Run expiration cycles forever at the given interval.
+
+    `listening` answers whether execution's signs of work can be heard now
+    (`provision_progress.Hearing`).
 
     Each tick runs the state-machine cycle (activate/complete) and then the
     upcoming-expiry reminder cycle. Both cycles stage their NATS events
@@ -1364,6 +1381,7 @@ async def expiration_loop(interval_seconds: int = 60) -> None:
     """
     logger.info("Expiration loop started, interval=%ds", interval_seconds)
     names_after: tuple[uuid.UUID, uuid.UUID] | None = None
+    hearing = provision_progress.Hearing(listening)
     while True:
         try:
             await _run_owed_release_reconcile()
@@ -1372,7 +1390,7 @@ async def expiration_loop(interval_seconds: int = 60) -> None:
                 "Owed release cycle failed (%s)", failure_label(exc), exc_info=traceback_for(exc)
             )
         try:
-            await _run_expiration_cycle()
+            await _run_expiration_cycle(hearing.since(datetime.now(timezone.utc)))
         except Exception as exc:
             logger.error(
                 "Expiration cycle failed (%s)", failure_label(exc), exc_info=traceback_for(exc)

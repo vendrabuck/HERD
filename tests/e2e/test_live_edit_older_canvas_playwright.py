@@ -46,8 +46,9 @@ WAIT_MS = 30_000
 INSTANCE_SECONDS = 90
 
 
-def _dynamic_template(lab: Lab, made: list[str]) -> str:
-    """A dynamic template on the mock hypervisor; each path made is appended to `made`."""
+def _dynamic_template(lab: Lab, made: list[str], fields: tuple[dict, ...] = ()) -> str:
+    """A dynamic template on the mock hypervisor, with `fields`; each path made is appended
+    to `made`."""
 
     def make(path: str, **request) -> str:
         new_id = lab.api.call("POST", path, **request).json()["id"]
@@ -85,7 +86,7 @@ def _dynamic_template(lab: Lab, made: list[str]) -> str:
             "hypervisor_id": hypervisor,
             "vendor": "e2e-smoke",
             "model": "MockInstance",
-            "sections": [{"name": "Instance", "fields": []}],
+            "sections": [{"name": "Instance", "fields": list(fields)}],
         },
     )
 

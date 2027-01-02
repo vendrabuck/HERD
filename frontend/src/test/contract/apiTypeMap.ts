@@ -165,6 +165,8 @@ export const API_TYPE_MAP: ApiTypeMap = {
     // reservations
     DynamicRequestResponse: ["reservations.DynamicRequestResponse"],
     Reservation: ["reservations.ReservationResponse"],
+    // The reservation answer's `provisioning` (RES-PROGRESS-6).
+    Provisioning: ["reservations.Provisioning"],
     // The reservation answer's `wiring_refusal` (RES-FORK-21).
     WiringRefusal: ["reservations.WiringRefusal"],
     WiringRefusalPort: ["reservations.WiringRefusalPort"],

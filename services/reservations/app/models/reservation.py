@@ -4,6 +4,7 @@ from collections.abc import Iterable, Mapping
 from datetime import datetime
 
 from herd_common.enums import TopologyType
+from herd_common.provision_progress import ProvisionStage
 from herd_common.timeutil import to_utc_instant
 from sqlalchemy import (
     JSON,
@@ -169,6 +170,30 @@ class Reservation(Base):
     provision_started_at: Mapped[datetime | None] = mapped_column(
         DateTime(timezone=True), nullable=True
     )
+    # What execution last said about this reservation's request for instances (issue #2584,
+    # migration 0031, RES-PROGRESS-1). Written only by
+    # `provision_progress.record_progress`, from `provision.progress` events, and only
+    # while the row is PENDING_PROVISION; kept afterwards.
+    # progress_at: when this service last heard of work that keeps the row waiting, on its
+    # own request or on one ahead of it. The dynamic timeout is measured from it.
+    # signed_at: execution's own clock on the newest event that named this reservation, so
+    # that one delivered late or twice changes nothing.
+    # stage: a `herd_common.provision_progress.ProvisionStage`; NULL until execution has
+    # taken the request up. made: how many of its instances exist.
+    provision_progress_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    provision_signed_at: Mapped[datetime | None] = mapped_column(
+        DateTime(timezone=True), nullable=True
+    )
+    provision_stage: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    provision_made: Mapped[int] = mapped_column(
+        Integer, nullable=False, default=0, server_default="0"
+    )
+    # Why a reservation with dynamic requests is FAILED, a
+    # `provision_progress.ProvisionFailure`, written in the UPDATE that fails it. NULL for
+    # every other row, and for one that failed before the column.
+    provision_failure: Mapped[str | None] = mapped_column(String(40), nullable=True)
     # When the row entered COMPLETED, CANCELLED, or FAILED: its real end, which an
     # early release or cancel puts before end_time (issue #1938). Written only by
     # _claim_status_transition, in the same conditional UPDATE that makes the
@@ -354,6 +379,18 @@ class Reservation(Base):
         return {m.device_id: to_utc_instant(m.added_at) for m in self.devices if m.added_at}
 
     @property
+    def provisioning(self) -> dict | None:
+        """The `provisioning` a reservation response carries (RES-PROGRESS-6), built by
+        `provisioning_answer`. It knows nothing of the caller, as `wiring_refusal`."""
+        return provisioning_answer(
+            status=self.status,
+            wanted=len(self.dynamic_requests),
+            stage=self.provision_stage,
+            made=self.provision_made,
+            failure=self.provision_failure,
+        )
+
+    @property
     def wiring_refusal(self) -> dict | None:
         """The `wiring_refusal` a reservation response carries (RES-FORK-21), built
         from the stored record by `wiring_refusal_answer`. It knows nothing of the
@@ -444,6 +481,61 @@ def wiring_refusal_answer(
         "other_ports": len(stored) - len(ports) + omitted,
         "refused_at": refused_at,
     }
+
+
+class ProvisionFailure(enum.StrEnum):
+    """Why a reservation with dynamic requests failed (RES-PROGRESS-5). A fixed code: no
+    text of a driver or of another service is ever stored with it."""
+
+    # Execution reported that it could not make the instances.
+    CREATE_FAILED = "create_failed"
+    # Nothing was heard from execution, and it had not taken the request up.
+    NOT_STARTED = "not_started"
+    # The request waited behind others for the longest time HERD allows.
+    QUEUE_TOO_LONG = "queue_too_long"
+    # Execution was at work on the request and then went silent.
+    STOPPED = "stopped"
+    # A step of the recipe did not end within its time limit.
+    STEP_OVERRAN = "step_overran"
+    # Execution ended the request without making every instance.
+    GIVEN_UP = "given_up"
+    # Execution made the instances and its result never arrived.
+    RESULT_LOST = "result_lost"
+    # The reservation's own end time came first.
+    WINDOW_ENDED = "window_ended"
+
+
+# What a person is told while the instances are made, by the stage execution reported.
+_PROVISIONING_STATES: dict[str | None, str] = {
+    None: "waiting",
+    ProvisionStage.MAKING: "making",
+    ProvisionStage.RETRYING: "retrying",
+    ProvisionStage.FINISHED: "finishing",
+    ProvisionStage.GAVE_UP: "stopped",
+    ProvisionStage.STALLED: "stopped",
+}
+
+
+def provisioning_answer(
+    *,
+    status: ReservationStatus,
+    wanted: int,
+    stage: str | None,
+    made: int | None,
+    failure: str | None,
+) -> dict | None:
+    """The answer's `provisioning` (RES-PROGRESS-6), or None: for a reservation with
+    dynamic requests while it is PENDING_PROVISION, and once it is FAILED with a stored
+    reason. `made` is never above `wanted`."""
+    if not wanted:
+        return None
+    if status == ReservationStatus.PENDING_PROVISION:
+        state, failure = _PROVISIONING_STATES.get(stage, "making"), None
+    elif status == ReservationStatus.FAILED and failure in set(ProvisionFailure):
+        state = "failed"
+    else:
+        return None
+    return {"state": state, "made": min(made or 0, wanted), "wanted": wanted, "failure": failure}
 
 
 class ReservationDevice(Base):
