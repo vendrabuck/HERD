@@ -44,6 +44,8 @@ from app.services.llm_provider import (
     ToolSchema,
     ToolUseBlock,
     Usage,
+    reading_a_reply,
+    reported_count,
 )
 
 # The SDK errors of an endpoint that refused a request as malformed: HTTP 400 and
@@ -282,6 +284,23 @@ def _tool_choice_to_anthropic(c: ToolChoice) -> dict[str, Any] | None:
 
 
 def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
+    reported = sdk_msg.usage
+    usage = Usage(
+        input_tokens=reported_count(reported, "input_tokens"),
+        output_tokens=reported_count(reported, "output_tokens"),
+        # Null or absent where nothing was cached. Anthropic reports cache_read_input_tokens
+        # separately from input_tokens, so input_tokens already excludes any cached prefix
+        # and stays correct as the quota figure.
+        cache_creation_input_tokens=reported_count(
+            reported, "cache_creation_input_tokens", optional=True
+        ),
+        cache_read_input_tokens=reported_count(reported, "cache_read_input_tokens", optional=True),
+    )
+    with reading_a_reply(usage):
+        return _read_reply(sdk_msg, model, usage)
+
+
+def _read_reply(sdk_msg: Any, model: str, usage: Usage) -> ProviderResponse:
     content: list[ContentBlock] = []
     input_fault: InputFault | None = None
     for block in sdk_msg.content:
@@ -303,18 +322,7 @@ def _response_from_anthropic(sdk_msg: Any, model: str) -> ProviderResponse:
     return ProviderResponse(
         content=content,
         stop_reason=_stop_reason_from_anthropic(getattr(sdk_msg, "stop_reason", None)),
-        usage=Usage(
-            input_tokens=getattr(sdk_msg.usage, "input_tokens", 0),
-            output_tokens=getattr(sdk_msg.usage, "output_tokens", 0),
-            # Older SDK responses (and responses with no caching) omit these or
-            # report None; default to 0 so they never count toward the quota and
-            # never break arithmetic. Anthropic reports cache_read_input_tokens
-            # separately from input_tokens, so input_tokens already excludes any
-            # cached prefix and stays correct as the quota figure.
-            cache_creation_input_tokens=getattr(sdk_msg.usage, "cache_creation_input_tokens", 0)
-            or 0,
-            cache_read_input_tokens=getattr(sdk_msg.usage, "cache_read_input_tokens", 0) or 0,
-        ),
+        usage=usage,
         raw_model=model,
         input_fault=input_fault,
     )
