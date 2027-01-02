@@ -21,13 +21,13 @@ from app.services.canvas_nodes import is_device_node
 from app.services.canvas_shape import readable_canvas_or_none
 from app.services.fork_device_set import take_device_set
 
-# A device node's box as the editor draws it: an icon over its name, type, and template.
-# The box is as wide as the name, which does not wrap. Nothing here knows the font, so a
-# character takes what a wide one does.
+# A device node's box as the editor draws it: an icon over its name, type, template, and
+# status. The box is as wide as the name, which does not wrap. Nothing here knows the font,
+# so a character takes more than most do.
 NODE_WIDTH = 160.0
-NODE_HEIGHT = 140.0
+NODE_HEIGHT = 160.0
 NAME_PADDING = 32.0
-CHARACTER_WIDTH = 10.0
+CHARACTER_WIDTH = 9.0
 WIDE_CHARACTER_WIDTH = 18.0
 # The clear space between the drawing and the instances, and between two of them.
 GAP = 40.0

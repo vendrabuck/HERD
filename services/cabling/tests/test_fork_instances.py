@@ -13,7 +13,7 @@ import uuid
 import pytest
 from app.models.fork import ForkVersion, ReservationFork
 from app.models.topology import Topology
-from app.services.fork_instances import NODE_HEIGHT, canvas_with_instances
+from app.services.fork_instances import canvas_with_instances
 from sqlalchemy import select, update
 
 from tests.test_fork_versions import (  # noqa: F401
@@ -43,14 +43,15 @@ def _drawn(canvas: dict | None) -> list[str]:
 
 
 def _boxes(nodes: list[dict]) -> list[tuple[float, float, float, float]]:
-    """Each node's box as wide as its name is drawn in a browser, about 8 a character."""
+    """Each node's box as a browser draws it: 157 high, and as wide as its name, which takes
+    about 7.5 a character."""
     return [
         (
             n["position"]["x"],
             n["position"]["y"],
             (n.get("measured") or {}).get("width")
-            or max(140, 26 + 8 * len(n["data"]["device"].get("name") or "")),
-            NODE_HEIGHT,
+            or max(140, 30 + 8 * len(n["data"]["device"].get("name") or "")),
+            157,
         )
         for n in nodes
     ]

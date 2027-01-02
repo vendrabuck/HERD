@@ -401,6 +401,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "cabling.ForkRestoreRequest",
       "cabling.ForkSaveRequest",
       "cabling.ForkValidateRequest",
+      "cabling.InstanceDevice",
       "cabling.PathfindRequest",
       "cabling.TemplateCreate",
       "cabling.TemplateUpdate",
