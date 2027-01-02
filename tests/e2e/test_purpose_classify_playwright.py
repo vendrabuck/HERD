@@ -57,6 +57,10 @@ OUTCOME_MESSAGES = {
         "then try again."
     ),
     "failed": "Classification failed. Check the AI orchestrator logs, then try again.",
+    "unusable": (
+        "The AI's answer could not be used, so there is no suggestion. Try again. If it keeps "
+        "happening, check the AI orchestrator logs: the answer may be cut off at AI_MAX_TOKENS."
+    ),
     "forbidden": (
         "The AI orchestrator refused the request. Check that its internal token "
         "matches this service."
@@ -286,7 +290,9 @@ INTERCEPTED_OK_BODY = {
 }
 
 
-@pytest.mark.parametrize("outcome", ["ok", "timeout", "transient", "failed", "forbidden"])
+@pytest.mark.parametrize(
+    "outcome", ["ok", "timeout", "transient", "failed", "unusable", "forbidden"]
+)
 def test_classify_now_ui_with_intercepted_200_response(pw_page, pw_cancelled_reservation, outcome):
     """UI only: the browser is handed a fabricated 200, so nothing is stored."""
     rid = pw_cancelled_reservation["id"]
