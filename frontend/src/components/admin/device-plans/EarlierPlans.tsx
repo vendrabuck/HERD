@@ -23,7 +23,7 @@ export function EarlierPlans({ query, earlier, isLoading, changes }: ReturnType<
         query={query}
         note="What this plan changed in it is not marked, nor is a value that a remark of yours has."
       />
-      {earlier !== null && changes !== null && (
+      {earlier !== null && earlier.plans.length > 0 && changes !== null && (
         <>
           <p className={cn("text-sm text-gray-700", BREAK_ANYWHERE_CLASS)}>
             Made from the plan of {new Date(earlier.plans[0].created_at).toLocaleString()}. What is new or changed since is marked in the list.

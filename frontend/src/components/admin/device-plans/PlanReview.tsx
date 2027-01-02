@@ -3,10 +3,12 @@ import { usePlanDevicesAgain, useRefineDevicePlan } from "@/api/devicePlans";
 import { EarlierPlans } from "@/components/admin/device-plans/EarlierPlans";
 import { LostConfirm, LostPlans } from "@/components/admin/device-plans/LostAnswers";
 import { ConfirmBar, EndedPlan, RefineCard } from "@/components/admin/device-plans/PlanActions";
+import { NewTemplate, TemplateSteps, WriteOrder } from "@/components/admin/device-plans/NewTemplate";
+import { PlanName } from "@/components/admin/device-plans/PlanName";
 import { PlanPasswords } from "@/components/admin/device-plans/PlanPasswords";
 import { PlanRows } from "@/components/admin/device-plans/PlanRows";
 import { ChangeMapping, PlanSource } from "@/components/admin/device-plans/PlanSource";
-import { EndNotice, PlanNotice } from "@/components/admin/device-plans/PlanText";
+import { EndNotice, MaskedLines, PlanNotice } from "@/components/admin/device-plans/PlanText";
 import { StoredText } from "@/components/admin/device-plans/StoredText";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { StatusBadge } from "@/components/ui/StatusBadge";
@@ -16,9 +18,9 @@ import { useEarlierPlans } from "@/hooks/useEarlierPlans";
 import type { LostAnswers } from "@/hooks/useLostAnswers";
 import { useNewPlan } from "@/hooks/useNewPlan";
 import { cn } from "@/lib/cn";
-import { countedDevices, namesByCaseAlone, outcomeSummary, STATE_LABELS } from "@/lib/devicePlans";
+import { endSummary, namesByCaseAlone, STATE_LABELS } from "@/lib/devicePlans";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
-import type { DevicePlan } from "@/types/devicePlan.types";
+import type { DevicePlan, PlannedTemplate } from "@/types/devicePlan.types";
 
 /** The text or remark a plan was made from, while this page still has it. */
 export interface HeldText {
@@ -50,6 +52,7 @@ export function PlanReview({
   aiOffReason,
   lost,
   heldTable,
+  onChangeTemplate,
   onLookAgain,
   isReading,
 }: {
@@ -59,6 +62,7 @@ export function PlanReview({
   aiOffReason: string | null;
   lost: LostAnswers;
   heldTable: HeldTable;
+  onChangeTemplate: (template: PlannedTemplate) => void;
   onLookAgain: () => void;
   isReading: boolean;
 }) {
@@ -78,6 +82,10 @@ export function PlanReview({
   const isBusy = confirming.isPending || refinement.isPending || rest.isPending;
   const canChange = plan.mine && plan.state === "open";
   const before = useEarlierPlans(plan, canChange);
+  const template = plan.new_template;
+  const hasDevices = plan.devices > 0;
+  // Other devices go on the plan of the template alone, so that no draft reads as a refinement of another.
+  const base = hasDevices ? (before.earlier?.base ?? null) : plan;
   const isWritten = heldTable.isOf && plan.state !== "open";
   const { onWritten } = heldTable;
   useEffect(() => {
@@ -92,9 +100,9 @@ export function PlanReview({
           tabIndex={-1}
           className={cn("text-base font-semibold text-gray-900 focus:outline-none", BREAK_ANYWHERE_CLASS)}
         >
-          Plan of {countedDevices(plan.devices)} from the template <bdi>{containedText(plan.template_name)}</bdi>
+          Plan of <PlanName plan={plan} from="from the template" />
         </h3>
-        <TopoBadge type={plan.topology_type} />
+        {plan.topology_type !== null && <TopoBadge type={plan.topology_type} />}
         <StatusBadge status={`PLAN_${plan.state}`} label={STATE_LABELS[plan.state]} />
       </div>
       <p className={cn("text-sm text-gray-600", BREAK_ANYWHERE_CLASS)}>
@@ -110,8 +118,9 @@ export function PlanReview({
 
       {plan.problem !== null && <PlanNotice tone="error">{plan.problem}</PlanNotice>}
       <p role="status" className="text-sm text-gray-900">
-        {plan.state === "confirmed" && "The devices are being created. This page shows each result when it is known."}
-        {plan.state === "done" && `${outcomeSummary(plan)}.`}
+        {plan.state === "confirmed" &&
+          `${template === undefined ? "The devices are" : hasDevices ? "The template, and then its devices, are" : "The template is"} being created. This page shows each result when it is known.`}
+        {plan.state === "done" && `${endSummary(plan)}.`}
       </p>
       <MaskedLines lines={plan.masked_lines} text={isHeld ? heldText.text : null} />
       {canChange && <CaseNames groups={namesByCaseAlone(plan)} />}
@@ -126,23 +135,38 @@ export function PlanReview({
       )}
 
       <EarlierPlans {...before} />
+      {template !== undefined && <NewTemplate plan={plan} template={template} />}
       {plan.source_table !== undefined && <PlanSource plan={plan} source={plan.source_table} />}
-      <PlanRows plan={plan} changes={before.changes} />
+      {(hasDevices || template === undefined) && <PlanRows plan={plan} changes={before.changes} />}
       <LostPlans lost={lost.plans} from={plan.id} reading={null} />
 
       {canChange && (
         <>
           {plan.source_table !== undefined ? (
-            <ChangeMapping onChange={heldTable.isOf ? () => heldTable.onChange(plan) : null} isBusy={isBusy || heldTable.isBusy} />
+            <ChangeMapping
+              onChange={heldTable.isOf ? () => heldTable.onChange(plan) : null}
+              isBusy={isBusy || heldTable.isBusy}
+              where={template === undefined ? undefined : "draft other devices below"}
+            />
           ) : (
-            <RefineCard
-              remark={remark}
-              onChange={setRemark}
-              onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
-              refusal={refinement.refusal}
-              aiOffReason={aiOffReason}
-              isPending={refinement.isPending}
+            hasDevices && (
+              <RefineCard
+                remark={remark}
+                onChange={setRemark}
+                onRefine={() => void refinement.ask(() => refineRequest.request({ id: plan.id, body: { remark } }))}
+                refusal={refinement.refusal}
+                aiOffReason={aiOffReason}
+                isPending={refinement.isPending}
+                isBusy={isBusy}
+              />
+            )
+          )}
+          {template !== undefined && (
+            <TemplateSteps
+              plan={plan}
+              devicesOn={base?.state === "open" ? base.id : null}
               isBusy={isBusy}
+              onChange={() => onChangeTemplate(template)}
             />
           )}
           <PlanPasswords
@@ -153,10 +177,11 @@ export function PlanReview({
           />
         </>
       )}
-      <LostConfirm at={canChange ? lost.confirms.get(plan.id) : undefined} onEnd={toHeading} />
+      <LostConfirm plan={plan} at={canChange ? lost.confirms.get(plan.id) : undefined} onEnd={toHeading} />
       {canChange && (
         <>
           {confirming.refusal && <EndNotice>{confirming.refusal}</EndNotice>}
+          {template !== undefined && <WriteOrder plan={plan} />}
           <ConfirmBar
             plan={plan}
             confirming={confirming}
@@ -193,30 +218,6 @@ function CaseNames({ groups }: { groups: string[][] }) {
         </Fragment>
       ))}
       .
-    </PlanNotice>
-  );
-}
-
-/** The lines the credential mask cut, with their text while the page still has it. */
-function MaskedLines({ lines, text }: { lines: readonly number[]; text: string | null }) {
-  if (lines.length === 0) return null;
-  const held = text?.split("\n");
-  return (
-    <PlanNotice tone="warning">
-      <p>
-        HERD hid a credential from the AI model, and with it the rest of {lines.length === 1 ? "its line" : "each line"}:{" "}
-        {lines.length === 1 ? "line" : "lines"} {lines.join(", ")} of the text. Check what the plan says of{" "}
-        {lines.length === 1 ? "it" : "them"}. Next time leave a password out, or put it last on its line.
-      </p>
-      {held && (
-        <ul className="mt-2 font-mono text-xs">
-          {lines.map((line) => (
-            <li key={line} className="whitespace-pre-wrap">
-              {line}: <bdi>{held[line - 1] ?? ""}</bdi>
-            </li>
-          ))}
-        </ul>
-      )}
     </PlanNotice>
   );
 }

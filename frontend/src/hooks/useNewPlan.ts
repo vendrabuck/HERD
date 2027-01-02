@@ -3,7 +3,7 @@ import { useQueryClient } from "@tanstack/react-query";
 import { devicePlanKey } from "@/api/devicePlans";
 import type { LostAnswers } from "@/hooks/useLostAnswers";
 import { useOneSend } from "@/hooks/useOneSend";
-import { countedDevices, NEW_PLAN_LOST_TEXT, planFailureText } from "@/lib/devicePlans";
+import { NEW_PLAN_LOST_TEXT, planFailureText, planText } from "@/lib/devicePlans";
 import type { NewPlanKind } from "@/lib/lostPlans";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { REFUSES_WITH_A_CODE } from "@/lib/removalOutcome";
@@ -53,7 +53,7 @@ export function useNewPlan({
           if (isShown() && isHere()) onPlan(plan);
           else {
             toastSuccessUntilDismissed(
-              `The plan of ${countedDevices(plan.devices)} is ready. It is in the list under Create with AI.`,
+              `The plan of ${planText(plan)} is ready. It is in the list under Create with AI.`,
             );
           }
         } catch (err: unknown) {
