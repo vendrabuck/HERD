@@ -86,6 +86,7 @@ ROUTES = [
     ("POST", f"/{uuid.uuid4()}/refine", {"remark": "x"}),
     ("POST", f"/{uuid.uuid4()}/devices", {"topology_type": "PHYSICAL", "text": "x"}),
     ("POST", f"/{uuid.uuid4()}/confirm", {"fingerprint": "x"}),
+    ("POST", f"/{uuid.uuid4()}/groups", {"groups": [{"name": "x", "devices": "all"}]}),
     ("POST", f"/{uuid.uuid4()}/again", None),
     ("POST", "/template/proposal", {"text": "x"}),
     ("POST", "/template", given_template()),

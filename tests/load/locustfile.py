@@ -1798,6 +1798,11 @@ ON_PLANNED_50_ROW = "/api/ai/admin/plans/[id]/devices [50 devices]"
 CONFIRM_BOTH_50_ROW = "/api/ai/admin/plans/[id]/confirm [a template and 50 devices]"
 ON_PLANNED_500_ROW = "/api/ai/admin/plans/table [500 devices on a planned template]"
 CONFIRM_BOTH_500_ROW = "/api/ai/admin/plans/[id]/confirm [a template and 500 devices]"
+# PLANNED_GROUPS new groups for those devices, which a plan can hold at most, and the confirm of
+# all three parts: twelve requests to inventory that write, one after the other.
+PLANNED_GROUPS = 5
+PLAN_GROUPS_ROW = "/api/ai/admin/plans/[id]/groups [5 groups of 500 devices]"
+CONFIRM_ALL_ROW = "/api/ai/admin/plans/[id]/confirm [a template, 500 devices, and 5 groups]"
 # (method, row): the p95 the run fails above, in ms.
 DEVICE_PLAN_LIMITS_MS = {
     ("GET", BESIDE_DRAFTS_ROW): 1000,
@@ -1814,6 +1819,8 @@ DEVICE_PLAN_LIMITS_MS = {
     ("POST", CONFIRM_BOTH_50_ROW): 2500,
     ("POST", ON_PLANNED_500_ROW): 13000,
     ("POST", CONFIRM_BOTH_500_ROW): 18000,
+    ("POST", PLAN_GROUPS_ROW): 30000,
+    ("POST", CONFIRM_ALL_ROW): 30000,
 }
 
 
@@ -1823,7 +1830,8 @@ class DevicePlanner(HerdUser):
     confirms them, listing devices meanwhile, and deletes them; then the same with
     TABLE_DEVICES devices from a table, listing devices beside the draft too; then plans a new
     template of TEMPLATE_FIELDS fields, confirms it beside the same lists, and deletes it; then
-    both kinds of devices again, each on such a template that the same confirm creates.
+    both kinds of devices again, each on such a template that the same confirm creates; then a
+    table on such a template once more, with PLANNED_GROUPS new groups for its devices.
 
     Abstract unless HERD_LOAD_DEVICE_PLANS=1 (see the section comment above). on_start
     creates a driver and a template with no password field, which on_stop deletes, and
@@ -2000,6 +2008,8 @@ class DevicePlanner(HerdUser):
         self._create_both(f"load-{run}-both-50", self._draft_on, lines, self._confirm_both_50)
         name = f"load-{run}-both-500"
         self._create_both(name, self._table_on, f"load-{run}-u", self._confirm_both_500)
+        name = f"load-{run}-groups"
+        self._create_both(name, self._grouped_table_on, f"load-{run}-g", self._confirm_all)
 
     def _create_both(self, name: str, draft, devices, confirm):
         """Plan a template and then `devices` on it, confirm both at once, and delete them."""
@@ -2038,9 +2048,40 @@ class DevicePlanner(HerdUser):
         ) as resp:
             return self._created_both(resp, plan)
 
+    def _grouped_table_on(self, base: dict, name: str) -> dict | None:
+        """The table, and its devices shared out to PLANNED_GROUPS groups."""
+        plan = self._table_on(base, name)
+        if plan is None:
+            return None
+        size = TABLE_DEVICES // PLANNED_GROUPS
+        groups = [
+            {"name": f"{name}-{n}", "devices": list(range(n * size + 1, (n + 1) * size + 1))}
+            for n in range(PLANNED_GROUPS)
+        ]
+        path = f"{PLANS_PATH}/{plan['id']}/groups"
+        with self._auth_post(
+            path, name=PLAN_GROUPS_ROW, json={"groups": groups}, catch_response=True
+        ) as resp:
+            return self._planned(resp)
+
+    def _confirm_all(self, plan: dict) -> str | None:
+        """Confirm the three parts, and delete the groups it created."""
+        path, body = f"{PLANS_PATH}/{plan['id']}/confirm", self._all_of(plan)
+        with self._auth_post(path, name=CONFIRM_ALL_ROW, json=body, catch_response=True) as resp:
+            template_id = self._created_both(resp, plan)
+            groups = resp.json().get("new_groups", []) if template_id else []
+            members = [member["result"] for group in groups for member in group["members"]]
+            if template_id and members != ["created"] * plan["devices"]:
+                resp.failure(f"{members.count('created')} devices put in a group")
+        for group in groups:
+            if group["group_id"]:
+                made = f"/api/inventory/device-groups/{group['group_id']}"
+                self._auth_delete(made, name=PLAN_SETUP_ROW)
+        return template_id
+
     @staticmethod
     def _all_of(plan: dict) -> dict:
-        writes = {"template": 1, "devices": plan["devices"], "groups": 0}
+        writes = {"template": 1, "devices": plan["devices"], "groups": plan.get("groups", 0)}
         return {"fingerprint": plan["fingerprint"], "writes": writes}
 
     def _created_both(self, resp, plan: dict) -> str | None:

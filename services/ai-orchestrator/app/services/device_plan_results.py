@@ -124,6 +124,7 @@ class ReportRow:
     reason: str
 
 
+_NO_NAMES: Mapping[str, str] = {}
 _ACTIONS = frozenset({"create", "update", "skip", "reject"})
 
 
@@ -164,15 +165,19 @@ def is_database_failure(reason: str) -> bool:
     ) or reason.startswith(f"{DATABASE_REFUSED_REASON}: ")
 
 
-def refusal_reason(resp: httpx.Response) -> str:
-    """The sentence of a request inventory refused whole, never more than its limit."""
+def refusal_reason(resp: httpx.Response, names: Mapping[str, str] = _NO_NAMES) -> str:
+    """The sentence of a request inventory refused whole, never more than its limit. Each id of
+    `names` in it reads as the name it stands for, put in before the cut."""
     try:
         sentence = refusal_sentence(read_json_body(resp, expect=dict).get("detail"))
     except UpstreamBodyUnusable:
         sentence = None
     if sentence is None:
         return REASON_NOT_READ_TEXT.format(status=resp.status_code)
-    return bounded(*sentence)
+    text, limit = sentence
+    for an_id, name in names.items():
+        text = text.replace(an_id, name)
+    return bounded(text, limit)
 
 
 def _of_every_row(rows: Sequence[Mapping[str, Any]], result: RowResult) -> Results:
@@ -274,10 +279,13 @@ class FoundDevice:
 
     created_by: uuid.UUID | None
     created_at: datetime
+    # None where the answer names none.
+    id: uuid.UUID | None = None
 
 
 def found_device(item: Mapping[str, Any]) -> FoundDevice:
-    """The two fields of a device answer that say whose it is, or UpstreamBodyUnusable."""
+    """The two fields of a device answer that say whose it is, or UpstreamBodyUnusable, and its
+    id."""
     created_by, created_at = item.get("created_by"), item.get("created_at")
     if not (created_by is None or is_uuid_text(created_by)) or not isinstance(created_at, str):
         raise UpstreamBodyUnusable(WRONG_FIELD)
@@ -287,7 +295,8 @@ def found_device(item: Mapping[str, Any]) -> FoundDevice:
         at = None
     if at is None or at.tzinfo is None:
         raise UpstreamBodyUnusable(WRONG_FIELD)
-    return FoundDevice(uuid.UUID(created_by) if created_by else None, at)
+    an_id = uuid.UUID(item["id"]) if is_uuid_text(item.get("id")) else None
+    return FoundDevice(uuid.UUID(created_by) if created_by else None, at, an_id)
 
 
 def settled(

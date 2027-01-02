@@ -84,6 +84,11 @@ TEMPLATE_CHANGED_MEANWHILE_TEXT = (
     "Some of them can be on another template of its name. Check the template and these devices."
 )
 
+TEMPLATE_NOT_CHECKED_TEXT = (
+    "HERD could not read the new template again after the step of the devices, so it cannot say "
+    "whether somebody changed it meanwhile. Check the template and these devices."
+)
+
 # What the devices of the plan say when they were not tried because of their template.
 NO_TEMPLATE_TEXT = "The template was not created, so nothing was sent."
 TEMPLATE_NOT_KNOWN_TEXT = "HERD did not know whether the template was created, so nothing was sent."
@@ -245,7 +250,10 @@ def template_now(plan: DevicePlan) -> TemplateNow | None:
 
 
 def stored_template_id(plan: DevicePlan) -> uuid.UUID | None:
-    """The stored template the devices of a plan that is done are on: the one it was made on, or
-    the one its own confirm created and read back. None while HERD has not found that one."""
-    now = template_now(plan)
-    return plan.template_id if now is None else now.id
+    """The stored template the devices of a confirmed plan are on: the one it was made on, or the
+    one its own confirm created and read back. None while HERD has not found that one."""
+    if plan.new_template is None:
+        return plan.template_id
+    step = read_steps(plan.steps).get(TEMPLATE)
+    found = step.end.ids.get(ID) if step and step.end else None
+    return uuid.UUID(found) if found else None

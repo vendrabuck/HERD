@@ -2,8 +2,9 @@
 
 No answer holds a password or a template's password default: a row names the fields that
 wait for one, and a password field says only that the template fills it. What only a plan
-from a table has (`source_table`, a row's `source`), and what only one that creates a template
-has (`creates_template`, `new_template`), is left out of the answer of any other.
+from a table has (`source_table`, a row's `source`), what only one that creates a template has
+(`creates_template`, `new_template`), and what only one that creates device groups has (`groups`,
+`new_groups`), is left out of the answer of any other.
 """
 
 import uuid
@@ -15,6 +16,7 @@ from herd_common.column_text import refuse_nul_deep
 from pydantic import AfterValidator, BaseModel, Field, StrictInt, StrictStr
 
 from app.models.device_plan import DevicePlan
+from app.schemas.device_plan_groups import NewGroup, new_groups
 from app.schemas.device_plan_template import NewTemplate, new_template
 from app.services.device_plan_columns import HeldBack, ShownColumn
 from app.services.device_plan_results import Results, RowOutcome, in_utc, outcome_counts
@@ -175,6 +177,10 @@ def _is_false(value: Any) -> bool:
     return value is False
 
 
+def _is_zero(value: Any) -> bool:
+    return value == 0
+
+
 class RowSource(BaseModel):
     """Where a row of a table came from, and what a person should look at."""
 
@@ -253,6 +259,11 @@ class PlanSummary(BaseModel):
     )
     devices: int
     refused: int = Field(description="Rows the rehearsal refused; a confirm never sends them.")
+    groups: int = Field(
+        default=0,
+        exclude_if=_is_zero,
+        description="How many device groups it creates. Only in a plan that creates one.",
+    )
     outcomes: dict[RowOutcome, int] = Field(
         description="How many rows ended each way; empty until the import ended."
     )
@@ -281,6 +292,9 @@ class PlanResponse(PlanSummary):
     new_template: NewTemplate | None = Field(
         default=None, exclude_if=_is_none, description="Only in a plan that creates a template."
     )
+    new_groups: list[NewGroup] | None = Field(
+        default=None, exclude_if=_is_none, description="Only in a plan that creates device groups."
+    )
 
 
 class PlanPage(BaseModel):
@@ -305,6 +319,7 @@ def _summary(
         "topology_type": plan.topology_type,
         "devices": plan.device_count,
         "refused": plan.refused_count,
+        "groups": plan.group_count,
         "outcomes": outcomes or {},
         "created_at": in_utc(plan.created_at),
         "confirmed_by": plan.confirmed_by_name,
@@ -343,6 +358,7 @@ def plan_response(plan: DevicePlan, results: Results | None, reader: uuid.UUID) 
         problem=plan.problem,
         source_table=plan.source_table,
         new_template=new_template(plan),
+        new_groups=new_groups(plan, results),
     )
 
 

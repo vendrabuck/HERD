@@ -67,6 +67,7 @@ _OF_THE_LIST = (
     DevicePlan.state,
     DevicePlan.device_count,
     DevicePlan.refused_count,
+    DevicePlan.group_count,
     DevicePlan.outcome_counts,
     DevicePlan.created_at,
     DevicePlan.confirmed_by_name,
@@ -260,18 +261,20 @@ def outcomes_now(plan: DevicePlan) -> dict[str, int] | None:
     return {o.value: plan.outcome_counts[o] for o in RowOutcome if o in plan.outcome_counts}
 
 
-def _read_results(plan: DevicePlan) -> Results:
+def results_so_far(plan: DevicePlan) -> Results:
+    """What is stored of the plan's rows, for its own confirm, which writes it. A reader asks
+    `results_now`."""
     return {int(number): RowResult.read(stored) for number, stored in (plan.results or {}).items()}
 
 
 def results_now(plan: DevicePlan) -> Results | None:
     """What is known of the plan's rows, or None while it is open or its confirm may still be
     writing."""
-    return _read_results(plan) if plan.state == DONE else None
+    return results_so_far(plan) if plan.state == DONE else None
 
 
 def _add_results(plan: DevicePlan, results: Results) -> None:
-    together = merged(_read_results(plan), results)
+    together = merged(results_so_far(plan), results)
     plan.results = {str(number): together[number].stored() for number in sorted(together)}
     plan.outcome_counts = outcome_counts(result.outcome for result in together.values())
 
