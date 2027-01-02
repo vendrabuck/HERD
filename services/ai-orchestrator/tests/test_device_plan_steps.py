@@ -353,7 +353,7 @@ async def test_an_import_is_sent_only_before_its_deadline(world, seconds, sent):
     clock = asyncio.get_running_loop().time
     deadline = None if seconds is None else clock() + seconds
     end = await inventory.send_import(
-        headers()["Authorization"].split()[1], [], dry_run=False, deadline=deadline
+        headers()["Authorization"].split()[1], [], dry_run=False, template=None, deadline=deadline
     )
     assert len(world.inventory.writes) == sent
     assert outcome_of(end) is (Outcome.DONE if sent else Outcome.NOT_SENT)
@@ -370,7 +370,7 @@ async def test_an_import_ends_by_its_deadline_or_its_own_limit(world, monkeypatc
     world.inventory.on_import = never
     deadline = asyncio.get_running_loop().time() + seconds
     sending = inventory.send_import(
-        headers()["Authorization"].split()[1], [], dry_run=False, deadline=deadline
+        headers()["Authorization"].split()[1], [], dry_run=False, template=None, deadline=deadline
     )
     end = await asyncio.wait_for(sending, 10)
     # It was sent, so nobody may call it not sent.

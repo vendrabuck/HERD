@@ -78,10 +78,11 @@ TEMPLATE_UNREAD_TEXT = (
     f"{_AGAIN}"
 )
 
-# What the plan says beside its devices when the template did not stay as it was read back.
+# What the plan says beside its devices when the template did not stay as it was read back. The
+# import has refused every row that came after the change.
 TEMPLATE_CHANGED_MEANWHILE_TEXT = (
-    "Somebody changed, renamed, or deleted the new template while the devices were being created. "
-    "Some of them can be on another template of its name. Check the template and these devices."
+    "Somebody changed, renamed, or deleted the new template after HERD created it. This plan "
+    "created no device on it after that. Check the template before you plan more devices on it."
 )
 
 # What the devices of the plan say when they were not tried because of their template.
