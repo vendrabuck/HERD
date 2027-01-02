@@ -40,7 +40,7 @@ async def rehearse_devices(
     """Inventory's own dry run of the rows: the reason of each row it refused. PlanRefused
     when it did not judge the rows, or said that it would change a device."""
     items = rehearsal_items(rows, template_name, topology_type)
-    end = await inventory.send_import(token, items, dry_run=True)
+    end = await inventory.send_import(token, items, dry_run=True, template=None)
     [report] = _rehearsed(end, "list", {None: [row["name"] for row in rows]})
     return _reasons(rows, report)
 

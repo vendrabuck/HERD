@@ -324,6 +324,78 @@ async def test_a_create_only_import_leaves_a_stored_device_as_it_was(
 
 
 @pytest.mark.asyncio
+async def test_a_file_that_names_its_template_is_written_only_while_that_has_not_changed(
+    admin_client, mgmt_driver
+):
+    """INV-BULK-34 through the gateway, with the values exactly as `GET /templates/{id}` gives
+    them: created on the template as it was read, refused once it changed, and created again
+    with the new version. Half of the two values writes nothing."""
+    mark = uuid.uuid4().hex[:8]
+    body = {
+        "name": f"int-bulk-read-{mark}",
+        "template_type": "device",
+        "driver_id": mgmt_driver["id"],
+        "vendor": "IntegrationVendor",
+        "model": "IntegrationModel",
+        "sections": [
+            {"name": "Site", "fields": [{"key": "rack", "label": "Rack", "type": "string"}]}
+        ],
+    }
+    made = await admin_client.post("/inventory/templates", json=body)
+    assert made.status_code == 201, made.text
+    path = f"/inventory/templates/{made.json()['id']}"
+
+    async def send(name: str, read: dict, **params) -> httpx.Response:
+        row = {"name": name, "template_name": body["name"], "topology_type": "PHYSICAL"}
+        both = {"template_id": read["id"], "template_updated_at": read["updated_at"]}
+        return await admin_client.post(
+            "/inventory/devices/import",
+            params={"create_only": "true", **both, **params},
+            files={"file": ("d.json", json.dumps([row]).encode(), "application/json")},
+        )
+
+    def end(resp: httpx.Response) -> tuple:
+        assert resp.status_code == 200, resp.text
+        [row] = resp.json()["rows"]
+        return row["action"], row["reason"]
+
+    async def stored() -> list[dict]:
+        params = {"template_id": made.json()["id"], "limit": 500}
+        resp = await admin_client.get("/inventory/devices", params=params)
+        assert resp.status_code == 200, resp.text
+        return resp.json()["items"]
+
+    first, second = f"int-bulk-read-{mark}-1", f"int-bulk-read-{mark}-2"
+    try:
+        before = (await admin_client.get(path)).json()
+        assert end(await send(first, before)) == ("create", None)
+        sections = [
+            {"name": "Site", "fields": [{"key": "rack", "label": "The rack", "type": "string"}]}
+        ]
+        changed = await admin_client.put(path, json={"sections": sections})
+        assert changed.status_code == 200, changed.text
+        for dry_run in ("true", "false"):
+            assert end(await send(second, before, dry_run=dry_run)) == (
+                "reject",
+                f"the row names template '{body['name']}', and the template that was read for it "
+                "was changed since; plan the row again on the template as it is now",
+            )
+        half = await admin_client.post(
+            "/inventory/devices/import",
+            params={"template_id": before["id"]},
+            files={"file": ("d.json", b"[]", "application/json")},
+        )
+        assert half.status_code == 422, half.text
+        assert [device["name"] for device in await stored()] == [first]
+        assert end(await send(second, changed.json())) == ("create", None)
+    finally:
+        for device in await stored():
+            await delete_device_checked(admin_client, device["id"])
+        gone = await admin_client.delete(path)
+        assert gone.status_code in (200, 204), gone.text
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("fmt", ["json", "csv"])
 async def test_a_create_only_import_leaves_a_stored_template_as_it_was(
     admin_client, mgmt_driver, fmt
