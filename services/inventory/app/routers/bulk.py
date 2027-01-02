@@ -226,7 +226,8 @@ async def export_templates(
         hv_id: hv_name
         for hv_id, hv_name in (await db.execute(select(Hypervisor.id, Hypervisor.name)))
     }
-    records = [template_to_record(t, hypervisor_names) for t in templates]
+    template_names = {t.id: t.name for t in templates}
+    records = [template_to_record(t, hypervisor_names, template_names) for t in templates]
     return await _export_response(
         db, records, TEMPLATE_CSV_COLUMNS, "templates", format, TEMPLATE_CSV_TEXT_COLUMNS
     )
