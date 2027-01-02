@@ -586,8 +586,8 @@ def records_to_json(records: list[dict[str, Any]], resource: str) -> str:
 def _parse_csv(
     raw: str, columns: list[str], text_columns: set[str] | None = None
 ) -> list[dict[str, Any]]:
-    # read_csv_rows (issue #1574) reads every line ending, lifts the field limit for
-    # the read, and answers 422 for anything the csv module still refuses.
+    # read_csv_rows (issues #1574 and #2611) reads every line ending, lifts the field
+    # limit for the read, and answers 422 for a file that is not well formed.
     text_columns = text_columns or set()
     rows: list[dict[str, Any]] = []
     for row in read_csv_rows(raw):
