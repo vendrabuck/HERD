@@ -1,0 +1,1 @@
+- Fixed: a port is no longer shown as joined while it is out of its VLAN when a save joins it at the moment a retry removes it from the same VLAN number, which a reservation can have on two allocations after a cable joined two parts of its topology: the retry now leaves the removal to a later pass, or settles it with no call to the switch (issue #2679, WIRE-L2-10).
