@@ -501,6 +501,11 @@
       ],
       "type": "object"
     },
+    "ProvisionFailure": {
+      "properties": {},
+      "required": [],
+      "type": "string"
+    },
     "ProvisionResultRequest": {
       "properties": {
         "device_ids": "array",
@@ -522,6 +527,20 @@
         "applied",
         "reservation_id",
         "status"
+      ],
+      "type": "object"
+    },
+    "Provisioning": {
+      "properties": {
+        "failure": "anyOf",
+        "made": "integer",
+        "state": "string",
+        "wanted": "integer"
+      },
+      "required": [
+        "made",
+        "state",
+        "wanted"
       ],
       "type": "object"
     },
@@ -750,6 +769,7 @@
         "long_running_note": "anyOf",
         "modified_by": "anyOf",
         "owner_name": "string",
+        "provisioning": "anyOf",
         "purpose": "anyOf",
         "purpose_category": "anyOf",
         "purpose_category_set_at": "anyOf",

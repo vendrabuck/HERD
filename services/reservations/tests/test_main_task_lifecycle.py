@@ -864,8 +864,11 @@ async def test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate
     start = AsyncMock(return_value=True)
     outcome = SchemaInitOutcome(SchemaInitResult.ALREADY_MANAGED, missing)
 
+    hears = []
+
     async def fake_loop(interval_seconds=60, listening=None):
-        return None
+        if listening is not None:
+            hears.append(listening)
 
     async def stop_gate(app):
         order.append("stop gate")
@@ -900,6 +903,12 @@ async def test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate
             else:
                 start.assert_awaited_once_with(app)
             assert app.state.nats is nc
+            # The sweep is told whether that consumer hears execution (RES-PROGRESS-4).
+            await _spin()
+            (listening,) = hears
+            assert listening() is False
+            with patch("app.main.hears_execution", new=lambda of: of is app):
+                assert listening() is True
     assert order == ["stop gate", "stop consumer", "close relay connection"]
     if missing:
         assert app.state.consumer_schema_gate_task.cancelled()

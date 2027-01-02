@@ -96,6 +96,7 @@ async def failed_events(rid):
 CYCLES = [
     ("fresh, nothing heard", 899, None, None, None),
     ("nothing ever heard", 901, None, None, F.NOT_STARTED),
+    ("nothing ever heard, past the longest wait", DAY + 901, None, None, F.NOT_STARTED),
     ("waits behind work that goes on", 50_000, 30, None, None),
     ("waits behind work that stopped", 50_000, 901, None, F.NOT_STARTED),
     ("waited the longest time behind others", DAY + 901, 901, None, F.QUEUE_TOO_LONG),
@@ -350,6 +351,7 @@ def test_the_longest_wait_cannot_be_switched_off(monkeypatch, value):
 ANSWERS = [
     (PENDING_PROVISION, None, 0, None, ("waiting", 0, None)),
     (PENDING_PROVISION, S.MAKING, 2, None, ("making", 2, None)),
+    (PENDING_PROVISION, S.MAKING, 2, "stopped", ("making", 2, None)),
     (PENDING_PROVISION, S.RETRYING, 2, None, ("retrying", 2, None)),
     (PENDING_PROVISION, S.FINISHED, 4, None, ("finishing", 4, None)),
     (PENDING_PROVISION, S.GAVE_UP, 1, None, ("stopped", 1, None)),
