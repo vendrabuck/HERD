@@ -50,7 +50,7 @@ afterEach(() => {
   vi.clearAllMocks();
 });
 
-const hook = (nodes = NODES) => renderHook((props: Node<CanvasNodeData>[]) => useLineRefusals(props), { initialProps: nodes });
+const hook = (nodes = NODES) => renderHook((props: Node<CanvasNodeData>[]) => useLineRefusals(props, true), { initialProps: nodes });
 type Hook = ReturnType<typeof hook>["result"];
 const mouseUp = () => new MouseEvent("mouseup", { clientX: AT.x, clientY: AT.y });
 
@@ -113,7 +113,7 @@ describe("two clicks, a handle and then a node", () => {
   const start = (result: Hook, nodeId: string) =>
     act(() => result.current.onClickConnectStart(mouseUp(), { nodeId, handleId: "right", handleType: "source" }));
   const click = (result: Hook, id: string) =>
-    act(() => result.current.onNodeClick({} as ReactMouseEvent, NODES.find((n) => n.id === id)!));
+    act(() => result.current.onNodeClick!({} as ReactMouseEvent, NODES.find((n) => n.id === id)!));
 
   it("say the sentence on an instance, and only for the first click on one", () => {
     const { result } = hook();

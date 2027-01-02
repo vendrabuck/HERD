@@ -453,6 +453,19 @@ describe("a line to an instance", () => {
     nothingDrawn();
   });
 
+  // React Flow gives a node `pointer-events: all` as soon as it has a click handler, also on
+  // a canvas where nothing can be selected or moved.
+  it("is listened for while the canvas takes edits, and not on a read-only one", async () => {
+    startLab(full());
+    await openEditor();
+    expect(props().onNodeClick).toBeDefined();
+    fireEvent.click(screen.getByRole("button", { name: "History" }));
+    fireEvent.click(await screen.findByRole("button", { name: /^Preview/ }));
+    await screen.findByRole("button", { name: /^Exit preview/ });
+    expect(props().nodesConnectable).toBe(false);
+    expect(props().onNodeClick).toBeUndefined();
+  });
+
   it("that the stored canvas holds is still drawn", async () => {
     const line = { id: "l", source: "n-a", target: "n-vm1", data: { layer: "L2" } };
     const draft = { ...canvasOf(...ALL), edges: [line] } as unknown as Canvas;

@@ -1269,7 +1269,7 @@ function TopologyEditorInner() {
     [ownNodes]
   );
 
-  const lineRefusals = useLineRefusals(nodes);
+  const lineRefusals = useLineRefusals(nodes, !isReadOnly && canvasReady);
 
   // Issue #1323: ONE placement path for a palette item, whether it arrived by
   // a drop (at the pointer) or by a row's "Add to canvas" button (at the

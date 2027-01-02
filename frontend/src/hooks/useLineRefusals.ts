@@ -22,8 +22,11 @@ function nodeIdUnder(event: MouseEvent | TouchEvent): string | null | undefined 
   return node?.getAttribute("data-id");
 }
 
-/** What the canvas asks of a line a pointer draws, and what it says of one it refuses. */
-export function useLineRefusals(nodes: Node<CanvasNodeData>[]) {
+/**
+ * What the canvas asks of a line a pointer draws, and what it says of one it refuses.
+ * `takesLines` is false while the canvas takes no line (the page's `nodesConnectable`).
+ */
+export function useLineRefusals(nodes: Node<CanvasNodeData>[], takesLines: boolean) {
   // A true result no longer implies both endpoints are device nodes (ADR
   // 0012 "Attachments"): device-to-element is a valid connection too, and
   // skips the topology-type check since it only makes sense between two
@@ -90,5 +93,14 @@ export function useLineRefusals(nodes: Node<CanvasNodeData>[]) {
     [refuseInstance],
   );
 
-  return { isValidConnection, onConnectEnd, onClickConnectStart, onClickConnectEnd, onNodeClick };
+  return {
+    isValidConnection,
+    onConnectEnd,
+    onClickConnectStart,
+    onClickConnectEnd,
+    // React Flow lets the pointer through to the pane on a node that can be neither
+    // selected nor moved, unless it is given this: with it, a read-only canvas would
+    // offer the fields its nodes hold (TOPO-UIFORK-18).
+    onNodeClick: takesLines ? onNodeClick : undefined,
+  };
 }
