@@ -351,8 +351,8 @@ unauthenticated status route whether AI is usable and hides the AI buttons when 
   #2662). The SDKs hand over what an endpoint sent without checking it, so a count can be `null`, a
   text, or a fraction; a `null` was added to a running total after the model had answered, which
   was a `TypeError`. Both provider classes read each count through `reported_count`, for every call
-  and for a streamed turn, so the reply is used as one of an endpoint that reports no usage is: the
-  estimate of AI-QUOTA-3 is booked for it. A count of the input or the output that is none is
+  and for a streamed turn, so the reply is used as one of an endpoint that reports no usage is: when
+  neither count is one, the estimate of AI-QUOTA-3 is booked for it. A count of the input or the output that is none is
   logged as `ai_usage_count_unreadable`, with the count's name and the type of what came, unless
   the reply reports no usage at all; a cache count is not, since it is null where nothing was cached. \
   A reply whose content the provider class cannot read is an `AIError` that carries the tokens the
@@ -2881,17 +2881,18 @@ preview (section 8.12), and the reservations sweep and Classify now route
   a lost connection, no pooled connection), the end of a transaction, a signal that raises
   (AI-PURPOSE-7), the building of the request. It spent nothing, and it is logged as
   `ai_purpose_classification_failed_before_asking` with its traceback. The quota's read has 5
-  seconds (`GATE_TIMEOUT_S`), the wait for a pooled connection included, so that a pool that is
+  seconds (`GATE_TIMEOUT_S`), the wait for a pooled connection included, and giving up a connection that
+  hangs takes up to 2 more, so that a pool that is
   full or a database that hangs is answered before reservations stops waiting
-  (`PURPOSE_CLASSIFY_TIMEOUT_SECONDS`, 30 by default; set below this bound, such a state is a
-  timeout there again). Once a model was asked, such an error is a 500 with no word, for which
+  (`PURPOSE_CLASSIFY_TIMEOUT_SECONDS`, 30 by default; set below the two together, such a state
+  is a timeout there again). Once a model was asked, such an error is a 500 with no word, for which
   reservations counts an attempt (RES-PURPOSE-7), since only the attempts bound what each costs;
   tokens that cannot be booked are no such error (AI-QUOTA-9). The preview answers either as a
   500. \
   The `openai_compat` reply without choices counts as answered only when it reports
   tokens. The word is fixed: nothing of the model's or the provider's text is in it. \
   Enforced in: `services/common/herd_common/purpose_refusal.py` (`PurposeRefusal`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`PurposeRefused`, `_reason_of_failure`, `_REQUEST_REFUSED_STATUSES`, `_gate_before_gather`, `classify_purpose_internal`, `_classify_ended_reservation`, `GATE_TIMEOUT_S`); `services/ai-orchestrator/app/services/ai_client.py` (`asked_for_a_call`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`classify_purpose`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
-  Pinned by: `services/ai-orchestrator/tests/test_purpose_refusal_reasons.py` (`test_every_refusal_says_whose_it_is`, `test_a_refusal_books_every_request_that_was_answered`, `test_the_most_one_ask_can_spend`, `test_the_owners_quota_is_the_owners`, `test_no_provider_is_configured`, `test_the_table_holds_every_word`, `test_no_refusal_of_the_route_goes_out_without_its_word`); `services/ai-orchestrator/tests/test_purpose_fault_boundary.py` (`test_a_fault_before_the_first_request_has_its_word_and_asks_no_model`, `test_the_preview_answers_such_a_fault_as_before`, `test_a_fault_after_a_reply_is_a_500_that_asked_once`, `test_tokens_that_cannot_be_booked_do_not_lose_the_classification`); `services/ai-orchestrator/tests/test_purpose_gate_live_pg.py` (`test_a_database_fault_asks_no_model_however_often_it_is_met`, `test_a_connection_the_server_closed_asks_no_model`, `test_a_database_lost_while_the_model_works_takes_no_answer_away`)
+  Pinned by: `services/ai-orchestrator/tests/test_purpose_refusal_reasons.py` (`test_every_refusal_says_whose_it_is`, `test_a_refusal_books_every_request_that_was_answered`, `test_the_most_one_ask_can_spend`, `test_the_owners_quota_is_the_owners`, `test_no_provider_is_configured`, `test_the_table_holds_every_word`, `test_no_refusal_of_the_route_goes_out_without_its_word`); `services/ai-orchestrator/tests/test_purpose_fault_boundary.py` (`test_a_fault_before_the_first_request_has_its_word_and_asks_no_model`, `test_the_preview_answers_such_a_fault_as_before`, `test_a_fault_after_a_reply_is_a_500_that_asked_once`, `test_tokens_that_cannot_be_booked_do_not_lose_the_classification`, `test_a_database_that_hangs_leaves_the_model_half_of_the_time_reservations_waits`, `test_an_answer_that_counted_nothing_still_makes_the_failure_after_it_the_asks_own`); `services/ai-orchestrator/tests/test_purpose_gate_live_pg.py` (`test_a_database_fault_asks_no_model_however_often_it_is_met`, `test_a_connection_the_server_closed_asks_no_model`, `test_a_database_lost_while_the_model_works_takes_no_answer_away`)
 
 **Out of scope.** Storing, reviewing, accepting, or dismissing a suggestion, the sweep's
 schedule and attempt counting, and the Classify now route (`reservations.md`). Reporting by

@@ -231,6 +231,14 @@ async def test_a_connection_lost_as_the_transcript_read_ends_is_that_reads_failu
     assert "purpose_signal_transcripts_fetch_failed: OperationalError" in caplog.messages
 
 
+def test_a_database_that_hangs_leaves_the_model_half_of_the_time_reservations_waits():
+    """Reservations waits 30 seconds by default (PURPOSE_CLASSIFY_TIMEOUT_SECONDS). Each of the
+    two reads ends at its bound, and giving up a connection that hangs takes 2 seconds more."""
+    bounds = (purpose_classification.GATE_TIMEOUT_S, purpose_signals.TRANSCRIPT_TIMEOUT_S)
+    assert all(bound > 0 for bound in bounds)
+    assert sum(bound + 2 for bound in bounds) <= 15
+
+
 # --- After the reply ----------------------------------------------------------------
 
 
@@ -330,3 +338,30 @@ async def test_a_reply_that_cannot_be_read_costs_an_attempt_when_it_cost_tokens(
     )
     assert len(wire.requests) == 1
     assert await _booked() == (2 * tokens if tokens else 0)
+
+
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+async def test_an_answer_that_counted_nothing_still_makes_the_failure_after_it_the_asks_own(
+    wire_name,
+):
+    """An endpoint whose counts are `null` answers with scores nobody can use, and the second
+    try fails. A model worked on this ask, so an attempt is counted (RES-PURPOSE-7); read by the
+    counts alone, it would be asked for again without end."""
+    wire = _ask(wire_name)
+    wire.replies = [Calls(({**DISTRIBUTION, "distribution": []},), _ended(wire))]
+    create = wire._create
+
+    async def uncounted(**kwargs):
+        if not wire.replies:
+            wire.requests.append(kwargs)
+            raise ConnectionResetError
+        reply = await create(**kwargs)
+        reply.usage = SimpleNamespace(**dict.fromkeys(vars(reply.usage)))
+        return reply
+
+    wire._create = uncounted
+    client = AIClient(provider=wire.provider(), max_tokens=64)
+    app.dependency_overrides[get_ai_client] = lambda: client
+    status, body = await _answer()
+    assert (status, json.loads(body)["reason"]) == (502, "answer_unusable")
+    assert len(wire.requests) == 2
