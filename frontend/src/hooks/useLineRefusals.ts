@@ -1,8 +1,26 @@
-import { useCallback } from "react";
-import type { Connection, IsValidConnection, Node } from "@xyflow/react";
+import { useCallback, useRef } from "react";
+import type {
+  Connection,
+  IsValidConnection,
+  Node,
+  NodeMouseHandler,
+  OnConnectEnd,
+  OnConnectStart,
+} from "@xyflow/react";
 import toast from "react-hot-toast";
-import { connectionRefusal } from "@/lib/canvasConnect";
+import { connectionRefusal, type ConnectionRefusal } from "@/lib/canvasConnect";
+import { isInstanceNode } from "@/lib/canvasNodes";
 import type { CanvasNodeData } from "@/types/topology.types";
+
+function toastRefusal({ message, toastId: id, className }: ConnectionRefusal): void {
+  toast.error(message, className ? { id, className } : { id });
+}
+
+function nodeIdUnder(event: MouseEvent | TouchEvent): string | null | undefined {
+  const { clientX, clientY } = "changedTouches" in event ? event.changedTouches[0] : event;
+  const node = document.elementFromPoint(clientX, clientY)?.closest(".react-flow__node");
+  return node?.getAttribute("data-id");
+}
 
 /** What the canvas asks of a line a pointer draws, and what it says of one it refuses. */
 export function useLineRefusals(nodes: Node<CanvasNodeData>[]) {
@@ -26,7 +44,7 @@ export function useLineRefusals(nodes: Node<CanvasNodeData>[]) {
       // branches in handleConnect to ElementAttachDialog.
       const refusal = connectionRefusal(sourceNode, targetNode);
       if (refusal) {
-        toast.error(refusal.message, { id: refusal.toastId });
+        toastRefusal(refusal);
         return false;
       }
       return true;
@@ -34,5 +52,45 @@ export function useLineRefusals(nodes: Node<CanvasNodeData>[]) {
     [nodes],
   );
 
-  return { isValidConnection };
+  // React Flow asks isValidConnection about connectable handles only, and a
+  // dynamic instance has none, so a line that ends on one is answered here
+  // (TOPO-INST-6): once, where it ends, not while it passes over.
+  const refuseInstance = useCallback(
+    (fromId: string | null | undefined, toId: string | null | undefined) => {
+      const from = nodes.find((n) => n.id === fromId);
+      const to = nodes.find((n) => n.id === toId);
+      if (!from || !to || !isInstanceNode(to)) return;
+      const refusal = connectionRefusal(from, to);
+      if (refusal) toastRefusal(refusal);
+    },
+    [nodes],
+  );
+
+  // A drag: the node whose handle React Flow took, else the one under the pointer.
+  const onConnectEnd: OnConnectEnd = useCallback(
+    (event, { isValid, fromNode, toNode }) => {
+      if (!isValid) refuseInstance(fromNode?.id, toNode?.id ?? nodeIdUnder(event));
+    },
+    [refuseInstance],
+  );
+
+  // Two clicks: one on a handle starts a line, and the next on an instance is
+  // answered as its end. Only once, so that later clicks select it in silence.
+  const clickedFrom = useRef<string | null>(null);
+  const onClickConnectStart: OnConnectStart = useCallback((_event, { nodeId }) => {
+    clickedFrom.current = nodeId;
+  }, []);
+  const onClickConnectEnd = useCallback(() => {
+    clickedFrom.current = null;
+  }, []);
+  const onNodeClick: NodeMouseHandler<Node<CanvasNodeData>> = useCallback(
+    (_event, node) => {
+      if (!isInstanceNode(node)) return;
+      refuseInstance(clickedFrom.current, node.id);
+      clickedFrom.current = null;
+    },
+    [refuseInstance],
+  );
+
+  return { isValidConnection, onConnectEnd, onClickConnectStart, onClickConnectEnd, onNodeClick };
 }

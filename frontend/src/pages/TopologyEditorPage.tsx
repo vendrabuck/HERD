@@ -87,6 +87,7 @@ import {
 import { persistableCanvasOf, previewCanvasOf, stripTransientEdgeFields } from "@/lib/canvasPersist";
 import { dismissLeftOutProposal, toastLeftOutProposal } from "@/lib/leftOutProposal";
 import {
+  connectionRefusal,
   connectSelectedState,
   facingHandles,
   multiSelectionKey,
@@ -1268,7 +1269,7 @@ function TopologyEditorInner() {
     [ownNodes]
   );
 
-  const { isValidConnection } = useLineRefusals(nodes);
+  const lineRefusals = useLineRefusals(nodes);
 
   // Issue #1323: ONE placement path for a palette item, whether it arrived by
   // a drop (at the pointer) or by a row's "Add to canvas" button (at the
@@ -1446,18 +1447,12 @@ function TopologyEditorInner() {
       const sourceNode = nodes.find((n) => n.id === connection.source);
       const targetNode = nodes.find((n) => n.id === connection.target);
       if (!sourceNode || !targetNode) return;
-      // isValidConnection already refuses these with a toast; guard again so a
-      // placeholder can never reach the port-selection modal.
-      if (isDynamicPlaceholder(sourceNode) || isDynamicPlaceholder(targetNode)) return;
-      // Issue #989: isValidConnection refuses a device-less node with a toast;
-      // guard again so neither dialog ever reads `.device` off one.
-      if ([sourceNode, targetNode].some((n) => !isNetworkElement(n) && !isDeviceNode(n))) return;
+      // useLineRefusals already refuses these with a toast; asked again so a
+      // refused pair can never reach a dialog, which reads `.device` off a node.
+      if (connectionRefusal(sourceNode, targetNode)) return;
 
       // ADR 0012 "Editing surface": device-to-element opens ElementAttachDialog.
-      // isValidConnection already refuses element-to-element with a toast;
-      // guard again here so it can never reach either modal.
       if (isNetworkElement(sourceNode) || isNetworkElement(targetNode)) {
-        if (isNetworkElement(sourceNode) && isNetworkElement(targetNode)) return;
         const elementNode = isNetworkElement(sourceNode) ? sourceNode : targetNode;
         const deviceNode = isNetworkElement(sourceNode) ? targetNode : sourceNode;
         // Issue #1784: the stored element and its fields can be null or absent,
@@ -2551,7 +2546,7 @@ function TopologyEditorInner() {
               <span
                 id="connect-selected-note"
                 aria-live="polite"
-                className="text-xs text-gray-500 max-w-[16rem] leading-tight"
+                className={`text-xs text-gray-500 max-w-[16rem] leading-tight ${BREAK_ANYWHERE_CLASS}`}
               >
                 {connectSelected.note}
               </span>
@@ -2761,7 +2756,7 @@ function TopologyEditorInner() {
             onNodesDelete={handleNodesDelete}
             onBeforeDelete={handleBeforeDelete}
             onConnect={handleConnect}
-            isValidConnection={isValidConnection}
+            {...lineRefusals}
             nodeTypes={CANVAS_NODE_TYPES}
             edgeTypes={CANVAS_EDGE_TYPES}
             connectionMode={ConnectionMode.Loose}

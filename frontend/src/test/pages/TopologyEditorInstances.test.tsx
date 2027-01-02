@@ -403,3 +403,62 @@ it("opens with no topology to read, for a reservation that names none", async ()
   expect(lab.topologyReads).toBe(0);
   expect(await commit(lab)).toEqual(["save"]);
 });
+
+describe("a line to an instance", () => {
+  const SENTENCE = "\u2068name-of-vm1\u2069 has no network port HERD can connect.";
+  const props = () => flow.props as ReactFlowProps<Node, Edge>;
+  const select = (...ids: string[]) =>
+    act(() => useTopologyStore.setState((s) => ({ nodes: s.nodes.map((n) => ({ ...n, selected: ids.includes(n.id.slice(2)) })) })));
+  const nothingDrawn = () => {
+    expect(useTopologyStore.getState().edges).toEqual([]);
+    expect(document.querySelector("dialog[open]")).toBeNull();
+  };
+
+  it.each([
+    ["two instances", ["vm1", "vm2"]],
+    ["an instance and a physical device", ["a", "vm1"]],
+  ])("Connect selected with %s is off, described by the sentence, and draws nothing", async (_what, ids) => {
+    startLab(full());
+    await openEditor();
+    select(...ids);
+    const button = screen.getByRole("button", { name: "Connect selected" });
+    expect(button).toHaveAttribute("aria-disabled", "true");
+    expect(button).toHaveAccessibleDescription(SENTENCE);
+    const note = screen.getByText(SENTENCE);
+    expect(note).toHaveAttribute("aria-live", "polite");
+    expect(note).toHaveClass("[overflow-wrap:anywhere]");
+    fireEvent.click(button);
+    nothingDrawn();
+  });
+
+  it("a drag that ends on one, or two clicks, says the sentence and draws nothing", async () => {
+    startLab(full());
+    await openEditor();
+    const [from, to] = ["a", "vm1"].map((id) => ({ id: `n-${id}` }));
+    const ended = { isValid: false, fromNode: from, toNode: to } as unknown as Parameters<NonNullable<ReactFlowProps["onConnectEnd"]>>[1];
+    act(() => props().onConnectEnd!(new MouseEvent("mouseup"), ended));
+    expect(errorTexts()).toEqual([SENTENCE]);
+    act(() => {
+      props().onClickConnectStart!(new MouseEvent("click"), { nodeId: from.id, handleId: "right", handleType: "source" });
+      props().onNodeClick!({} as React.MouseEvent, props().nodes!.find((n) => n.id === to.id)!);
+    });
+    expect(errorTexts()).toEqual([SENTENCE, SENTENCE]);
+    nothingDrawn();
+  });
+
+  it("opens no dialog even when React Flow hands the page such a line", async () => {
+    startLab(full());
+    await openEditor();
+    act(() => props().onConnect!({ source: "n-vm1", target: "n-vm2", sourceHandle: null, targetHandle: null }));
+    nothingDrawn();
+  });
+
+  it("that the stored canvas holds is still drawn", async () => {
+    const line = { id: "l", source: "n-a", target: "n-vm1", data: { layer: "L2" } };
+    const draft = { ...canvasOf(...ALL), edges: [line] } as unknown as Canvas;
+    startLab({ ...full(), draft });
+    await openEditor();
+    expect(props().edges!.map((e) => e.id)).toEqual(["l"]);
+    expect(errorTexts()).toEqual([]);
+  });
+});
