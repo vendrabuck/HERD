@@ -238,6 +238,20 @@ async def test_a_named_device_stays_a_layer_2_switch(lab, by, to, named):
         assert (resp.status_code, now) == (200, to), resp.text
 
 
+@pytest.mark.parametrize("by", ["the template's driver", "the driver's type"])
+async def test_a_device_nobody_names_may_change_its_type_beside_a_named_one(lab, by):
+    bridge, other = await lab.device("bridge"), await lab.device("other")
+    await lab.hypervisor("h", switch_device_id=uuid.UUID(bridge["id"]))
+    if by == "the template's driver":
+        body = {"driver_id": await lab.driver("Management")}
+        await lab.send("PUT", f"/templates/{other['template_id']}", 200, json=body)
+    else:
+        body = {"connection_type": "Management"}
+        await lab.send("PUT", f"/drivers/{other['driver_id']}", 200, json=body)
+    read = (await lab.send("GET", f"/devices/{other['id']}", 200)).json()
+    assert read["connection_type"] == "Management"
+
+
 async def test_other_edits_of_a_named_device_its_template_and_its_driver_go_on(lab):
     device = await lab.device("bridge")
     await lab.hypervisor("h", switch_device_id=uuid.UUID(device["id"]))

@@ -18,7 +18,7 @@ unique. The identity keys are:
 | Resource | Identity key | Foreign references resolved by |
 |---|---|---|
 | device | `name` | template by `template_name`; resolved against this instance's templates |
-| template | `name` | driver by `driver_name` and, for a dynamic template, hypervisor by `hypervisor_name`; resolved against this instance's drivers and hypervisors |
+| template | `name` | driver by `driver_name` and, for a dynamic template, hypervisor by `hypervisor_name` and port template by `port_template_name`; resolved against this instance's drivers, hypervisors, and port templates |
 | topology | `id` (`topology_id` in a CSV), else `name` | each canvas device node by device `name`; resolved against this instance's inventory over HTTP |
 
 For a device or a template the key is the name exactly as the file writes it, spaces at
@@ -277,7 +277,7 @@ report does not point it out: before you import a file written by hand, read the
 `identity` of the rows a dry run would create (the web dialog only counts them).
 
 A name that refers to something else (a device row's `template_name`, a template row's
-`driver_name` and `hypervisor_name`) is looked up as the row writes it, upper and lower
+`driver_name`, `hypervisor_name`, and `port_template_name`) is looked up as the row writes it, upper and lower
 case and spaces included, and only when nothing has that name, with the spaces at its ends
 removed. So take care when you move `Twin` and `Twin ` to an instance that has neither:
 the template import creates `Twin` and rejects `Twin `, and a device row that names
@@ -463,6 +463,7 @@ A row for a new device must carry
       "template_type": "device",
       "driver_name": "arista-eos",
       "hypervisor_name": null,
+      "port_template_name": null,
       "exclusive": true,
       "icon": null,
       "description": "Top-of-rack switch",
@@ -483,8 +484,8 @@ A row for a new device must carry
 }
 ```
 
-CSV column order: `name, template_type, driver_name, hypervisor_name, exclusive,
-icon, description, vendor, model, part_number, sections, poll_interval_seconds`.
+CSV column order: `name, template_type, driver_name, hypervisor_name,
+port_template_name, exclusive, icon, description, vendor, model, part_number, sections, poll_interval_seconds`.
 `sections` is the JSON section/field definition list encoded into a single cell.
 `template_type` is `device`, `port`, or `dynamic`, and `device` when empty.
 `driver_name` is empty for a port template; a device template must resolve a
@@ -494,9 +495,9 @@ A row whose `name` matches an existing template updates it (unless the import is
 [create-only](#creating-only)), and only the columns the
 row carries with a value are written, as for devices: an empty column keeps the stored
 value, so an import cannot clear one. An empty `sections` list, `[]`, counts as empty: it
-keeps the stored sections. A `driver_name` or `hypervisor_name` of nothing but white
-space counts as empty too, for a new template and an existing one, unless a driver or
-hypervisor has exactly that name. Nor can an import change a template's type: a row that carries
+keeps the stored sections. A `driver_name`, `hypervisor_name`, or `port_template_name` of
+nothing but white space counts as empty too, for a new template and an existing one, unless
+a driver, hypervisor, or port template has exactly that name. Nor can an import change a template's type: a row that carries
 another `template_type` than the template's is rejected, in a dry run too, with none of
 its values written: `the template is of type 'device' and the row says 'port'; an import
 cannot change a template's type`. A `template_type` that is none of the three, `Device`
@@ -531,6 +532,14 @@ column moves the template to the named hypervisor; leaving it empty keeps the st
 one. A file exported before this column existed still imports: the missing column
 reads as empty. The hypervisor's endpoint and credential are not exported; register
 the hypervisor on the target instance first.
+
+`port_template_name` (issue #2653) is set only on a `dynamic` template that names the port
+template its instances' ports are made from; it is empty or null for every other one. On
+import it resolves against this instance's templates of type `port`, and an unknown name, or
+the name of a template of another type, rejects the row with `port template not found by
+name: '<name>'`. The same file may hold the port template, before or after the row that
+names it: the import writes it first. Leaving the cell empty keeps the stored port template,
+so an import cannot clear it. A file exported before this column existed still imports.
 
 ### Topologies
 
