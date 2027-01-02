@@ -112,10 +112,11 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
         restoredRef.current = new Set();
         savedRef.current = null;
       },
-      /** A Commit added these to the reservation, or may have; its save comes after. */
-      added(ids: readonly string[]) {
+      /** These joined the reservation before a Commit's save, or may have; `own` are the ones
+       * the Commit itself added, and not somebody else meanwhile. */
+      added(ids: readonly string[], own: readonly string[]) {
         hold(ids);
-        ids.forEach((id) => unsettledRef.current.add(same(id)));
+        own.forEach((id) => unsettledRef.current.add(same(id)));
       },
       /** A Commit's canvas was saved. `owed` are the devices it took off that are still
        * booked: they stay taken off until the reservation has let them go. */

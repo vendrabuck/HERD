@@ -15,7 +15,7 @@ export const OVERWRITE_RELEASES_NOTHING_TEXT = "Overwrite releases no line, rout
 
 /** Before the names of the devices the refused Commit had already added. */
 export const ALREADY_ADDED_LABEL =
-  "Added to the reservation before this Commit was refused, and still on it until your next Commit:";
+  "Added to the reservation before this Commit was refused. Your next Commit from this editor takes off each one the canvas does not draw then:";
 
 export function reloadedText(version: number): string {
   return `v${version} is on the canvas. The changes that were on this screen were dropped.`;

@@ -356,13 +356,33 @@ describe("Reload", () => {
     expect(fork.patches).toEqual([["a", "b", "c", "d"]]);
     await waitFor(() =>
       expect(dialog()!.textContent).toContain(
-        "Added to the reservation before this Commit was refused, and still on it until your next Commit: name-of-d",
+        "Added to the reservation before this Commit was refused. Your next Commit from this editor takes off each one the canvas does not draw then: name-of-d",
       ),
     );
     press("Reload");
     await closes();
     await commit(fork);
     await waitFor(() => expect(fork.patches.at(-1)).toEqual(["a", "b", "c"]));
+  });
+
+  it.each([
+    ["", "cd"],
+    [", though the canvas spells its id in capitals", "cD"],
+  ])("leaves a device somebody else booked meanwhile on the reservation, and the dialog does not claim it%s", async (_how, line) => {
+    const fork = start({ booked: ["a", "b", "c"] });
+    fork.undrawn = ["d"];
+    await openEditor(fork);
+    draw(fork, "ab", line);
+    // Booked with Edit Resources, and not drawn by the version committed after it.
+    fork.booked.push("d");
+    fork.anotherEditorCommits("ab", "bc");
+    fork.versions.at(-1)!.canvas.nodes = fork.canvas().nodes.filter((n) => n.id !== "d");
+    await commit(fork);
+    expect(dialog()!.textContent).not.toContain("Added to the reservation");
+    press("Reload");
+    await closes();
+    expect((await commit(fork)).status).toBe(200);
+    expect(new Set(fork.booked.map((id) => id.toLowerCase()))).toEqual(new Set(["a", "b", "c", "d"]));
   });
 
   it("that fails keeps the dialog and the drawing", async () => {

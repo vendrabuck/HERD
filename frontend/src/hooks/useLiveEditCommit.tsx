@@ -112,6 +112,7 @@ interface Commit extends LiveEditCommitInputs {
 
 /** A Commit whose canvas is ready to go: its new devices are on the reservation. */
 interface ReadyCommit extends Commit {
+  /** The devices this Commit itself put on the reservation. */
   added: string[];
   /** The booked devices that leave once the canvas is stored. */
   takenOff: string[];
@@ -218,27 +219,30 @@ async function devicesTakenOff(commit: Commit): Promise<string[] | null> {
 
 /**
  * Adds the newly drawn devices to the reservation, and takes none off: one taken off the
- * canvas leaves after the save. Whether the save may go out: it would be refused for a
- * device the reservation does not hold (issue #701).
+ * canvas leaves after the save. The ones it added itself, without one somebody else booked
+ * since the page read the reservation; or null when the save may not go out: it would be
+ * refused for a device the reservation does not hold (issue #701).
  */
-async function addDevices(commit: Commit, added: string[]): Promise<boolean> {
+async function addDevices(commit: Commit, added: string[]): Promise<string[] | null> {
   const { deviceIds, devicesHeld } = commit;
   let booked: string[];
   try {
     booked = await commit.readBooked();
   } catch {
     toast.error(RESERVATION_UNREAD_COMMIT_TEXT);
-    return false;
+    return null;
   }
+  // A canvas stored through the API may spell an id in capitals; the reservation does not.
+  const own = added.filter((deviceId) => !booked.includes(deviceId.toLowerCase()));
   try {
     await commit.sendDeviceSet([...new Set([...booked, ...deviceIds])]);
-    devicesHeld.added(added);
-    return true;
+    devicesHeld.added(added, own);
+    return own;
   } catch (err) {
     // They may be booked all the same: taking one off the canvas again takes it off the
     // reservation, whose set is read again for that.
     if (!knownUnchanged(responseStatus(err))) {
-      devicesHeld.added(added);
+      devicesHeld.added(added, own);
       void commit.readBooked().catch(() => undefined);
     }
     toastReservationSaveFailure(
@@ -247,7 +251,7 @@ async function addDevices(commit: Commit, added: string[]): Promise<boolean> {
       commit.nameOf,
       COMMIT_WITHOUT_NEW_DEVICES_TEXT,
     );
-    return false;
+    return null;
   }
 }
 
@@ -379,8 +383,9 @@ async function removeDevices(commit: Commit, removed: string[]): Promise<void> {
 async function carryOut(commit: Commit, added: string[]): Promise<void> {
   const takenOff = await devicesTakenOff(commit);
   if (takenOff === null) return;
-  if (added.length > 0 && !(await addDevices(commit, added))) return;
-  await storeCanvas({ ...commit, added, takenOff });
+  const own = added.length > 0 ? await addDevices(commit, added) : [];
+  if (own === null) return;
+  await storeCanvas({ ...commit, added: own, takenOff });
 }
 
 /** The steps from the save on, which Overwrite takes again, naming the version it is `over`. */
