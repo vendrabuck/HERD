@@ -41,6 +41,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import httpx
+import pytest
 from playwright.sync_api import expect
 
 from .conftest import HOST_BASE_URL, pw_click_for_response, pw_login, pw_toast_gone
@@ -418,9 +419,21 @@ def _unreadable_import(name: str) -> tuple[bytes, str]:
     raise AssertionError("the truncated document parsed; the test file is wrong")
 
 
-def _import_unreadable_file(page, path: str, label: str, name: str) -> None:
-    """Open the import dialog on `path`, commit the cut-off file, assert the reason."""
-    file_bytes, expected = _unreadable_import(name)
+def _malformed_csv(name: str) -> tuple[bytes, str]:
+    """A CSV of two devices, the first of which leaves a quotation mark open (issue #2611),
+    and the 422 detail."""
+    text = f'name,template_name,topology_type\n{name},"no-template,PHYSICAL\n{name}-2,t,PHYSICAL\n'
+    return text.encode(), (
+        "Invalid CSV: the row that begins on line 2 could not be read: a quotation mark is "
+        "opened and not closed. Nothing was imported; fix the file and retry"
+    )
+
+
+def _import_unreadable_file(
+    page, path: str, label: str, name: str, unreadable=_unreadable_import, fmt: str = "json"
+) -> None:
+    """Open the import dialog on `path`, commit the unreadable file, assert the reason."""
+    file_bytes, expected = unreadable(name)
     page.goto(f"{HOST_BASE_URL}{path}")
     import_btn = page.get_by_role("button", name="Import", exact=True)
     expect(import_btn).to_be_visible()
@@ -430,8 +443,9 @@ def _import_unreadable_file(page, path: str, label: str, name: str) -> None:
     expect(dialog.get_by_text(f"Import {label}")).to_be_visible()
     page.set_input_files(
         "#bulk-file",
-        files=[{"name": f"{label}-bad.json", "mimeType": "application/json", "buffer": file_bytes}],
+        files=[{"name": f"{label}-bad.{fmt}", "mimeType": "text/plain", "buffer": file_bytes}],
     )
+    expect(page.locator("#bulk-format")).to_have_value(fmt)
     # Import now, not a dry run: even a committed run of a refused file writes nothing.
     dialog.get_by_role("button", name="Import now", exact=True).click()
     expect(dialog.get_by_role("alert")).to_have_text(expected)
@@ -439,10 +453,15 @@ def _import_unreadable_file(page, path: str, label: str, name: str) -> None:
     expect(dialog.locator('[role="status"]')).to_have_count(0)
 
 
-def test_bulk_device_import_dialog_shows_the_servers_reason_for_a_refused_file(pw_page):
+@pytest.mark.parametrize(
+    "unreadable, fmt", [(_unreadable_import, "json"), (_malformed_csv, "csv")], ids=["json", "csv"]
+)
+def test_bulk_device_import_dialog_shows_the_servers_reason_for_a_refused_file(
+    pw_page, unreadable, fmt
+):
     pw_login(pw_page)
     device_name = f"pw-bulk-bad-dev-{uuid.uuid4().hex[:8]}"
-    _import_unreadable_file(pw_page, "/inventory", "devices", device_name)
+    _import_unreadable_file(pw_page, "/inventory", "devices", device_name, unreadable, fmt)
 
     found = _api(
         pw_page, "GET", "/inventory/devices", params={"search": device_name, "limit": 50}
