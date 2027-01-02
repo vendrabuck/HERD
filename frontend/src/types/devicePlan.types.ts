@@ -138,8 +138,7 @@ export interface PlannedTemplateSection {
   fields: PlannedTemplateField[];
 }
 
-// The template a plan creates, as it will be stored, and what became of it (issue #2622). No
-// page shows one yet, and `isDevicePlan` refuses a plan that has one.
+// The template a plan creates, as it will be stored, and what became of it (issue #2622).
 export interface PlannedTemplate {
   name: string;
   driver_id: string;
@@ -159,8 +158,6 @@ export interface PlannedTemplate {
 }
 
 export interface DevicePlan extends DevicePlanSummary {
-  // `isDevicePlan` takes no plan without one.
-  topology_type: DevicePlanTopologyType;
   fingerprint: string;
   fields: DevicePlanField[];
   rows: DevicePlanRow[];
@@ -219,8 +216,7 @@ export interface DevicePlanTableColumns {
 }
 
 // A template the assistant proposes from a description (issue #2622, section 8.18). It is no
-// plan: HERD has stored nothing of it, and the person corrects it first. No page asks for one
-// yet.
+// plan: HERD has stored nothing of it, and the person corrects it first.
 export interface ProposedTemplateRequest {
   text: string;
 }
@@ -236,8 +232,8 @@ export interface ProposedTemplateField {
   type: "string" | "number" | "boolean" | "dropdown" | "password";
   required: boolean;
   options: ProposedTemplateChoice[] | null;
-  // Whether the field holds a secret is the person's to say. True answers the question "yes"
-  // beforehand, null leaves it open, and there is no "no".
+  // Whether the field holds a secret is the person's to say. True says that its kind or its name
+  // points to one, and there is no "no". The page shows it beside the question and answers nothing.
   secret: true | null;
 }
 
@@ -305,6 +301,12 @@ export interface DevicePlanPage {
 
 export interface DraftDevicePlanRequest {
   template_id: string;
+  topology_type: DevicePlanTopologyType;
+  text: string;
+}
+
+// Devices on the template the plan of the path creates.
+export interface DraftDevicesOnPlanRequest {
   topology_type: DevicePlanTopologyType;
   text: string;
 }

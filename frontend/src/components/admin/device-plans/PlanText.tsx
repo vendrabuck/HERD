@@ -48,6 +48,7 @@ export function ModelTextBox({
   id,
   label,
   hint,
+  warning = NO_SECRETS_TEXT,
   value,
   onChange,
   max,
@@ -57,6 +58,8 @@ export function ModelTextBox({
   id: string;
   label: string;
   hint: string;
+  /** What must not be pasted, where the text does not go into a plan. */
+  warning?: string;
   value: string;
   onChange: (value: string) => void;
   max: number;
@@ -73,7 +76,7 @@ export function ModelTextBox({
         {hint}
       </p>
       <p id={`${id}-secrets`} className="text-xs text-amber-800 mb-1">
-        {NO_SECRETS_TEXT}
+        {warning}
       </p>
       <textarea
         id={id}
@@ -91,5 +94,38 @@ export function ModelTextBox({
         {used} of {max} characters{used > max && ". Shorten the text to send it."}
       </p>
     </div>
+  );
+}
+
+/** The lines the credential mask cut, with their text while the page still has it. */
+export function MaskedLines({
+  lines,
+  text,
+  of = "the plan",
+}: {
+  lines: readonly number[];
+  text: string | null;
+  /** What to compare the lines with. */
+  of?: string;
+}) {
+  if (lines.length === 0) return null;
+  const held = text?.split("\n");
+  return (
+    <PlanNotice tone="warning">
+      <p>
+        HERD hid a credential from the AI model, and with it the rest of {lines.length === 1 ? "its line" : "each line"}:{" "}
+        {lines.length === 1 ? "line" : "lines"} {lines.join(", ")} of the text. Check what {of} says of{" "}
+        {lines.length === 1 ? "it" : "them"}. Next time leave a password out, or put it last on its line.
+      </p>
+      {held && (
+        <ul className="mt-2 font-mono text-xs">
+          {lines.map((line) => (
+            <li key={line} className="whitespace-pre-wrap">
+              {line}: <bdi>{held[line - 1] ?? ""}</bdi>
+            </li>
+          ))}
+        </ul>
+      )}
+    </PlanNotice>
   );
 }

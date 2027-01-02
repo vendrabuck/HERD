@@ -5,14 +5,16 @@ import { Button } from "@/components/ui/Button";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { usePlannableTemplates } from "@/hooks/usePlannableTemplates";
 import { isSendable, PLAN_DEVICES_MAX, PLAN_TEXT_MAX } from "@/lib/devicePlans";
-import type { DraftDevicePlanRequest } from "@/types/devicePlan.types";
-import type { DeviceTemplate } from "@/types/template.types";
+import type { DevicePlan, DraftDevicePlanRequest } from "@/types/devicePlan.types";
+import { templateOfPlan, type DraftTemplate } from "@/lib/devicePlanTables";
 
 /**
  * What a draft is made from: a text, or a table (`table`, in place of the text). The page keeps
  * what is typed, so it outlives a look at a plan. Nothing of it changes while a draft is out.
+ * With `on` the devices go on the template that plan creates, and no stored one is picked.
  */
 export function DraftPlanForm({
+  on = null,
   draft,
   onChange,
   onDraft,
@@ -23,6 +25,7 @@ export function DraftPlanForm({
   onKind,
   table,
 }: {
+  on?: DevicePlan | null;
   draft: DraftDevicePlanRequest;
   onChange: (draft: DraftDevicePlanRequest) => void;
   onDraft: () => void;
@@ -33,10 +36,11 @@ export function DraftPlanForm({
   isTable: boolean;
   onKind: (isTable: boolean) => void;
   /** The form of a table for the template picked. */
-  table: (template: DeviceTemplate | null) => ReactNode;
+  table: (template: DraftTemplate | null) => ReactNode;
 }) {
   const templates = usePlannableTemplates(draft.template_id);
-  const canDraft = templates.picked !== null && isSendable(draft.text, PLAN_TEXT_MAX) && aiOffReason === null;
+  const picked: DraftTemplate | null = on === null ? templates.picked : templateOfPlan(on);
+  const canDraft = picked !== null && isSendable(draft.text, PLAN_TEXT_MAX) && aiOffReason === null;
 
   return (
     <Card>
@@ -47,9 +51,9 @@ export function DraftPlanForm({
           <Kind label="In your own words" isPicked={!isTable} disabled={isPending} onPick={() => onKind(false)} />
           <Kind label="As a table or a CSV file" isPicked={isTable} disabled={isPending} onPick={() => onKind(true)} />
         </fieldset>
-        <PlanBasis templates={templates} draft={draft} onChange={onChange} disabled={isPending} />
+        <PlanBasis on={on} templates={templates} draft={draft} onChange={onChange} disabled={isPending} />
         {isTable ? (
-          table(templates.picked)
+          table(picked)
         ) : (
           <>
             <ModelTextBox

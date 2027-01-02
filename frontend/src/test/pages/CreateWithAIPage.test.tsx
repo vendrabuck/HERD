@@ -25,6 +25,7 @@ import {
   FIELDS,
   passwordBox,
   plan,
+  planOfBoth,
   PLAN_A,
   PLAN_B,
   refusedWith,
@@ -32,7 +33,6 @@ import {
   row,
   stored,
   template,
-  templatePlan,
   type Answer,
   type RouteName,
 } from "../fixtures/devicePlans";
@@ -406,19 +406,18 @@ describe("Create with AI: what a refinement changed (AI-PLAN-20)", () => {
     expect(states).toEqual(["Not confirmed", "Not confirmedreplaced by a later plan", "Done"]);
   });
 
-  const creatingATemplate: [string, unknown][] = [
-    ["alone", templatePlan()],
-    ["with devices on it", templatePlan({ rows: [row(1)], devices: 1, topology_type: "PHYSICAL" })],
-  ];
-  it.each(creatingATemplate)("a plan that creates a template, %s, is in the list, and opened it is neither shown nor confirmed", async (_how, made) => {
-    const service = fakeService(plan({ id: PLAN_B }), made as never);
+  // The service's next kind of plan: the page has no place for a device group.
+  it.each([
+    ["on a stored template", plan()],
+    ["on a template of its own", planOfBoth()],
+  ])("a plan with a device group, %s, is in the list, and opened it is neither shown nor confirmed", async (_how, made) => {
+    const service = fakeService({ ...made, groups: 1, new_groups: [{ name: "Leaves" }] } as never);
     const { user } = renderCreateWithAI(PLAN_A);
     expect(await screen.findByText(/Could not load the plan.*could not be read/)).toBeInTheDocument();
     expect(screen.queryByRole("button", { name: /^(Create \d|Refine)/ })).toBeNull();
     expect(screen.queryByRole("heading", { name: /^Plan of/ })).toBeNull();
     await user.click(screen.getByRole("link", { name: "Back to all plans" }));
-    expect(await screen.findByRole("link", { name: /from Arista 7280/ })).toBeInTheDocument();
-    expect(screen.getByRole("link", { name: /2 devices from/ })).toBeInTheDocument();
+    expect(await screen.findByRole("link", { name: /2 devices/ })).toBeInTheDocument();
     expect(service.bodiesOf("confirm")).toEqual([]);
   });
 

@@ -5,9 +5,9 @@ import { PlanReview, type HeldTable, type HeldText } from "@/components/admin/de
 import { ReadFailure } from "@/components/ui/ReadFailure";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
 import type { LostAnswers } from "@/hooks/useLostAnswers";
-import { PLAN_GONE_TEXT, planInFlightSince } from "@/lib/devicePlans";
+import { planGoneText, planInFlightSince } from "@/lib/devicePlans";
 import { loadState } from "@/lib/loadState";
-import type { DevicePlan } from "@/types/devicePlan.types";
+import type { DevicePlan, PlannedTemplate } from "@/types/devicePlan.types";
 
 /** The plan the address names, as the service has it now. Mounted once for each plan. */
 export function PlanView({
@@ -17,6 +17,7 @@ export function PlanView({
   aiOffReason,
   lost,
   heldTable,
+  onChangeTemplate,
 }: {
   id: string;
   heldText: HeldText | null;
@@ -24,12 +25,13 @@ export function PlanView({
   aiOffReason: string | null;
   lost: LostAnswers;
   heldTable: HeldTable;
+  onChangeTemplate: (template: PlannedTemplate) => void;
 }) {
   const confirmLostAt = lost.confirms.get(id) ?? null;
   const { query, isGone } = useDevicePlan(id, confirmLostAt);
   const state = loadState(useHeldFailure(query));
   // Read before, so it was there. One that never was is told in the service's words below.
-  if (isGone && query.data !== undefined) return <EndNotice>{PLAN_GONE_TEXT}</EndNotice>;
+  if (isGone && query.data !== undefined) return <EndNotice>{planGoneText(query.data)}</EndNotice>;
   return (
     <div className="space-y-4">
       <ReadFailure what="the plan" query={query} />
@@ -43,6 +45,7 @@ export function PlanView({
           aiOffReason={aiOffReason}
           lost={lost}
           heldTable={heldTable}
+          onChangeTemplate={onChangeTemplate}
           onLookAgain={() => void query.refetch()}
           isReading={query.isFetching}
         />

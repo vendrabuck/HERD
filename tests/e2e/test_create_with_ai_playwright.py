@@ -1,5 +1,5 @@
 """Playwright e2e: devices from a description, and from a table, on the page Create with AI
-(ADR 0020, #2592, #2608).
+(ADR 0020, #2592, #2608, #2622).
 
 In a real browser, against the real services and the scripted AI mock, whose
 `draft_devices` answer is built from the text line by line (`infra/ai-mock/ai_mock.py`):
@@ -23,8 +23,12 @@ In a real browser, against the real services and the scripted AI mock, whose
   UTF-8 is refused in the service's words;
 - a list of 500 rows is on the page whole, can be filtered by what asks for a look, and stays
   within a limit on the time it takes;
-- a plan that creates a template, which only a script can make, is in the list, and the page,
-  which cannot show its template, neither shows nor confirms it;
+- a new template is proposed, corrected, answered for, and planned, devices are added to it from
+  a text and from a table, and one confirm creates both, by clicks and by keyboard alone;
+- a template name that is taken after the review creates nothing, and a page that is reloaded
+  during a confirm shows how it ended;
+- a plan with a device group is in the list, and the page, which has no place for a group,
+  neither shows nor confirms it;
 - the page is not there for a regular user, and says that it is off while it is.
 
 Every device, template, and driver carries a mark of its own run and is removed at the
@@ -43,11 +47,14 @@ from tests.integration._ai_helpers import AI_MOCK_REQUIRED_REASON, ai_mock_activ
 from ._plan_layout import (
     HELD_JS,
     MEASURE_JS,
+    MEASURE_TEMPLATE_JS,
     PLAN_ID,
     as_from_table,
     table_texts_of,
+    template_texts_of,
     texts_of,
     wide_plan,
+    with_wide_template,
 )
 from .conftest import HOST_BASE_URL, driver_tarball, pw_api, pw_click_for_response, pw_login
 from .test_admin_guard_redirect_playwright import _register_non_admin
@@ -656,32 +663,335 @@ def test_five_hundred_rows_are_shown_filtered_and_found(pw_page, lab):
     assert page.evaluate(TIMED_JS, ["type", "x"]) < TYPE_MS
 
 
-def test_a_plan_that_creates_a_template_is_listed_and_cannot_be_confirmed_here(pw_page, lab):
+# --- A new template and the devices on it (#2622) -------------------------------------------
+
+
+@pytest.fixture
+def new_name(pw_page, lab):
+    """A name for a template of this run, which is removed with its devices at the end."""
     name = f"{lab['names'][0]}-template"
-    field = {"key": "ip", "label": "IP", "type": "string", "secret": False}
-    given = {
+    yield name
+    for template in _templates_named(pw_page, name):
+        for device in _devices_of(pw_page, template):
+            pw_api(pw_page, "DELETE", f"/inventory/devices/{device['id']}")
+        pw_api(pw_page, "DELETE", f"/inventory/templates/{template['id']}")
+
+
+def _templates_named(page, name: str) -> list[dict]:
+    params = {"search": name, "limit": 500}
+    found = pw_api(page, "GET", "/inventory/templates", params=params).json()["items"]
+    return [template for template in found if template["name"] == name]
+
+
+def _given(lab, name: str) -> dict:
+    """A template as the page sends it."""
+    fields = [
+        {"key": "ip", "label": "IP address", "type": "string", "required": True, "secret": False},
+        {"key": "password", "label": "Password", "type": "password", "required": True}
+        | {"secret": True},
+    ]
+    return {
         "name": name,
         "driver_id": lab["template"]["driver_id"],
         "vendor": "E2EVendor",
         "model": "E2EModel",
-        "sections": [{"name": "Login", "fields": [field]}],
+        "sections": [{"name": "Login", "fields": fields}],
     }
-    plan = pw_api(pw_page, "POST", "/ai/admin/plans/template", json=given).json()
+
+
+def _plan_by_script(page, lab, name: str, text: str | None = None) -> dict:
+    """An open plan that creates the template `name`, with the devices of `text` on it."""
+    plan = pw_api(page, "POST", "/ai/admin/plans/template", json=_given(lab, name)).json()
+    if text is None:
+        return plan
+    body = {"topology_type": "PHYSICAL", "text": text}
+    return pw_api(page, "POST", f"/ai/admin/plans/{plan['id']}/devices", json=body).json()
+
+
+def _question(page, label: str):
+    name = f"Does {label} hold a password or another secret?"
+    return page.get_by_role("group", name=name, exact=True)
+
+
+def _heading(page, name: str, devices: str = ""):
+    return page.get_by_role("heading", name=f"Plan of the new template {name}{devices}", exact=True)
+
+
+def _count_confirms(page) -> list[dict]:
     confirms = []
-    pw_page.on("request", lambda sent: "/confirm" in sent.url and confirms.append(sent.url))
-    pw_page.goto(PAGE)
-    pw_page.get_by_role("link", name=re.compile(f"from {name}$")).click(timeout=WAIT_MS)
-    problem = pw_page.get_by_text("Could not load the plan. The server's answer could not be read.")
+    page.on("request", lambda r: confirms.append(r.post_data_json) if "/confirm" in r.url else None)
+    return confirms
+
+
+def test_a_template_is_proposed_corrected_and_created_with_its_devices(pw_page, lab, new_name):
+    page, (first, second, _) = pw_page, lab["names"]
+    typed = f"typed-{uuid.uuid4().hex}"
+    confirms = _count_confirms(page)
+    page.goto(PAGE)
+    page.get_by_role("link", name="Plan a new template", exact=True).click()
+    page.get_by_label("Device model", exact=True).fill(
+        f"name: {new_name}\nvendor: E2EVendor\nfield: IP address\nfield: Port (number)\n"
+        "section: Login\nfield: Password\nfield: SNMP community\nfield: Speed = 10G | 25G\n"
+        "herd-ai-mock:password-as-text"
+    )
+    page.get_by_role("button", name="Propose the fields", exact=True).click()
+    expect(_question(page, "Speed")).to_be_visible(timeout=WAIT_MS)
+    expect(page.get_by_role("heading", name="The new template", exact=True)).to_be_focused()
+    # The model called the password a text. Nothing is answered, no driver picked.
+    for radio in page.get_by_role("radio").all():
+        expect(radio).not_to_be_checked()
+    expect(page.get_by_label("Driver", exact=True)).to_have_value("")
+    plan_it = page.get_by_role("button", name="Plan the template", exact=True)
+    expect(plan_it).to_be_disabled()
+    expect(page.get_by_text("Model is empty.", exact=True)).to_be_visible()
+    page.get_by_label("Model", exact=True).fill("E2EModel")
+    page.get_by_label("Driver", exact=True).select_option(lab["template"]["driver_id"])
+    for label, answer in (
+        ("IP address", "No"),
+        ("Port", "No"),
+        ("Password", "Yes"),
+        ("SNMP community", "Yes"),
+    ):
+        _question(page, label).get_by_label(answer, exact=True).check()
+    expect(plan_it).to_be_disabled()
+    _question(page, "Speed").get_by_label("No", exact=True).check()
+    ip, port = (page.get_by_role("group", name=f"Field 1.{n}", exact=True) for n in (1, 2))
+    ip.get_by_label("Required", exact=True).check()
+    port.get_by_label("Default", exact=True).fill("22")
+    password = page.get_by_role("group", name="Field 2.1", exact=True)
+    password.get_by_label("Required", exact=True).check()
+    expect(password.get_by_label("Default", exact=True)).to_have_count(0)
+    plan_it.click()
+    expect(_heading(page, new_name)).to_be_focused(timeout=WAIT_MS)
+    assert _templates_named(page, new_name) == [], "a plan stores no template"
+    fields = page.get_by_role("table", name=re.compile("^Section 2:"))
+    expect(fields.get_by_role("row").nth(1)).to_contain_text("Password")
+    expect(fields.get_by_role("row").nth(1)).to_contain_text("Yes")
+    expect(page.get_by_role("button", name="Create 1 template", exact=True)).to_be_enabled()
+
+    page.get_by_role("link", name="Add devices", exact=True).click()
+    page.get_by_label("Devices", exact=True).fill(f"{first} 192.0.2.1\n{second} 192.0.2.2 port=830")
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+    expect(_heading(page, new_name, " and 2 devices")).to_be_focused(timeout=WAIT_MS)
+    expect(_row(page, first)).to_contain_text("from the template: value 22")
+    expect(_row(page, second)).to_contain_text("830")
+    expect(page.get_by_text(re.compile("a remark of yours|new row"))).to_have_count(0)
+    create = page.get_by_role("button", name="Create 1 template and 2 devices", exact=True)
+    expect(create).to_be_disabled()
+    _password(page).fill(typed)
+    create.dblclick()
+    end = page.get_by_text("Template: created. Devices: 2 created.", exact=True)
+    expect(end).to_be_visible(timeout=WAIT_MS)
+    assert [sent["writes"] for sent in confirms] == [{"template": 1, "devices": 2, "groups": 0}]
+
+    [template] = _templates_named(page, new_name)
+    kinds = {f["key"]: f["type"] for section in template["sections"] for f in section["fields"]}
+    assert kinds == {
+        "ip_address": "string",
+        "port": "number",
+        "password": "password",
+        "snmp_community": "password",
+        "speed": "dropdown",
+    }
+    assert {d["name"] for d in _devices_of(page, template)} == {first, second}
+    plan = page.url.split("?plan=")[1]
+    for read in (f"/ai/admin/plans/{plan}", "/ai/admin/plans"):
+        assert typed not in pw_api(page, "GET", read).text, "the service answers the password"
+    assert typed not in page.content() + page.url, "the page holds the password"
+    assert typed not in page.evaluate(STORED_JS), "the browser stored the password"
+    # The list, and the address after a reload, show the same plan.
+    page.reload()
+    expect(end).to_be_visible(timeout=WAIT_MS)
+    page.get_by_role("link", name="Back to all plans", exact=True).click()
+    both = page.get_by_role("link", name=f"New template {new_name} and 2 devices", exact=True)
+    expect(both).to_be_visible(timeout=WAIT_MS)
+    page.goto(f"{HOST_BASE_URL}/templates")
+    expect(page.get_by_text(new_name, exact=True).first).to_be_visible(timeout=WAIT_MS)
+
+
+def _tab_to(page, target) -> None:
+    """Press Tab, and nothing else, until `target` has the focus."""
+    for _ in range(80):
+        if target.evaluate("(at) => at === document.activeElement"):
+            return
+        page.keyboard.press("Tab")
+    raise AssertionError(f"Tab never comes to {target}")
+
+
+def _type_into(page, label: str, text: str) -> None:
+    _tab_to(page, page.get_by_label(label, exact=True))
+    page.keyboard.type(text)
+
+
+def test_a_template_and_a_device_are_planned_and_created_by_keyboard_alone(pw_page, lab, new_name):
+    page, (first, *_) = pw_page, lab["names"]
+    driver = f"e2e-plan-drv-{first.split('-')[1]}"
+    page.goto(f"{PAGE}?new=template")
+    picker = page.get_by_label("Driver", exact=True)
+    expect(picker.locator("option", has_text=driver)).to_have_count(1, timeout=WAIT_MS)
+    _type_into(page, "Name", new_name)
+    _type_into(page, "Vendor", "E2EVendor")
+    _type_into(page, "Model", "E2EModel")
+    _tab_to(page, picker)
+    for _ in range(picker.locator("option").count()):
+        if picker.evaluate("(at) => at.value") == lab["template"]["driver_id"]:
+            break
+        page.keyboard.press("ArrowDown")
+    expect(picker).to_have_value(lab["template"]["driver_id"])
+    _tab_to(page, page.get_by_role("button", name="Add a section", exact=True))
+    page.keyboard.press("Enter")
+    expect(page.get_by_label("Name of section 1", exact=True)).to_be_focused()
+    page.keyboard.type("Login")
+    _type_into(page, "Label", "IP address")
+    _type_into(page, "Key", "ip")
+    # Tab comes to the first of two radio buttons of which none is set; Right goes to the other.
+    _tab_to(page, _question(page, "IP address").get_by_label("Yes", exact=True))
+    page.keyboard.press("ArrowRight")
+    expect(_question(page, "IP address").get_by_label("No", exact=True)).to_be_checked()
+    _tab_to(page, page.get_by_role("button", name="Plan the template", exact=True))
+    page.keyboard.press("Enter")
+    expect(_heading(page, new_name)).to_be_focused(timeout=WAIT_MS)
+    _tab_to(page, page.get_by_role("link", name="Add devices", exact=True))
+    page.keyboard.press("Enter")
+    expect(page.get_by_label("Devices", exact=True)).to_be_visible(timeout=WAIT_MS)
+    _type_into(page, "Devices", f"{first} 192.0.2.1")
+    _tab_to(page, page.get_by_role("button", name="Draft plan", exact=True))
+    page.keyboard.press("Enter")
+    expect(_heading(page, new_name, " and 1 device")).to_be_focused(timeout=WAIT_MS)
+    create = page.get_by_role("button", name="Create 1 template and 1 device", exact=True)
+    expect(create).to_be_enabled(timeout=WAIT_MS)
+    _tab_to(page, create)
+    page.keyboard.press("Enter")
+    end = page.get_by_text("Template: created. Devices: 1 created.", exact=True)
+    expect(end).to_be_visible(timeout=WAIT_MS)
+    expect(_heading(page, new_name, " and 1 device")).to_be_focused()
+
+
+def test_a_table_becomes_devices_on_a_new_template(pw_page, lab, new_name):
+    page, names = pw_page, lab["names"]
+    plan = _plan_by_script(page, lab, new_name)
+    page.goto(f"{PAGE}?on={plan['id']}")
+    page.get_by_label("As a table or a CSV file", exact=True).check(timeout=WAIT_MS)
+    lines = [f"{name},192.0.2.{at},hush" for at, name in enumerate(names, 1)]
+    page.get_by_label("Table", exact=True).fill("\n".join(["name,ip,password", *lines]))
+    columns = _read_columns(page)
+    expect(columns.get_by_role("row").nth(3)).to_contain_text("Nothing: its header")
+    page.get_by_label(re.compile("^Line 1, as shown")).check()
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+    expect(_heading(page, new_name, " and 3 devices")).to_be_visible(timeout=2 * WAIT_MS)
+    page.get_by_role("button", name="Change the columns", exact=True).click()
+    expect(page.get_by_label("IP address, from column", exact=True)).to_have_value("2")
+    assert page.url.endswith(f"?on={plan['id']}")
+    page.get_by_role("button", name="Draft plan", exact=True).click()
+    expect(_heading(page, new_name, " and 3 devices")).to_be_visible(timeout=2 * WAIT_MS)
+    _password(page).fill("typed")
+    page.get_by_role("button", name="Create 1 template and 3 devices", exact=True).click()
+    end = page.get_by_text("Template: created. Devices: 3 created.", exact=True)
+    expect(end).to_be_visible(timeout=WAIT_MS)
+    [template] = _templates_named(page, new_name)
+    assert {d["name"]: d["field_data"]["ip"] for d in _devices_of(page, template)} == {
+        name: f"192.0.2.{at}" for at, name in enumerate(names, 1)
+    }
+
+
+def test_a_template_name_taken_after_the_review_creates_nothing(pw_page, lab, new_name):
+    page, (first, *_) = pw_page, lab["names"]
+    plan = _plan_by_script(page, lab, new_name, f"{first} 192.0.2.1")
+    page.goto(f"{PAGE}?plan={plan['id']}")
+    expect(_row(page, first)).to_contain_text("192.0.2.1", timeout=WAIT_MS)
+    fields = [{"key": "other", "label": "Other", "type": "string"}]
+    taken = _given(lab, new_name) | {"sections": [{"name": "Mine", "fields": fields}]}
+    pw_api(page, "POST", "/inventory/templates", json=taken | {"template_type": "device"})
+    _password(page).fill("typed")
+    page.get_by_role("button", name="Create 1 template and 1 device", exact=True).click()
+    end = page.get_by_text("Template: refused. Devices: 1 not tried.", exact=True)
+    expect(end).to_be_visible(timeout=WAIT_MS)
+    expect(page.get_by_text(re.compile(f"{new_name}.* already exists"))).to_be_visible()
+    expect(_row(page, first)).to_contain_text("The template was not created, so nothing was sent.")
+    page.get_by_role("button", name="Plan the rest again", exact=True).click()
+    refused = page.get_by_role("alert")
+    expect(refused).to_be_visible(timeout=WAIT_MS)
+    expect(refused.locator("xpath=..")).to_be_focused()
+    [template] = _templates_named(page, new_name)
+    assert [section["name"] for section in template["sections"]] == ["Mine"]
+    assert _devices_of(page, template) == []
+
+
+def test_a_page_reloaded_during_a_confirm_shows_how_it_ended(pw_page, lab, new_name):
+    page, (first, second, _) = pw_page, lab["names"]
+    plan = _plan_by_script(page, lab, new_name, f"{first} 192.0.2.1\n{second} 192.0.2.2")
+    address = f"**/api/ai/admin/plans/{plan['id']}"
+    confirms = _count_confirms(page)
+    page.goto(f"{PAGE}?plan={plan['id']}")
+    _password(page).fill("typed", timeout=WAIT_MS)
+
+    # What the service answers while it writes, for as long as the test holds it there.
+    def being_written(route) -> None:
+        stored = route.fetch().json()
+        ended = {"state": "confirmed", "confirmed_by": "admin", "outcomes": {}}
+        template = stored["new_template"] | {"result": None, "reason": None, "template_id": None}
+        rows = [row | {"result": None, "reason": None} for row in stored["rows"]]
+        now = {"confirmed_at": stored["confirmed_at"] or stored["created_at"], "finished_at": None}
+        route.fulfill(json=stored | ended | now | {"new_template": template, "rows": rows})
+
+    with page.expect_request("**/confirm"):
+        page.get_by_role("button", name="Create 1 template and 2 devices", exact=True).click()
+    page.route(address, being_written)
+    page.reload()
+    writing = page.get_by_text(
+        re.compile("^The template, and then its devices, are being created.")
+    )
+    expect(writing).to_be_visible(timeout=WAIT_MS)
+    with page.expect_response(address, timeout=WAIT_MS):
+        pass
+    expect(writing).to_be_visible()
+    expect(page.get_by_role("button", name=re.compile("^Create"))).to_have_count(0)
+    expect(page.get_by_text(re.compile("failed", re.IGNORECASE))).to_have_count(0)
+    page.unroute(address, being_written)
+    end = page.get_by_text("Template: created. Devices: 2 created.", exact=True)
+    expect(end).to_be_visible(timeout=2 * WAIT_MS)
+    assert len(confirms) == 1, "the page confirms nothing again by itself"
+
+
+def test_a_plan_with_a_device_group_is_listed_and_cannot_be_confirmed_here(pw_page, lab, new_name):
+    page = pw_page
+    plan = _plan_by_script(page, lab, new_name)
+    confirms = _count_confirms(page)
+    group = {"groups": 1, "new_groups": [{"name": "Leaves", "members": []}]}
+    page.route(
+        f"**/api/ai/admin/plans/{plan['id']}",
+        lambda route: route.fulfill(json=route.fetch().json() | group),
+    )
+    page.goto(PAGE)
+    listed = page.get_by_role("link", name=f"New template {new_name}", exact=True)
+    listed.click(timeout=WAIT_MS)
+    problem = page.get_by_text("Could not load the plan. The server's answer could not be read.")
     expect(problem).to_be_visible(timeout=WAIT_MS)
-    expect(pw_page.get_by_role("button", name=re.compile("^(Create|Refine)"))).to_have_count(0)
+    expect(page.get_by_role("button", name=re.compile("^(Create|Refine|Change)"))).to_have_count(0)
     assert confirms == []
     # What the page of an older release would send, which shows devices alone.
     path = f"/ai/admin/plans/{plan['id']}/confirm"
     blind = {"fingerprint": plan["fingerprint"], "passwords": {}, "row_passwords": {}}
-    refused = pw_api(pw_page, "POST", path, json=blind, allow_errors=True)
+    refused = pw_api(page, "POST", path, json=blind, allow_errors=True)
     assert (refused.status_code, refused.json()["detail"]["code"]) == (409, "not_all_shown")
-    listed = pw_api(pw_page, "GET", "/inventory/templates", params={"limit": 500}).json()
-    assert name not in [template["name"] for template in listed["items"]]
+    assert _templates_named(page, new_name) == []
+
+
+def test_a_new_template_is_seen_whole_at_every_width(pw_page):
+    page = pw_page
+    pw_login(page)
+    plan = with_wide_template(wide_plan(4, 6))
+    page.route(f"**/api/ai/admin/plans/{PLAN_ID}", lambda route: route.fulfill(json=plan))
+    for width in (1024, 1280, 1920):
+        page.set_viewport_size({"width": width, "height": 900})
+        page.goto(f"{PAGE}?plan={PLAN_ID}")
+        expect(page.get_by_role("table", name=re.compile("^Section 1:"))).to_be_visible(
+            timeout=WAIT_MS
+        )
+        measured = page.evaluate(MEASURE_TEMPLATE_JS)
+        assert measured["wrong"] == [], width
+        needed = Counter(template_texts_of(plan))
+        assert needed - Counter(measured["seen"]) == Counter(), width
 
 
 def test_the_page_is_not_there_for_a_user_and_says_that_it_is_off(pw_page, pw_contexts):
