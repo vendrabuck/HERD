@@ -358,6 +358,15 @@ async def test_an_own_version_does_not_hide_a_later_one_of_somebody_else(fork):
     assert detail["current_version"] == 3
 
 
+async def test_an_own_version_older_than_the_named_one_does_not_hide_it(fork):
+    """The page committed, was told of a newer version, and chose to replace that one."""
+    page = uuid.uuid4()
+    assert (await fork.save("ab", "ac", made_from=1, canvas_id=page)).status_code == 200
+    assert (await fork.save("ab", "cd", made_from=2)).status_code == 200
+    assert _stale(await fork.save("ab", "ac", made_from=2, canvas_id=page))
+    assert (await fork.save("ab", "ac", made_from=3, canvas_id=page)).status_code == 200
+
+
 async def test_an_own_version_of_another_fork_is_no_reason(client, fork):  # noqa: F811
     page = uuid.uuid4()
     another = await Fork().make(client)

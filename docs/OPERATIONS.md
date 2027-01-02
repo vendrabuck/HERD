@@ -209,6 +209,13 @@ instances of a live reservation are drawn in its topology when it is next opened
 expiration sweep, five reservations a tick. Reload a browser tab that was open during the
 upgrade: a commit from the page of the release before is refused when its canvas lacks an
 instance (TOPO-INST-7), and nothing is destroyed.
+`make migrate-cabling` revision 0021 adds `reservation_fork.draft_from_version` and
+`fork_versions.canvas_id` (issue #2387, TOPO-ORDER-4), and gives the draft of each live fork the
+version it was made from, where that can be told. Cabling and reservations may be upgraded in
+either order: until both are, a commit is stored as before, whatever somebody else committed
+meanwhile. A draft edited before the upgrade may ask once, at its next commit, whether to replace
+a newer version. Reload a browser tab that was open during the upgrade: the page of the release
+before names no version, so its commits are not compared with a newer one.
 `make migrate-reservations` revision 0028 adds the empty table `owed_releases` (issue #2384):
 the devices whose release inventory has not taken yet, which the expiration sweep repeats.
 It rewrites nothing. A reservations process that predates it stores none, so a release that

@@ -2278,7 +2278,7 @@ _CANVAS_FORWARD = """        resp = await _cabling_canvas_write(
             "PUT",
             f"/internal/forks/{reservation_id}/canvas",
             {"canvas_data": body.canvas_data},
-            write_order=body.write_order,
+            body=body,
             apply_within=FORK_DRAFT_APPLY_SECONDS,
         )
 """
