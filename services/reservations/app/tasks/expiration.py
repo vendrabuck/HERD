@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from herd_common.outbox import enqueue_event
-from sqlalchemy import and_, exists, func, select
+from sqlalchemy import and_, exists, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -22,6 +22,7 @@ from app.models.reservation import (
     ReservationStatus,
 )
 from app.services import owed_release
+from app.services.fork_instances import forget_instances_told, instances_drawn
 from app.services.purpose_service import classify_purpose_one, stamp_purpose_classify_requested
 from app.services.reservation_service import (
     DeviceStatusWriteFailed,
@@ -33,6 +34,7 @@ from app.services.reservation_service import (
     _fetch_active_forks,
     _fetch_devices_best_effort,
     _heal_non_actionable_prune_marker,
+    _lazy_create_reservation_fork,
     _parse_prune_marker_entry,
     _provision_requested_event,
     _prune_marker_actionable,
@@ -782,6 +784,7 @@ async def _run_fork_archive_reconcile() -> None:
 
     await _heal_wiring_staging(active_ids, version_by_id)
     await _backstop_missing_forks(set(version_by_id.keys()))
+    await _draw_missing_instances(set(version_by_id.keys()))
 
 
 # Cap on the IN-clause size for the ledger preload below (issue #710): keeps any
@@ -883,15 +886,16 @@ _fork_backstop_tick = 0
 
 
 async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
-    """Fork-create for ACTIVE topology-carrying reservations cabling has no fork for.
+    """Fork-create for ACTIVE reservations cabling has no fork for, when they name a
+    topology or hold instances.
 
     The ADR 0009 phase 7 backstop for the fork-creation-failure case: initial wiring
     is provisioned by the fork's activation-staged reservation.wiring_changed, so a
     reservation whose activation-time fork POST failed (exhausted retries, or a crash
     before the call) has no wiring source at all until its fork exists. Reservations
-    with no parent topology are skipped, exactly as activation skips them (ADR 0001
-    Decision 3 Case A: their fork is lazily created on first edit and starts empty,
-    so there is no initial wiring to stage).
+    with no parent topology and no instance are skipped, exactly as activation skips them
+    (ADR 0001 Decision 3 Case A: their fork is lazily created on first edit and starts
+    empty, so there is no initial wiring to stage).
 
     Delegates to _create_reservation_fork_best_effort, so the create is the same
     idempotent cabling POST activation uses and the initial wiring_changed staging
@@ -918,7 +922,7 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
     its counter cleared, so a later unrelated failure starts a fresh count.
 
     Pruning (review follow-up): a reservation that accrues a nonzero counter and then
-    leaves this tick's ACTIVE-with-topology row set entirely (the reservation ends,
+    leaves this tick's row set entirely (the reservation ends,
     e.g. the user cancels a reservation whose parent topology was deleted, without the
     fork ever succeeding) is otherwise never visited again, so neither pop site above
     fires and its key would leak for the life of the process. Every key not present in
@@ -958,7 +962,7 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
         result = await db.execute(
             select(Reservation).where(
                 Reservation.status == ReservationStatus.ACTIVE,
-                Reservation.topology_id.is_not(None),
+                or_(Reservation.topology_id.is_not(None), Reservation.dynamic_requests.any()),
             )
         )
         rows = result.scalars().all()
@@ -1001,7 +1005,7 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
     for row in due[:_FORK_BACKSTOP_BATCH]:
         _fork_backstop_last_asked[row.id] = tick
         logger.info(
-            "Fork backstop: ACTIVE reservation %s has a topology but no fork; creating",
+            "Fork backstop: ACTIVE reservation %s has no fork; creating",
             row.id,
             extra={
                 "action": "fork_backstop_create",
@@ -1012,6 +1016,7 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
             row.id,
             row.topology_id,
             created_by=str(row.user_id),
+            holds_instances=bool(row.dynamic_requests),
             attempts=1,
             deadline_seconds=_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS,
         )
@@ -1032,6 +1037,46 @@ async def _backstop_missing_forks(known_fork_ids: set[uuid.UUID]) -> None:
                     "reservation_id": str(row.id),
                     "attempts": attempts,
                 },
+            )
+
+
+# The most forks one tick has the missing instances drawn in, and where the next one goes
+# on. Each costs two calls with a bound of their own.
+_INSTANCE_DRAW_BATCH = 5
+_instance_draw_after = uuid.UUID(int=0)
+
+
+async def _draw_missing_instances(known_fork_ids: set[uuid.UUID]) -> None:
+    """Have cabling draw the instances of live reservations whose forks it was not told of
+    them for (RES-FORK-29): a fork from before instances were drawn, one made while
+    inventory did not answer, and, once each, every fork after a restart of this service.
+
+    In the order of their ids, going on where the tick before stopped, so that one that
+    keeps failing holds no other back. The first read of a fork does the same without
+    waiting for its turn. Best-effort: a later tick tries again.
+    """
+    global _instance_draw_after
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Reservation).where(
+                Reservation.status == ReservationStatus.ACTIVE,
+                Reservation.dynamic_requests.any(),
+            )
+        )
+        rows = result.scalars().all()
+    forget_instances_told({row.id for row in rows})
+    owed = [row for row in rows if row.id in known_fork_ids and not instances_drawn(row)]
+    owed.sort(key=lambda row: (row.id <= _instance_draw_after, row.id))
+    for row in owed[:_INSTANCE_DRAW_BATCH]:
+        _instance_draw_after = row.id
+        try:
+            async with asyncio.timeout(_FORK_BACKSTOP_CREATE_DEADLINE_SECONDS):
+                await _lazy_create_reservation_fork(row.id, row.topology_id, str(row.user_id))
+        except Exception as exc:
+            logger.warning(
+                "The instances of reservation %s could not be drawn in its topology",
+                row.id,
+                extra={"action": "fork_instances_not_drawn", "reason": failure_label(exc)},
             )
 
 

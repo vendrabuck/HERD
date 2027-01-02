@@ -84,6 +84,11 @@ from app.services.fork_device_set import (
     for_device_set,
     told_number,
 )
+from app.services.fork_instances import (
+    HeldInstances,
+    held_instances,
+    note_instances_told,
+)
 from app.services.owed_release import Debt
 from app.services.purpose_service import (
     stamp_purpose_classify_requested,
@@ -1356,6 +1361,7 @@ def _fork_create_body(
     topology_id: uuid.UUID | None,
     created_by: str | None,
     devices: DeviceSet,
+    instances: HeldInstances,
 ) -> dict:
     """The body of every fork create this service sends cabling, whichever step sends it.
 
@@ -1363,13 +1369,36 @@ def _fork_create_body(
     here and passed on by no step, so none can name another one or forget it. Null when the
     booking stored none: cabling then pins the parent's newest version itself."""
     booked = devices.booked_version_id
+    named = {"instances": list(instances.devices)} if instances.devices else {}
     return {
         "reservation_id": str(reservation_id),
         "parent_topology_id": str(topology_id) if topology_id else None,
         "parent_version_id": str(booked) if booked else None,
         "created_by": created_by,
         **devices.as_fields(),
+        **named,
     }
+
+
+async def _send_fork_create(
+    reservation_id: uuid.UUID,
+    post: Callable[[DeviceSet, HeldInstances], Awaitable[httpx.Response]],
+) -> httpx.Response:
+    """Have `post` send a fork create for the reservation's present device set and the
+    instances in it (RES-FORK-29). Cabling draws them, in a fork that exists too."""
+    instances = HeldInstances()
+
+    async def send(devices: DeviceSet) -> httpx.Response:
+        nonlocal instances
+        instances = await held_instances(
+            devices, _fetch_devices_best_effort, _DeviceGoneFromInventory
+        )
+        return await post(devices, instances)
+
+    resp, devices = await for_device_set(reservation_id, send)
+    if resp.status_code < 400 and devices.books_instances and instances.complete:
+        note_instances_told(reservation_id, devices)
+    return resp
 
 
 async def _create_reservation_fork(
@@ -1397,7 +1426,7 @@ async def _create_reservation_fork(
     Returns the created fork's version_number (v1 for a fresh fork; the current max
     for an idempotent re-create), which the caller uses to stage the initial
     reservation.wiring_changed reconcile (ADR 0009 phase 7). Returns None when no
-    fork was created (no parent topology, or no internal token).
+    fork was created (no internal token).
 
     Fail-open for transient failures: a transport error or a 5xx must NOT strand a
     successfully-provisioned reservation. The caller wraps this in retry_with_backoff
@@ -1413,10 +1442,6 @@ async def _create_reservation_fork(
     or a mid-deploy route gap can resolve itself and must not permanently disable
     fork creation for the process lifetime.
     """
-    if topology_id is None:
-        # Decision 3 Case A: no parent topology, create the fork lazily on first
-        # edit rather than manufacturing an empty fork at activation.
-        return None
     if not settings.internal_api_token:
         logger.warning(
             "internal_api_token not configured; skipping fork creation for %s",
@@ -1424,18 +1449,18 @@ async def _create_reservation_fork(
         )
         return None
 
-    async def send(devices: DeviceSet) -> httpx.Response:
+    async def post(devices: DeviceSet, instances: HeldInstances) -> httpx.Response:
         async with httpx.AsyncClient() as client:
             return await client.post(
                 f"{settings.cabling_service_url}/internal/forks",
                 headers={"X-Internal-Token": settings.internal_api_token},
-                json=_fork_create_body(reservation_id, topology_id, created_by, devices),
+                json=_fork_create_body(reservation_id, topology_id, created_by, devices, instances),
                 timeout=_FORK_CREATE_TIMEOUT_SECONDS,
             )
 
     try:
         async with asyncio.timeout(_FORK_CREATE_TIMEOUT_SECONDS):
-            resp, _devices = await for_device_set(reservation_id, send)
+            resp = await _send_fork_create(reservation_id, post)
     except TimeoutError as exc:
         raise unreachable("cabling", exc) from exc
     if resp.status_code in (409, 422):
@@ -1506,10 +1531,15 @@ async def _create_reservation_fork_best_effort(
     topology_id: uuid.UUID | None,
     created_by: str | None = None,
     *,
+    holds_instances: bool = False,
     attempts: int = 3,
     deadline_seconds: float | None = None,
 ) -> bool:
     """Create the fork with bounded retry, then stage the initial wiring reconcile.
+
+    A reservation with no topology gets its fork here only when it holds instances, which
+    the fork draws (`holds_instances`, RES-FORK-1). Any other waits for its first read
+    (Decision 3 Case A) rather than getting an empty one.
 
     `attempts` is how many times the create is tried (3 at activation, with 0.5 s
     and then 1 s between tries); `deadline_seconds`, when set, bounds each try's
@@ -1584,7 +1614,7 @@ async def _create_reservation_fork_best_effort(
     the consumer never sees a duplicate beyond a true photo-finish race, which its
     stale-version no-op absorbs.
     """
-    if topology_id is None:
+    if topology_id is None and not holds_instances:
         return True
 
     async def _one_try() -> int | None:
@@ -2298,7 +2328,8 @@ async def _lazy_create_reservation_fork(
     topology_id: uuid.UUID | None,
     created_by: str,
 ) -> None:
-    """Create the fork on a GET-miss for an ACTIVE reservation (ADR 0006 Decision 2).
+    """Create the fork on a GET-miss for an ACTIVE reservation (ADR 0006 Decision 2), or
+    have the instances drawn in the one there is (RES-FORK-29).
 
     Distinct from _create_reservation_fork_best_effort, which SKIPS a null parent
     topology at activation (Case A deferral). This lazy path DOES create a fork even
@@ -2319,14 +2350,16 @@ async def _lazy_create_reservation_fork(
     best-effort and never change what the caller is answered.
     """
 
-    async def send(devices: DeviceSet) -> httpx.Response:
+    async def post(devices: DeviceSet, instances: HeldInstances) -> httpx.Response:
         return await _cabling_fork_call(
             "POST",
             "/internal/forks",
-            json_body=_fork_create_body(reservation_id, topology_id, created_by, devices),
+            json_body=_fork_create_body(
+                reservation_id, topology_id, created_by, devices, instances
+            ),
         )
 
-    resp, _devices = await for_device_set(reservation_id, send)
+    resp = await _send_fork_create(reservation_id, post)
     if resp.status_code in (409, 422):
         refused = _fork_create_refused(resp)
         recorded = await _record_wiring_refusal(reservation_id, refused.refusal)
@@ -4461,6 +4494,7 @@ async def apply_provision_result(
             reservation.id,
             reservation.topology_id,
             created_by=str(reservation.user_id),
+            holds_instances=bool(attach),
         )
         # The last step, after the fork: the devices read as shared before the lock,
         # read again now the attachment is committed (RES-CONFLICT-10).

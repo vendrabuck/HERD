@@ -725,7 +725,7 @@ def test_the_version_is_written_once_and_sent_from_one_place():
 
 def test_the_scan_sees_a_fork_create_that_leaves_the_version_out():
     """Both ways this service sends one, with a body of the sender's own, and no body."""
-    helper = "_fork_create_body(r, t, c, devices)"
+    helper = "_fork_create_body(r, t, c, devices, instances)"
     own = '{"reservation_id": r, "parent_topology_id": t, **devices.as_fields()}'
     direct = 'client.post(f"{url}/internal/forks", json=%s)'
     through = '_cabling_fork_call("POST", "/internal/forks", json_body=%s)'

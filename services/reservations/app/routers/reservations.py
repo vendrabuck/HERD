@@ -76,6 +76,7 @@ from app.services.activity_service import (
     reservation_activity,
 )
 from app.services.fork_device_set import DeviceSet, DeviceSetKeptChanging, for_device_set
+from app.services.fork_instances import instances_drawn
 from app.services.purpose_service import validate_purpose_category
 from app.services.reporting_service import (
     TransitGearUnavailable,
@@ -132,7 +133,7 @@ from app.services.reservation_service import (
     stage_wiring_changed,
     update_reservation,
 )
-from app.services.upstream_failure import unavailable_detail
+from app.services.upstream_failure import failure_label, unavailable_detail
 
 logger = logging.getLogger(__name__)
 
@@ -1610,9 +1611,39 @@ async def get_reservation_fork(
             resp = await _cabling_fork_call(
                 "GET", f"/internal/forks/{reservation_id}", on_behalf_of=on_behalf_of
             )
+        elif await _instances_now_drawn(db, reservation, resp):
+            resp = await _cabling_fork_call(
+                "GET", f"/internal/forks/{reservation_id}", on_behalf_of=on_behalf_of
+            )
     except RuntimeError as exc:
         raise HTTPException(status_code=503, detail=unavailable_detail(exc))
     return _relay_cabling_fork_response(resp)
+
+
+async def _instances_now_drawn(
+    db: AsyncSession, reservation: Reservation, read: httpx.Response
+) -> bool:
+    """Have the instances of a live reservation drawn in the fork `read` answered, when
+    cabling was not told of them yet: a fork made before they were drawn (RES-FORK-29).
+    False when nothing was owed or it could not be done, and `read` is the answer then."""
+    if (
+        read.status_code >= 400
+        or reservation.status != ReservationStatus.ACTIVE
+        or instances_drawn(reservation)
+    ):
+        return False
+    asked = (reservation.id, reservation.topology_id, str(reservation.user_id))
+    await _end_read_transaction(db)
+    try:
+        await _lazy_create_reservation_fork(*asked)
+    except RuntimeError as exc:
+        logger.warning(
+            "The instances of reservation %s could not be drawn in its topology",
+            asked[0],
+            extra={"action": "fork_instances_not_drawn", "reason": failure_label(exc)},
+        )
+        return False
+    return True
 
 
 @router.put("/{reservation_id}/fork/canvas")
