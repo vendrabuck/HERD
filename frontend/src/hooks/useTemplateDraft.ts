@@ -23,6 +23,8 @@ export interface ProposalNotes {
  */
 export function useTemplateDraft() {
   const [draft, setDraft] = useState(EMPTY_TEMPLATE);
+  // Another one for each form that takes the place of the last, and not for what the person changes in it.
+  const [formNumber, setFormNumber] = useState(0);
   // The forms that another took the place of, and those a plan was made of, newest last.
   const [kept, setKept] = useState<readonly TemplateDraft[]>([]);
   const [text, setText] = useState("");
@@ -52,6 +54,7 @@ export function useTemplateDraft() {
       isNew.current = true;
       setKept((before) => [...before, draft]);
       setDraft((before) => formOfProposal(before, proposal));
+      setFormNumber((before) => before + 1);
       setNotes({ explanation: proposal.explanation, maskedLines: proposal.masked_lines, text });
       if (!isHere()) toast.success("Create with AI: the assistant proposed a template. Correct it under Plan a new template.");
     } catch (err: unknown) {
@@ -69,6 +72,8 @@ export function useTemplateDraft() {
 
   return {
     draft,
+    /** Which form it is: what a plan of it was refused for is told on that one alone. */
+    formNumber,
     change: setDraft,
     text,
     setText,
@@ -78,6 +83,7 @@ export function useTemplateDraft() {
     propose,
     startOver: useCallback(() => {
       setDraft(EMPTY_TEMPLATE);
+      setFormNumber((before) => before + 1);
       setText("");
       setNotes(null);
       setRefusal(null);
@@ -93,6 +99,7 @@ export function useTemplateDraft() {
       if (isFormOf(draft, template)) return;
       setKept([...kept, draft]);
       setDraft([...kept].reverse().find((each) => isFormOf(each, template)) ?? formOfPlan(draft, template));
+      setFormNumber(formNumber + 1);
       setNotes(null);
     },
     /** Whether a proposal just filled the form and the focus is to go to it. True once for each. */

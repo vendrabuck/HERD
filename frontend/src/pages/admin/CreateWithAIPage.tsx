@@ -75,6 +75,8 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
   const [askedOf, setAskedOf] = useState<DevicePlanTableColumns | null>(null);
   // The plan whose template the last draft was for, or null: what it was refused for is told on that form alone.
   const [askedOn, setAskedOn] = useState<string | null>(null);
+  // The form of a new template that was last sent, for the same reason.
+  const [askedForm, setAskedForm] = useState<number | null>(null);
   const request = useDraftDevicePlan();
   const onPlanRequest = useDraftDevicesOnPlan();
   const tableRequest = useDraftDevicePlanFromTable();
@@ -105,7 +107,14 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
     isHere,
     failureText: tableFailureText,
   });
-  const templatePlanning = useNewPlan({ kind: "template", from: null, lost, onPlan: (plan) => openPlan(plan, null), isHere });
+  // Another template's form stands at the same address, so for a plan of a template being here is being on its form.
+  const { formNumber } = template;
+  const formNow = useRef(formNumber);
+  useEffect(() => {
+    formNow.current = formNumber;
+  }, [formNumber]);
+  const isFormHere = useCallback(() => isHere() && formNow.current === formNumber, [isHere, formNumber]);
+  const templatePlanning = useNewPlan({ kind: "template", from: null, lost, onPlan: (plan) => openPlan(plan, null), isHere: isFormHere });
   const isPending = drafting.isPending || tableDrafting.isPending;
   // A confirm can be answered when the plan is no longer on screen, and another draft sent since.
   const isTableOut = useRef(false);
@@ -175,6 +184,7 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
           template={template}
           onPlan={(given) => {
             const form = template.draft;
+            setAskedForm(formNumber);
             void templatePlanning.ask(async () => {
               const plan = await templateRequest.request(given);
               template.keep(form);
@@ -182,7 +192,7 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
             });
           }}
           isPlanning={templatePlanning.isPending}
-          refusal={templatePlanning.refusal}
+          refusal={askedForm === formNumber ? templatePlanning.refusal : null}
         />
         <LostPlans lost={lost.plans} reading={lost.reading} />
       </>

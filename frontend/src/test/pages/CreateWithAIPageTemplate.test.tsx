@@ -367,6 +367,51 @@ describe("Create with AI: a proposal or a plan of a template that does not come 
     expect(planIt()).toBeEnabled();
   });
 
+  it.each(["starts over", "has another proposal", "goes to the form of another template"])("what a template was refused for is not told any more when the person %s", async (way) => {
+    const named = plannedTemplate({ name: "Other" });
+    const service = fakeService(planOfTemplate({ template_name: "Other", new_template: named }));
+    service.answers.template = coded(422, "template_refused", "The inventory refused this template: Template with name 'x' already exists. No plan was made.");
+    const { user } = renderCreateWithAI(undefined, NEW);
+    await wholeForm(user);
+    await user.click(planIt());
+    expect(await screen.findByText(/already exists/)).toBeVisible();
+    // Correcting the form leaves it there to be read.
+    await user.type(screen.getByLabelText("Name"), "x");
+    expect(screen.getByText(/already exists/)).toBeVisible();
+    if (way === "starts over") await user.click(button("Start over"));
+    else if (way === "has another proposal") {
+      await user.click(button("Propose the fields"));
+      await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Arista 7280"));
+    } else {
+      await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+      await user.click(await screen.findByRole("link", { name: "New template Other" }));
+      await user.click(await screen.findByRole("button", { name: "Change the template" }));
+      expect(screen.getByLabelText("Name")).toHaveValue("Other");
+    }
+    expect(screen.queryByText(/already exists/)).toBeNull();
+  });
+
+  it.each([
+    ["a refusal", coded(422, "template_refused", "The inventory refused this template. No plan was made."), /No plan was made\./],
+    ["a plan", () => HttpResponse.json(planOfTemplate({ id: PLAN_B }), { status: 201 }), /^The plan of a new template is ready\./],
+  ] as [string, Answer, RegExp][])("%s that comes while the form of another template is there is told in a toast, and leaves that form", async (_what, end, said) => {
+    const named = plannedTemplate({ name: "Other" });
+    const service = fakeService(planOfTemplate({ template_name: "Other", new_template: named }));
+    let open = () => {};
+    service.answers.template = () => new Promise<Response>((resolve) => (open = () => resolve((end as () => Response)())));
+    const { user } = renderCreateWithAI(undefined, NEW);
+    await wholeForm(user);
+    await user.click(planIt());
+    await waitFor(() => expect(service.bodiesOf("template")).toHaveLength(1));
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await user.click(await screen.findByRole("link", { name: "New template Other" }));
+    await user.click(await screen.findByRole("button", { name: "Change the template" }));
+    await act(async () => open());
+    await waitFor(() => expect(toastCalls.map(([told]) => toastText(told))).toEqual([expect.stringMatching(said)]));
+    expect(screen.getByLabelText("Name")).toHaveValue("Other");
+    expect(screen.queryByText(/No plan was made/)).toBeNull();
+  });
+
   it("one whose answer was lost is looked for in the list, and found beside a draft of devices", async () => {
     const service = fakeService();
     service.answers.template = () => {
