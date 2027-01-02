@@ -1075,7 +1075,7 @@ Admins author dynamic templates in the template editor.
 - **DYN-UI-12.** A connection to or from a placeholder is refused with the toast
   "Dynamic placeholders have no ports, so no line can be drawn to one", and no edge is
   added. \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`isValidConnection`) \
+  Enforced in: `frontend/src/hooks/useLineRefusals.ts` (`useLineRefusals`); `frontend/src/lib/canvasConnect.ts` (`connectionRefusal`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`refuses a connection to a placeholder with a toast and creates no edge`)
 - **DYN-UI-22.** Once the reservation is `ACTIVE` its instances are in its topology, each a
   node with its name, also when it was booked with no topology. What draws and keeps them is
