@@ -78,11 +78,13 @@ from app.services.device_plan_template import (
     is_as_planned,
 )
 from app.services.device_plan_template_ends import (
+    TEMPLATE_CHANGED_MEANWHILE_TEXT,
     TEMPLATE_GONE_TEXT,
     FoundTemplate,
     end_of_import,
     has_changed_existing,
     is_to_be_read,
+    is_untouched,
     settled_template,
     stored_template_id,
     template_now,
@@ -553,6 +555,8 @@ async def confirm(
         if deadline is None:
             return plan, store.results_now(plan)
     plan = await _write_devices(db, person, plan, items, deadline)
+    if creates_template:
+        plan = await _tell_of_a_changed_template(db, person, plan)
     return plan, await settle(db, plan, person)
 
 
@@ -642,6 +646,25 @@ async def _write_devices(
             f"names: {named(changed)}. Check them, and tell whoever runs this HERD."
         )
     return await store.store_results(db, plan.id, results, problem, ends={DEVICES: step_end})
+
+
+async def _tell_of_a_changed_template(
+    db: AsyncSession, person: Person, plan: DevicePlan
+) -> DevicePlan:
+    """The devices' import finds the template by its name and reads its fields for each row, so
+    what somebody did to the template since the read-back is not refused. It is told: the
+    template is read once more by its id, and where it is not as it was read back, the plan says
+    so. One that cannot be read says nothing."""
+    await end_read_transaction(db)
+    try:
+        template = await inventory.read_template(person.token, stored_template_id(plan))
+    except PlanRefused:
+        return plan
+    planned = PlannedTemplate.read(plan.new_template)
+    if template is not None and is_untouched(planned, template):
+        return plan
+    logger.warning("device_plan_template_changed_meanwhile", extra={"plan_id": str(plan.id)})
+    return await store.store_results(db, plan.id, {}, TEMPLATE_CHANGED_MEANWHILE_TEXT)
 
 
 async def _own_plan(db: AsyncSession, plan_id: uuid.UUID, person: Person) -> DevicePlan:

@@ -39,6 +39,7 @@ from app.services.device_plan_results import (
 )
 from app.services.device_plan_steps import DEVICES, TEMPLATE, read_steps
 from app.services.device_plan_template import PlannedTemplate, import_row
+from app.services.device_plan_template_ends import TEMPLATE_CHANGED_MEANWHILE_TEXT
 from sqlalchemy import func, select, update
 
 from tests._plan_world import (
@@ -559,12 +560,14 @@ async def test_a_confirm_creates_the_template_and_then_the_devices_on_it(world, 
         for row, typed in zip(plan["rows"], (TYPED, "own-cred"), strict=True)
     ]
     assert {d["template_id"] for d in world.inventory.devices.values()} == {made["id"]}
-    # In this order, each once: what the plan stands on, the template, its read-back, the devices.
+    # In this order, each once: what the plan stands on, the template, its read-back, the devices,
+    # and the template once more.
     assert [r.url.path for r in world.inventory.requests] == [
         f"/drivers/{DRIVER_ID}",
         "/templates/import",
         "/templates",
         "/devices/import",
+        f"/templates/{made['id']}",
     ]
     bearers = {r.headers["authorization"] for r in world.inventory.requests}
     assert len(bearers) == 1 and not any(
@@ -573,7 +576,7 @@ async def test_a_confirm_creates_the_template_and_then_the_devices_on_it(world, 
     for resp in (await world.get(plan), await world.confirm_all(plan)):
         assert resp.json() == done
     assert (await world.get(plan, OTHER_ADMIN)).json() == {**done, "mine": False}
-    assert len(world.inventory.requests) == 4
+    assert len(world.inventory.requests) == 5
 
 
 @pytest.mark.parametrize(
@@ -646,6 +649,54 @@ async def test_a_name_taken_after_the_review_is_refused_and_keeps_its_owner(worl
     taken = ("refused", "Device with name 'leaf-02' already exists")
     assert outcomes(done) == [CREATED, taken]
     assert world.inventory.devices["leaf-02"] == before
+
+
+def _replaced(world):
+    row = world.inventory.template_writes[-1][0]
+    world.inventory.templates[NAME] |= {"name": "Renamed", "modified_by": str(OTHER_ADMIN)}
+    world.inventory.templates["Renamed"] = world.inventory.templates.pop(NAME)
+    world.inventory.store_template({**row, "vendor": "x"}, OTHER_ADMIN)
+
+
+@pytest.mark.parametrize("is_lost", [False, True])
+@pytest.mark.parametrize(
+    "meanwhile, is_told",
+    [
+        (lambda world: None, False),
+        (lambda world: world.inventory.templates.clear(), True),
+        (_replaced, True),
+        (lambda world: world.inventory.templates[NAME].update(sections=[]), True),
+        (lambda world: world.inventory.templates[NAME].update(modified_by=str(ADMIN)), True),
+    ],
+    ids=["nothing", "deleted", "another of its name", "its fields changed", "its icon changed"],
+)
+async def test_a_template_changed_while_the_devices_are_written_is_told(
+    world, meanwhile, is_told, is_lost
+):
+    """The devices' import finds it by its name and reads its fields for each row."""
+    plan = await world.plan_of_both()
+
+    def import_it(_sent, honest):
+        meanwhile(world)
+        return httpx.ReadTimeout("x") if is_lost else honest
+
+    world.inventory.on_import = import_it
+    done = (await world.confirm_all(plan)).json()
+    assert done["state"] == "done" and done["outcomes"] == {"created": 2}
+    assert done["problem"] == (TEMPLATE_CHANGED_MEANWHILE_TEXT if is_told else None)
+    assert (await world.get(plan)).json() == done
+    assert len(world.inventory.writes) == len(world.inventory.template_writes) == 1
+
+
+async def test_a_template_that_cannot_be_read_after_the_devices_says_nothing(world, monkeypatch):
+    plan = await world.plan_of_both()
+
+    async def not_read(*_):
+        raise inventory.not_read("template", httpx.ConnectError("x"))
+
+    monkeypatch.setattr(inventory, "read_template", not_read)
+    done = (await world.confirm_all(plan)).json()
+    assert (done["problem"], done["outcomes"]) == (None, {"created": 2})
 
 
 async def test_a_plan_altered_in_the_store_is_not_written(world):

@@ -78,6 +78,12 @@ TEMPLATE_UNREAD_TEXT = (
     f"{_AGAIN}"
 )
 
+# What the plan says beside its devices when the template did not stay as it was read back.
+TEMPLATE_CHANGED_MEANWHILE_TEXT = (
+    "Somebody changed, renamed, or deleted the new template while the devices were being created. "
+    "Some of them can be on another template of its name. Check the template and these devices."
+)
+
 # What the devices of the plan say when they were not tried because of their template.
 NO_TEMPLATE_TEXT = "The template was not created, so nothing was sent."
 TEMPLATE_NOT_KNOWN_TEXT = "HERD did not know whether the template was created, so nothing was sent."
@@ -197,6 +203,11 @@ def _difference(planned: PlannedTemplate, found: FoundTemplate) -> str | None:
     if not is_as_planned(planned, found.answer):
         return TEMPLATE_DIFFERS_TEXT
     return TEMPLATE_CHANGED_TEXT if found.answer.get("modified_by") is not None else None
+
+
+def is_untouched(planned: PlannedTemplate, stored: Mapping[str, Any]) -> bool:
+    """Whether a stored template is as it was reviewed and nobody has changed it since."""
+    return is_as_planned(planned, stored) and stored.get("modified_by") is None
 
 
 def why_no_device(end: StepEnd) -> str | None:
