@@ -18,7 +18,8 @@ import pytest
 from app.database import Base
 from app.models.execution_run import ExecutionRun
 from app.models.vlan_assignment import VlanAssignment
-from app.services import vlan_service
+from app.services import vlan_define, vlan_service
+from app.services.vlan_define import DefineClaim
 from app.services.vlan_service import NumberHold
 from app.services.wiring_claim import (
     claim_budget,
@@ -30,9 +31,7 @@ from app.services.wiring_claim import (
 from app.services.wiring_step import (
     CREATE_WAITS_FOR_A_DELETE,
     DELETE_WITHOUT_A_HOLD,
-    create_refusal,
     start_vlan_create,
-    why_not_started,
 )
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -235,8 +234,9 @@ async def test_a_create_waits_for_the_delete_of_its_number(stage):
         scope = {"switch_device_ids": [switch], "defined_switch_ids": [], "created_switch_ids": []}
         va = await stage.new_allocation(number, frozen=False, fabric_id=uuid.uuid4(), **scope)
         async with Sessions() as s:
-            step = await start_vlan_create(s, va, switch)
-            why = await create_refusal(s, va, switch)
+            claim = DefineClaim()
+            step = await start_vlan_create(s, va, switch, claim)
+            why = claim.refusal
             assert not s.in_transaction()
             await s.delete(await s.get(VlanAssignment, va))
             await s.commit()
@@ -274,17 +274,9 @@ async def test_a_create_waits_for_each_of_two_released_allocations(stage):
     va = await stage.new_allocation(stage.vlan, frozen=False, created_switch_ids=[], **scope)
     async with Sessions() as s:
         for switch in (stage.s1, other):
-            assert await create_refusal(s, va, switch) == CREATE_WAITS_FOR_A_DELETE
-
-
-async def test_a_create_that_waited_says_so_when_the_delete_is_over_by_then(stage):
-    """The reason is asked after the start was refused; with the delete over by then it is still
-    the wait, and a later tick tries again."""
-    await stage.seed_n1()
-    async with Sessions() as s:
-        assert await create_refusal(s, stage.n1, stage.s1) is None
-        why = await why_not_started(s, "create_vlan", stage.n1, stage.s1)
-    assert why == CREATE_WAITS_FOR_A_DELETE
+            claim = DefineClaim()
+            assert await start_vlan_create(s, va, switch, claim) is None
+            assert claim.refusal == CREATE_WAITS_FOR_A_DELETE
 
 
 async def test_a_join_whose_create_waits_is_driven_by_a_later_tick(stage):
@@ -298,14 +290,14 @@ async def test_a_join_whose_create_waits_is_driven_by_a_later_tick(stage):
         stage.vlan, res=stage.a, frozen=False, defined_switch_ids=[], created_switch_ids=[]
     )
     await stage.end_the_hold()  # the save reads its allocation, then the delete's hold is there
-    real = vlan_service.hold_active_allocation
+    real = vlan_define.active_for_write
     until = claim_until(claim_budget())
 
     async def _held_by_now(db, va_id):
         await stage.alter_n1(number_held_until=until)
         return await real(db, va_id)
 
-    with patch("app.services.wiring_step.hold_active_allocation", new=_held_by_now):
+    with patch("app.services.wiring_step.active_for_write", new=_held_by_now):
         assert await stage.save(P1) == []
     (row,) = await stage.rows()
     assert (row.status, row.intended, row.attempts, row.vlan_assignment_id) == (

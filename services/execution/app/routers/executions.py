@@ -63,6 +63,7 @@ from app.services.l2_membership_service import all_memberships_for_reservation
 from app.services.nats_consumer import WIRING_SYSTEM_USER
 from app.services.route_service import all_route_assignments_for_reservation
 from app.services.unreleased_ports import unreleased_port_holds
+from app.services.vlan_define_retry import OwedDefine, owed_defines
 from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_retry_service import (
     WiringReservationFrozen,
@@ -815,7 +816,8 @@ class WiringConnectionStatus(BaseModel):
     port_b: str | None = None
     physical_connection_id: uuid.UUID | None = None
     # L2 membership fields (present for layer "l2"). `vlan` is the allocated fabric
-    # VLAN number, or null while the row's allocation is the parked placeholder.
+    # VLAN number, or null while the row's allocation is the parked placeholder. `port` is null
+    # on a row that is about the VLAN on the switch and no port (WIRE-STATUS-15).
     port: str | None = None
     vlan_assignment_id: uuid.UUID | None = None
     vlan: int | None = None
@@ -897,6 +899,27 @@ def _settle_fields(layer: str, row) -> dict:
     }
 
 
+def _owed_define_row(owed: OwedDefine) -> WiringConnectionStatus:
+    """The row of a switch the reservation's traffic crosses and its VLAN is not on: in progress
+    while a pass creates it and before the first one has asked, else `FAILED`. It has no port and
+    nothing an admin could settle: it is gone once the VLAN is on the switch, or the reservation
+    has let go of the switch or has ended."""
+    return WiringConnectionStatus(
+        id=owed.id,
+        switch_device_id=uuid.UUID(owed.switch_id),
+        layer="l2",
+        vlan_assignment_id=owed.row.id,
+        vlan=owed.row.vlan_id,
+        in_progress=owed.in_progress,
+        status="FAILED",
+        intended="ACTIVE",
+        attempts=owed.record.attempts,
+        last_error=owed.record.last_error,
+        retryable=owed.retryable,
+        created_at=owed.row.created_at,
+    )
+
+
 @router.get(
     "/internal/reservations/{reservation_id}/wiring-status",
     response_model=WiringStatusResponse,
@@ -907,6 +930,10 @@ async def internal_wiring_status(
     db: AsyncSession = Depends(get_db),
 ):
     """Layered per-connection wiring status for a reservation (ADR 0009 Decision 7).
+
+    A switch that lacks the VLAN of one of the reservation's allocations, and on which none of its
+    ports waits for it, has a row of its own beside those of the ledgers, in layer "l2" with
+    `port` null (`_owed_define_row`, WIRE-STATUS-15).
 
     Service-to-service (X-Internal-Token); reservations proxies it as an owner-gated
     user endpoint. Returns every wiring-ledger row across the three layers, each tagged
@@ -975,6 +1002,7 @@ async def internal_wiring_status(
         )
         for row in l2_rows
     )
+    connections.extend(map(_owed_define_row, await owed_defines(db, reservation_id)))
     connections.extend(
         WiringConnectionStatus(
             id=row.id,

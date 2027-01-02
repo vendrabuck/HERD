@@ -174,6 +174,12 @@ from app.services.route_service import (
     failed_route_assignments_for_reservation,
     park_stale_route_build,
 )
+from app.services.vlan_define_retry import (
+    due_defines,
+    owed_defines,
+    retry_due_defines,
+    retry_owed_defines_of,
+)
 from app.services.vlan_service import (
     ALLOCATION_REFUSALS,
     FabricResolver,
@@ -1671,6 +1677,9 @@ async def reattempt_reservation(
     from the read-back. Reporting the row rather than omitting it is the issue #817
     decision: an absent row reads to the caller as one that was already fixed.
 
+    A VLAN that one of its allocations is still owed on a switch where no port waits for it is
+    created too, and has an outcome of its own (`vlan_define_retry`, WIRE-VLAN-15).
+
     Each layer's pass reads through its own UpstreamReader, opened by open_reader from
     `reader` (None, the route's call, opens a new one per pass; a supplied reader gives
     each pass a fresh() copy).
@@ -1682,6 +1691,8 @@ async def reattempt_reservation(
         failed = await failed_assignments_for_reservation(db, reservation_id)
         failed_l2 = await failed_memberships_for_reservation(db, reservation_id)
         failed_l3 = await failed_route_assignments_for_reservation(db, reservation_id)
+        # Read before the joins below, which make the creates their switches wait for.
+        owed = await owed_defines(db, uuid.UUID(res_str))
 
     has_release = (
         any(row.intended == "RELEASED" for row in failed)
@@ -1718,6 +1729,7 @@ async def reattempt_reservation(
     if retryable_l2:
         async with open_reader(reader) as ctx:
             results.extend(await _reattempt_l2_rows(retryable_l2, get_db_session, claims, ctx=ctx))
+    results.extend(await retry_owed_defines_of(owed, get_db_session, reader))
     if retryable_l3:
         async with open_reader(reader) as ctx:
             results.extend(await _reattempt_l3_rows(retryable_l3, get_db_session, claims, ctx=ctx))
@@ -1853,6 +1865,7 @@ _NOTEWORTHY = (
     "excluded_frozen",
     "settled_owing_nothing",
     "ended_allocations",
+    "defines_due",
 )
 
 
@@ -1971,6 +1984,10 @@ async def run_wiring_retry_tick(
     differ from the last one it logged or `frozen_wiring.FROZEN_UNSETTLED_REPEAT` has
     passed since; a count of zero resets it, a failed read leaves it as it was.
 
+    `defines_due` and `defines_made` count the VLANs still owed on a switch where no port waits
+    for them, which the tick takes up after the L2 rows (`vlan_define_retry`, WIRE-VLAN-15), and
+    those that were there afterwards. They are in none of the totals.
+
     Per-row drive claim (issue #817): the three selects skip rows another channel already
     holds, and each row is claimed again by a compare-and-swap immediately before its own
     driver call, so the tick never drives a row the manual endpoint is working on. Such a
@@ -1996,6 +2013,7 @@ async def run_wiring_retry_tick(
         due = await due_failed_rows(db, batch, max_attempts)
         due_l2 = await due_failed_l2_rows(db, batch, max_attempts)
         due_l3 = await due_failed_route_rows(db, batch, max_attempts)
+    defines = await due_defines(get_db_session)
 
     # Combined totals across all layers (existing keys, unchanged shape) plus additive
     # per-layer retried counts (ADR 0009 phases 4-5): a caller can read the grand totals as
@@ -2084,6 +2102,7 @@ async def run_wiring_retry_tick(
             outcomes_l2 = []
         stats["l2_rows_retried"] = len(outcomes_l2)
         _tally(stats, outcomes_l2)
+    stats.update(await retry_due_defines(defines, get_db_session, reader))
 
     if to_retry_l3:
         try:

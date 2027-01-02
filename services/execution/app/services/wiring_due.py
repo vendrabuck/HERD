@@ -91,6 +91,8 @@ PROVISION_STARTED = f"route change {_NOT_RECORDED_YET}"
 # routes do not say what the switch will hold.
 ROUTE_REPLACEMENT_STARTED = f"route replacement {_NOT_RECORDED_YET}"
 ROUTE_REMOVAL_STARTED = f"route removal {_NOT_RECORDED_YET}"
+# Of an allocation's record and of no row (`vlan_define`).
+CREATE_STARTED = f"creation of the VLAN {_NOT_RECORDED_YET}"
 STARTED_REASONS = (
     CONNECT_STARTED,
     DISCONNECT_STARTED,
@@ -99,6 +101,7 @@ STARTED_REASONS = (
     PROVISION_STARTED,
     ROUTE_REPLACEMENT_STARTED,
     ROUTE_REMOVAL_STARTED,
+    CREATE_STARTED,
 )
 
 

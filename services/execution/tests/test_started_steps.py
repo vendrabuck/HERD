@@ -21,6 +21,7 @@ from app.services.l2_membership_service import (
     JOIN_LOST_ALLOCATION_RELEASED,
     LANDED_JOIN_PENDING_REMOVAL,
 )
+from app.services.vlan_define import DefineClaim
 from app.services.vlan_service import NumberHold
 from app.services.wiring_claim import (
     ParkHolds,
@@ -40,7 +41,6 @@ from app.services.wiring_due import (
 from app.services.wiring_step import (
     StartedStep,
     commit_start,
-    create_refusal,
     owe_a_started_step,
     start_l1_step,
     start_l3_step,
@@ -477,11 +477,11 @@ async def test_a_vlan_is_created_only_where_its_allocation_says(status, scope, s
         VlanAssignment, vlan_id=5, fabric_id=uuid.uuid4(), status=status, switch_device_ids=scope
     )
     async with Sessions() as s:
-        step = await start_vlan_create(s, va, str(SWITCH))
+        claim = DefineClaim()
+        step = await start_vlan_create(s, va, str(SWITCH), claim)
         assert not s.in_transaction()
-        refusal = await create_refusal(s, va, str(SWITCH))
     assert (step is not None) is started
-    assert refusal == (None if started else JOIN_LOST_ALLOCATION_RELEASED)
+    assert claim.refusal == (None if started else JOIN_LOST_ALLOCATION_RELEASED)
     if step:
         assert step.admits("create_vlan", SWITCH, {"vlan_id": 5})
         assert not step.admits("delete_vlan", SWITCH, {"vlan_id": 5})

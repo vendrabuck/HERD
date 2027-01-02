@@ -82,6 +82,15 @@ from app.services.recipe_result import (
     recipe_reported_success,
     recipe_session_succeeded,
 )
+from app.services.vlan_define import (
+    DefineClaim,
+    DefineRecord,
+    claim_ended_if_raised,
+    forget_left_defines,
+    owed_switches,
+    record_define_failed,
+    without_driver_text,
+)
 
 # The upstream reads moved to app.services.wiring.upstream (issue #1341 step 1). This
 # module re-exports the moved names until the release after 0.8.0, so an old import
@@ -157,7 +166,6 @@ from app.services.wiring_step import (
     start_l3_step,
     start_vlan_create,
     start_vlan_delete,
-    why_not_started,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -3136,14 +3144,16 @@ async def _run_vlan_definition_op(
     ctx: UpstreamReader | ReleasePassReads,
     get_db_session,
     hold: "NumberHold | None" = None,
+    claim: DefineClaim | None = None,
 ) -> tuple[bool, int, str | None, bool]:
     """Drive one create_vlan/delete_vlan definition op of `allocation` on a switch (issue
     #442). Its start (`start_vlan_create`, `start_vlan_delete`) comes before the run and the
-    login: when nothing may be driven, the answer is (False, 0, the reason, False), which is
-    `why_not_started`'s: an allocation released since the caller read it, for one
-    (JOIN_LOST_ALLOCATION_RELEASED).
-    `hold`, for a delete, is the pass's hold on the number (WIRE-VLAN-14). When too little of it is
-    left after the login, the delete is not driven (`NumberHold.outlasts_one_call`).
+    login: when nothing may be driven, the answer is (False, 0, the reason, False): an allocation
+    released since the caller read it, for one (JOIN_LOST_ALLOCATION_RELEASED).
+    `claim`, for a create, is the pass's claim on it (WIRE-VLAN-15), which the caller ends with
+    the outcome. `hold`, for a delete, is the pass's hold on the number (WIRE-VLAN-14). When too
+    little of it is left after the login, the delete is not driven
+    (`NumberHold.outlasts_one_call`).
 
     `ctx` is the event's UpstreamReader for a create, and the release pass's
     ReleasePassReads view for a delete (issue #1358); only get_device and
@@ -3202,11 +3212,11 @@ async def _run_vlan_definition_op(
     method_kwargs = {"vlan_id": allocation.vlan_id}
     async with get_db_session() as db:
         if action == "create_vlan":
-            step = await start_vlan_create(db, allocation.id, switch_id)
+            step = await start_vlan_create(db, allocation.id, switch_id, claim)
         else:
             step = await start_vlan_delete(db, allocation.id, switch_id, hold)
         if step is None:
-            return False, 0, await why_not_started(db, action, allocation.id, switch_id), False
+            return False, 0, claim.refusal if claim else DELETE_WITHOUT_A_HOLD, False
         run = await create_execution_run(
             db,
             switch_uuid,
@@ -3368,8 +3378,11 @@ async def _define_pending_for_allocations(
     allocation_ids: set,
     ctx: UpstreamReader,
     get_db_session,
+    retried: dict[uuid.UUID, dict[str, DefineRecord]] | None = None,
 ) -> dict[str, tuple[int, str]]:
     """Drive create_vlan on every scope switch not yet defined, per allocation (issue #442).
+    `retried` is given by a retry of owed creates (`vlan_define_retry`): only these switches, each
+    with the record it was chosen by.
 
     The define half of the shared allocation-transition step: for each ACTIVE
     allocation, the pending set is switch_device_ids (the transit-inclusive definition
@@ -3383,9 +3396,10 @@ async def _define_pending_for_allocations(
     defined_switch_ids is not pending, so a redelivered or retried define drives no
     second create_vlan there and cannot change what the first one recorded. Returns
     {switch_id: (attempts, error)} for the failures; the caller parks that switch's
-    dependent membership builds (no new row type, per the #442 decision) and a
-    transit-only failure is only loudly logged here (there is no membership row to
-    park; the pending set keeps it retried).
+    dependent membership builds (no new row type, per the #442 decision). Every failure is
+    recorded on the allocation too (`vlan_define.record_define_failed`), which is what the retry
+    and the Wiring tab have of a switch on which no port waits for the VLAN (WIRE-VLAN-15).
+    A create another pass is driving is not driven here: a failure with attempts 0.
 
     Issue #1413: the success is recorded through vlan_service.record_allocation_defined,
     under the allocation's row lock and only while it is ACTIVE. When the allocation was
@@ -3419,20 +3433,23 @@ async def _define_pending_for_allocations(
             ).scalar_one_or_none()
         if row is None:
             continue
-        pending = [
-            str(s)
-            for s in (row.switch_device_ids or [])
-            if str(s) not in {str(d) for d in (row.defined_switch_ids or [])}
-        ]
+        pending = owed_switches(row)
+        if retried is not None:
+            pending = [s for s in pending if s in retried[va_uuid]]
         for index, switch_id in enumerate(pending):
-            ok, attempts, err, created = await _run_vlan_definition_op(
-                switch_id, "create_vlan", row, ctx, get_db_session
-            )
+            claim = DefineClaim()
+            if retried is not None:
+                claim = DefineClaim(row.reservation_id, retried[va_uuid][switch_id])
+            async with claim_ended_if_raised(get_db_session, va_uuid, switch_id, claim):
+                ok, attempts, err, created = await _run_vlan_definition_op(
+                    switch_id, "create_vlan", row, ctx, get_db_session, claim=claim
+                )
+                if ok:
+                    async with get_db_session() as db:
+                        recorded = await record_allocation_defined(
+                            db, va_uuid, switch_id, created=created
+                        )
             if ok:
-                async with get_db_session() as db:
-                    recorded = await record_allocation_defined(
-                        db, va_uuid, switch_id, created=created
-                    )
                 if recorded:
                     continue
                 # Issue #1413: the allocation was released after this pass read it, so
@@ -3466,6 +3483,12 @@ async def _define_pending_for_allocations(
                 break
             else:
                 failures[switch_id] = (attempts, err or "create_vlan failed")
+                said = err or "create_vlan failed"
+                if claim.until is not None:
+                    said = without_driver_text(said)
+                _, reason = _definition_failure(attempts, said)
+                async with get_db_session() as db:
+                    await record_define_failed(db, va_uuid, switch_id, attempts, reason, claim)
                 logger.error(
                     "create_vlan for VLAN %d failed on switch %s (allocation %s, "
                     "reservation %s): %s; dependent membership builds on this switch "
@@ -3531,6 +3554,9 @@ async def _refresh_allocation_scopes(
             if set(new_scope) != {str(s) for s in (row.switch_device_ids or [])}:
                 row.switch_device_ids = new_scope
         await db.commit()
+        for row in rows:
+            if (row.define_records or {}).keys() - set(row.switch_device_ids or []):
+                await forget_left_defines(db, row.id)
         return [row.id for row in rows]
 
 
@@ -4785,8 +4811,8 @@ async def _reconcile_l2_memberships(
         # #442): a re-wire can reroute through a new trunk-transit switch while every
         # terminal membership stays put. Refresh the stored scope on the reservation's
         # ACTIVE allocations and define any newly-pending switches; a create failure
-        # here has no dependent membership build to park, so it is loudly logged by
-        # the define step and stays pending for the next apply.
+        # here has no dependent membership build to park: it is recorded on the
+        # allocation, shown, and retried (WIRE-VLAN-15).
         alloc_ids = await _refresh_allocation_scopes(
             reservation_id, definition_scope, get_db_session
         )

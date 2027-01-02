@@ -115,7 +115,7 @@ class _Ledger:
                 fabric_id=self.fabric,
                 vlan_id=vlan_id,
                 switch_device_ids=[str(self.sw)],
-                defined_switch_ids=[],
+                defined_switch_ids=[str(self.sw)],
                 created_switch_ids=[],
                 status=status,
             )

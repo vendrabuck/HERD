@@ -301,6 +301,7 @@ async def _seed_three_layers(switch: uuid.UUID) -> None:
             fabric_id=uuid.uuid4(),
             vlan_id=1952,
             switch_device_ids=[str(switch)],
+            defined_switch_ids=[str(switch)],
             status="ACTIVE",
         )
         s.add(va)

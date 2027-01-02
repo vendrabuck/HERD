@@ -82,6 +82,11 @@ class VlanAssignment(Base):
     # An allocation made before the column existed has it empty, so its VLAN is never
     # deleted (migration 0024).
     created_switch_ids: Mapped[dict] = mapped_column(JSON, nullable=False, default=list)
+    # By switch id, what is known of each create_vlan that is still owed: its attempts, its
+    # reason, and the claim of the pass that asks the switch now (vlan_define.DefineRecord,
+    # WIRE-VLAN-15). A switch that is owed and not named here was never asked; NULL, on a row from
+    # before the column, names none.
+    define_records: Mapped[dict | None] = mapped_column(JSON, nullable=True, default=dict)
     status: Mapped[str] = mapped_column(String(20), nullable=False, default="ACTIVE")
     # On a RELEASED row: until when its number still counts as in use, because its VLAN is
     # being deleted from a switch (WIRE-VLAN-14). Set by the release, renewed before each

@@ -57,6 +57,7 @@ from app.services.nats_consumer import (
     _handle_provision_requested,
     _run_vlan_definition_op,
 )
+from app.services.vlan_define import DefineClaim
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
@@ -301,6 +302,7 @@ async def test_the_vlan_definition_op_keeps_password_fields_named_like_recipe_ke
         allocation,
         _reader(device, _password_template(DEVICE_FIELDS)),
         _db_session_factory(),
+        claim=DefineClaim(),
     )
     assert ok, error
     stored = await _stored_inputs()

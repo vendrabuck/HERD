@@ -75,6 +75,7 @@ from sqlalchemy.orm import aliased
 from app.config import settings
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
+from app.services.vlan_define import active_for_write, forget_define
 from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
 from app.services.wiring_claim import (
     claim_budget,
@@ -490,14 +491,7 @@ async def widen_definition_scope(
 ) -> None:
     """Add switches to an ACTIVE allocation's definition scope (`switch_device_ids`). Under
     the row's lock, so a scope another pass committed meanwhile is added to and not lost."""
-    row = (
-        await db.execute(
-            select(VlanAssignment)
-            .where(VlanAssignment.id == allocation_id, VlanAssignment.status == "ACTIVE")
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
+    row = await active_for_write(db, allocation_id)
     if row is not None:
         row.switch_device_ids = sorted({str(s) for s in row.switch_device_ids or []} | switch_ids)
     await db.commit()
@@ -523,15 +517,11 @@ async def record_allocation_defined(
     switch from created_switch_ids, so of two defines of one switch, one that created
     the VLAN and one that then found it present, the switch stays created whichever
     records first. Only settle_deletes removes, after a delete.
+
+    The create is owed no more, so the same write drops what was known of it
+    (`vlan_define`), whoever holds its claim by now.
     """
-    row = (
-        await db.execute(
-            select(VlanAssignment)
-            .where(VlanAssignment.id == allocation_id, VlanAssignment.status == "ACTIVE")
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
+    row = await active_for_write(db, allocation_id)
     if row is None:
         await db.rollback()
         return False
@@ -544,6 +534,7 @@ async def record_allocation_defined(
         if switch_id not in made:
             made.add(switch_id)
             row.created_switch_ids = sorted(made)
+    forget_define(row, switch_id)
     await db.commit()
     return True
 

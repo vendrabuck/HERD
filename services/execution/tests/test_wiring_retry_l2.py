@@ -281,7 +281,7 @@ async def test_release_retry_repeat_failure_stays_failed_released():
 async def test_retry_non_retryable_pinned_reason_makes_no_driver_call():
     """A FAILED L2 membership with a pinned reason is reported not_retryable without a
     driver call (issue #564, mirroring the L1 coverage in test_wiring_retry_service.py)."""
-    va = await _seed_alloc()
+    va = await _seed_alloc(defined=[SW_L2])
     rid = await _seed_l2_failed("0/0/1", "ACTIVE", va, attempts=0, err=WIRING_UNRESOLVABLE_REASON)
     execute_fn, calls = _recorder()
     with _patches(execute_fn) as up:
