@@ -116,6 +116,9 @@ LISTED: dict[str, dict[str, str]] = {
         _RESERVATIONS + "test_booked_revision_live_pg.py": (
             "a scratch ledger, and cabling's process on a scratch schema of its own"
         ),
+        _RESERVATIONS + "test_booking_beside_topology_delete_live_pg.py": (
+            "a scratch ledger, and cabling's process on a scratch schema of its own"
+        ),
         _RESERVATIONS + "test_fork_device_set_live_pg.py": (
             "a scratch ledger, and cabling's process on a scratch schema of its own"
         ),
