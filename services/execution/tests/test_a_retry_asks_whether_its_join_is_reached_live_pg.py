@@ -37,10 +37,10 @@ from app.services.l2_join_numbers import move_pending_join
 from app.services.l2_join_start import start_l2_join
 from app.services.l2_membership_service import (
     JOIN_MOVED_PENDING_REMOVAL,
-    JOIN_STARTED,
     release_l2_membership,
 )
 from app.services.wiring_claim import WiringRowClaims
+from app.services.wiring_due import JOIN_STARTED
 from herd_common.pg_live_suite import assert_connected_schema, pg_live_target, scratch_schema
 from sqlalchemy import delete
 from sqlalchemy.ext.asyncio import async_sessionmaker
@@ -194,10 +194,10 @@ async def test_the_move_and_a_save_s_start_wait_for_each_other(makers, schema, s
     rows = await stage.rows()
     assert rows[0] == OWED and rows[1][:3] == (*JOIN, NEW) and len(rows) == 2
     if first == "the_move":
-        assert (one, two) == (True, row_id), "the start is on the row that moved"
+        assert (one, two.row_id) == (True, row_id), "the start is on the row that moved"
         assert rows[1][3:] == (ATTEMPTS, JOIN_STARTED)
     else:
-        assert one not in (None, row_id) and two is False
+        assert one.row_id != row_id and two is False
         assert rows[1][3:] == (0, JOIN_STARTED)
 
 
@@ -245,7 +245,7 @@ async def test_a_move_that_waits_for_a_start_that_parks_the_port_s_other_join(
         return await move_pending_join(_On(db), read, va, claims=WiringRowClaims())
 
     started, moved = await one_after_the_other(PG_DSN, makers[0], schema, _start, _move)
-    assert started not in (None, row_id) and moved is False
+    assert started.row_id != row_id and moved is False
     assert await stage.rows() == [
         (*JOIN, OLD, ATTEMPTS, REASON),
         (*JOIN, NEW, 0, JOIN_STARTED),

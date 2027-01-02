@@ -29,7 +29,7 @@ import { WiringRefusalNotice } from "./WiringRefusalNotice";
 // wiring, execution applies each layer connection-by-connection; this panel
 // groups the applied rows by layer (L1 switch cross-connects, L2 VLAN
 // memberships, L3 route pins) and surfaces each row's state (ACTIVE / RELEASED
-// / FAILED, or CONNECTING while a switch is being asked to join a port), the
+// / FAILED, or CONNECTING or DISCONNECTING while a switch is being asked for it), the
 // reservation-level last-applied fork version and frozen marker, and, for an
 // ACTIVE reservation, a manual retry of the hardware-retryable FAILED rows
 // across every layer. FAILED rows that are not hardware-retryable
@@ -66,12 +66,11 @@ const STATUS_COLORS: Record<string, string> = {
   FAILED: "bg-red-200 text-red-900",
 };
 
-// A row whose port HERD is asking the switch to join right now: recorded before the
-// switch answers, so it has not failed (WIRE-STATUS-4). A server older than the field
-// sends none.
-const isConnecting = (conn: WiringConnectionStatus) => conn.in_progress === true;
+// A row whose change HERD is asking the switch for right now: recorded before the switch
+// answers, so it has not failed (WIRE-STATUS-4). A server older than the field sends none.
+const isInProgress = (conn: WiringConnectionStatus) => conn.in_progress === true;
 const isFailedRow = (conn: WiringConnectionStatus) =>
-  conn.status === "FAILED" && !isConnecting(conn);
+  conn.status === "FAILED" && !isInProgress(conn);
 
 const LAYER_ORDER: WiringLayer[] = ["l1", "l2", "l3"];
 
@@ -85,6 +84,22 @@ const LAYER_HEADINGS: Record<WiringLayer, string> = {
 function rowLayer(conn: WiringConnectionStatus): WiringLayer {
   return conn.layer ?? "l1";
 }
+
+// What HERD is doing on the switch for a row in progress, by the row's direction.
+const PROGRESS_TEXT: Record<WiringLayer, { adding: string; removing: string }> = {
+  l1: {
+    adding: "Connecting these ports on the switch.",
+    removing: "Disconnecting these ports on the switch.",
+  },
+  l2: {
+    adding: "Adding this port to the VLAN on the switch.",
+    removing: "Removing this port from the VLAN on the switch.",
+  },
+  l3: {
+    adding: "Configuring the routes on the switch.",
+    removing: "Removing the routes from the switch.",
+  },
+};
 
 // The row's layer-specific identity line: an L1 row names its port pair, an L2
 // row its member port and allocated VLAN (null while the allocation is parked),
@@ -139,7 +154,8 @@ function ConnectionRow({
   // The switch's name from the row, else the viewer's name map, else a fixed
   // label; the id is only in the fallback's tooltip, for support (issue #2139).
   const switchLabel = wiringSwitchLabel(conn.switch_name, conn.switch_device_id, deviceNames);
-  const connecting = isConnecting(conn);
+  const inProgress = isInProgress(conn);
+  const removing = conn.intended === "RELEASED";
   const isFailed = isFailedRow(conn);
   const settledByHand = conn.settled_by_hand === true;
   const hint = rowHint(conn, frozen);
@@ -170,12 +186,12 @@ function ConnectionRow({
         )}
         <span
           className={`ml-auto text-xs px-1.5 py-0.5 rounded font-medium ${
-            connecting
+            inProgress
               ? "bg-amber-100 text-amber-800"
               : (ownValue(STATUS_COLORS, conn.status) ?? "bg-gray-100 text-gray-600")
           }`}
         >
-          {connecting ? "CONNECTING" : conn.status}
+          {inProgress ? (removing ? "DISCONNECTING" : "CONNECTING") : conn.status}
         </span>
       </div>
       <div className="flex items-center gap-3 px-3 py-1.5 text-xs text-gray-500">
@@ -183,9 +199,9 @@ function ConnectionRow({
           Attempts: <span className="font-medium text-gray-700">{conn.attempts}</span>
         </span>
       </div>
-      {connecting && (
+      {inProgress && (
         <p className="px-3 pb-2 text-xs text-gray-600">
-          Adding this port to the VLAN on the switch.
+          {PROGRESS_TEXT[rowLayer(conn)][removing ? "removing" : "adding"]}
         </p>
       )}
       {isFailed && conn.last_error && (

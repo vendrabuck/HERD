@@ -82,11 +82,12 @@ def unpaired_hop():
 
 
 def undriven_hop():
-    """SQL for an unpaired hop's row that no driver was asked for. The row alone does not say so:
-    a save connects a port pair of the same key on this very row, and leaves only its claim there
-    until the switch has answered (`hold_l1_build`). The run history says it: a run is committed
-    before its driver call (`create_execution_run`) and none is ever deleted, so where no run may
-    be a call for the row's key, none was sent."""
+    """SQL for an unpaired hop's row that no driver was asked for. A wiring pass that connects a
+    port pair of the same key on this very row writes its own reason there first (WIRE-STEP-1),
+    so a row with the hop's reason is none of its. The run history is asked for what the row does
+    not say: a connect a person ran for the pair, and one a pass of an earlier release had sent,
+    which left the hop's reason until the switch had answered. A run is committed before its
+    driver call (`create_execution_run`) and none is ever deleted."""
     return and_(unpaired_hop(), not_(_a_run_may_be_its_call()))
 
 
@@ -117,33 +118,6 @@ def _a_run_may_be_its_call():
         )
         .exists()
     )
-
-
-async def may_have_been_driven(
-    db: AsyncSession, reservation_id: uuid.UUID, switch: uuid.UUID, port_a: str, port_b: str
-) -> bool:
-    """Whether an earlier connect of the key may have landed with nothing to say that it was
-    undone. The key has a live row that a driver may have been asked for: any but an undriven
-    hop's. Or it has the run of a connect, and no row of the key was released since: a save that
-    was cut off before its record left no row (issue #2619)."""
-    model = L1ConnectionAssignment
-    ports = canonical_port_pair(port_a, port_b)
-    key = (
-        model.reservation_id == reservation_id,
-        model.switch_device_id == switch,
-        model.port_a == ports[0],
-        model.port_b == ports[1],
-    )
-    live = select(model.id).where(*key, model.status != "RELEASED", not_(undriven_hop()))
-    released_since = select(model.id).where(*key, model.released_at >= ExecutionRun.created_at)
-    connect = select(ExecutionRun.id).where(
-        ExecutionRun.reservation_id == reservation_id,
-        ExecutionRun.device_id == switch,
-        ExecutionRun.action == "connect_ports",
-        _run_names(*ports),
-        not_(released_since.exists()),
-    )
-    return bool(await db.scalar(select(or_(live.exists(), connect.exists()))))
 
 
 def join_on_no_allocation():
