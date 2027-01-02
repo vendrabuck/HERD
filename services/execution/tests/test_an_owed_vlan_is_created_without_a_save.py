@@ -6,6 +6,7 @@ run on PostgreSQL 16 in test_an_owed_vlan_is_created_without_a_save_live_pg.py.
 
 import asyncio
 import uuid
+from contextlib import asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -27,6 +28,7 @@ from app.services.vlan_define_retry import owed_defines
 from app.services.wiring.upstream import TransientUpstreamError
 from app.services.wiring_claim import claim_budget, claim_is_live, claim_until
 from app.services.wiring_due import CREATE_STARTED
+from app.services.wiring_retry_service import reattempt_reservation
 from app.services.wiring_step import (
     CREATE_IS_ANOTHER_PASS_S,
     CREATE_WAITS_FOR_A_DELETE,
@@ -253,6 +255,35 @@ async def test_while_a_save_runs_its_creates_are_left_to_it(stage):
     assert stage.calls == [] and [o["outcome"] for o in stage.results] == ["in_progress"]
     await stage.tick(*path)
     await the_vlan_is_there(stage)
+
+
+async def test_manual_retries_hold_one_pass_slot_at_a_time(stage):
+    """A slot is a database connection outside the pool, and requests come in any number."""
+    path, mine = stage.path(stage.t1), []
+    _login(stage, stage.t1)
+    for _ in range(3):
+        stage.a = str(uuid.uuid4())
+        await stage.save(*path)
+        mine.append(stage.a)
+    _login(stage)
+    held, most = set(), []
+    real = nats_consumer.wiring_pass_slot
+
+    @asynccontextmanager
+    async def _counted(factory, reservation_id, *, wait=True):
+        async with real(factory, reservation_id, wait=wait) as slot:
+            held.add(reservation_id)
+            most.append(len(held))
+            await asyncio.sleep(0.01)
+            yield slot
+            held.discard(reservation_id)
+
+    with patch.object(nats_consumer, "wiring_pass_slot", _counted), stage.stand_ins():
+        answers = await asyncio.gather(
+            *(reattempt_reservation(a, stage.factory(), reader=stage.reader(*path)) for a in mine)
+        )
+    assert [a["results"][0]["outcome"] for a in answers] == ["reconnected"] * 3
+    assert most == [1, 1, 1]
 
 
 # --- upstreams that do not answer ---
