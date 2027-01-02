@@ -58,7 +58,7 @@ from app.models.l1_connection_assignment import L1ConnectionAssignment
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
-from app.services import l2_join_numbers, l2_join_start
+from app.services import l2_join_numbers, l2_join_start, work_signs
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.l2_port_drive import membership_key
@@ -162,6 +162,8 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
     from app.services.wiring_claim import ParkHolds, RemovalParks, WiringRowClaims
 
 logger = logging.getLogger(__name__)
+
+WORK_SIGNS = work_signs.WorkSigns()
 
 
 # Reservation lifecycle events this consumer handles for their NON-wiring roles:
@@ -484,10 +486,22 @@ async def _run_sandbox(*args, **kwargs):
     (added for the health path in #306); the consumer manages its own execution
     runs, so it calls the sandbox directly rather than through run_driver_action.
     Imported lazily to match the module's existing driver_sandbox import style.
-    """
-    from app.services.driver_sandbox import execute_driver_method
 
-    return await asyncio.to_thread(execute_driver_method, *args, **kwargs)
+    It is also where the consumer's signs of work learn how long the step in hand may
+    take (DYN-SIGN-3): the call's own timeout and, before it, the install of the
+    package's requirements.
+    """
+    from app.services.driver_sandbox import (
+        DRIVER_PIP_INSTALL_TIMEOUT_SECONDS,
+        execute_driver_method,
+    )
+
+    timeout = kwargs.get("timeout") or settings.execution_timeout_seconds
+    work_signs.allow(timeout + DRIVER_PIP_INSTALL_TIMEOUT_SECONDS)
+    try:
+        return await asyncio.to_thread(execute_driver_method, *args, **kwargs)
+    finally:
+        work_signs.allow(0)
 
 
 async def _prepare_driver_dependencies(driver_path: str) -> str:
@@ -1767,6 +1781,7 @@ async def _handle_provision_requested(
                     reservation_id,
                     extra={"action": "dynamic_provision_abandoned"},
                 )
+                work_signs.give_up()
                 return
             device_ids.append(device_id)
 
@@ -7418,7 +7433,12 @@ async def process_batch(msgs: list, js, session_factory: Callable) -> None:
     async def _one(msg) -> None:
         # process_reservation_message never raises on its own; the helper logs
         # whatever ack/nak/publish failure escapes so the loop keeps draining.
-        await process_reservation_message(msg, js, handle_reservation_event, session_factory)
+        # WORK_SIGNS tells reservations that the consumer is at work (issue #2584).
+        await WORK_SIGNS.carry(
+            msg.data,
+            session_factory,
+            lambda: process_reservation_message(msg, js, handle_reservation_event, session_factory),
+        )
 
     await process_batch_with_heartbeat(msgs, _one, NATS_HEARTBEAT_SECONDS)
 

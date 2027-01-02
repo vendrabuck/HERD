@@ -13,6 +13,8 @@ from app.services.nats_consumer import _run_sandbox
 
 
 class _FakeMsg:
+    data = b"{}"
+
     def __init__(self):
         self.beats = 0
 
@@ -151,7 +153,7 @@ async def test_consumer_cancelled_while_batch_finishes_still_ends():
     js = AsyncMock()
     nc = AsyncMock()
     nc.jetstream = MagicMock(return_value=js)
-    js.pull_subscribe = AsyncMock(return_value=_OneBatchPullSub([MagicMock()]))
+    js.pull_subscribe = AsyncMock(return_value=_OneBatchPullSub([MagicMock(data=b"{}")]))
 
     nats_module = MagicMock()
     nats_module.connect = AsyncMock(return_value=nc)
