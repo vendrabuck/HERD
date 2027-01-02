@@ -344,6 +344,9 @@ async def test_the_migration_adds_an_empty_record_to_rows_that_are_there(stage, 
     async with sessions() as s:
         stored = select(text("define_records::text")).select_from(VlanAssignment.__table__)
         assert set(await s.scalars(stored)) == {None}
+        others = VlanAssignment.reservation_id != uuid.UUID(stage.a)
+        await s.execute(update(VlanAssignment).where(others).values(define_records={}))
+        await s.commit()
     assert await stage.record(stage.t1) == DefineRecord()
     await stage.tick(*_path(stage))
     await the_vlan_is_there(stage)

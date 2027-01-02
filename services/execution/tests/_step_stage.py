@@ -27,7 +27,7 @@ import asyncio
 import random
 import uuid
 from contextlib import ExitStack, contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timezone
 from unittest.mock import patch
 
@@ -38,6 +38,7 @@ from app.services import nats_consumer
 from app.services.driver_loader import DriverPackageError
 from app.services.l1_assignment_service import get_wiring_state
 from app.services.nats_consumer import NON_RETRYABLE_REASON_PREFIXES, handle_reservation_event
+from app.services.vlan_define import DefineRecord
 from app.services.wiring.upstream import ForkIntent, TransientUpstreamError
 from app.services.wiring_claim import claim_is_live
 from app.services.wiring_due import STARTED_REASONS
@@ -409,6 +410,9 @@ class StepStage:
                 .where(model.reservation_id == uuid.UUID(self.a), model.claimed_until.is_not(None))
                 .values(claimed_until=LONG_AGO)
             )
+            for va in await s.scalars(select(VlanAssignment)):
+                for switch in va.define_records or {}:
+                    replace(DefineRecord.of(va, switch), claimed_until=LONG_AGO).store(va, switch)
             await s.commit()
 
     # --- the ledger ---

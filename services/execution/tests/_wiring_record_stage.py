@@ -315,6 +315,7 @@ async def _seed_two_rows(
                 fabric_id=uuid.uuid4(),
                 vlan_id=number if res is holder else 8,
                 switch_device_ids=[str(SWITCH_ID)],
+                defined_switch_ids=[str(SWITCH_ID)],
             )
             db.add(allocation)
             await db.flush()

@@ -1,9 +1,9 @@
 """An owed create_vlan is tried again without a save, and shown until it succeeds (WIRE-VLAN-15).
 
 `owed_defines` is the one answer to "which switches still lack the VLAN", for the retry tick, the
-manual retry, and the wiring status. A create is owed while the allocation is `ACTIVE`, a
-membership row that is not `RELEASED` names it, its reservation's wiring is not frozen, and the
-switch is in its scope and not defined. A switch on which a port of the reservation waits to join
+manual retry, and the wiring status. A create is owed while the allocation is `ACTIVE` and has a
+port that is joined or is to be joined, its reservation's wiring is not frozen, and the switch is
+in its scope and not defined. A switch on which a port of the reservation waits to join
 on the allocation is left out: the retry of that row creates the VLAN first (WIRE-VLAN-9), and the
 row is what the Wiring tab shows.
 
@@ -21,14 +21,13 @@ from collections.abc import Iterable
 from dataclasses import dataclass
 from itertools import groupby
 
-from sqlalchemy import Text, cast, not_, select
+from sqlalchemy import Text, cast, not_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.vlan_define import DefineRecord, owed_switches
-from app.services.vlan_service import named_by_an_unreleased_membership
 from app.services.wiring.upstream import TransientUpstreamError, UpstreamReader, open_reader
 from app.services.wiring_claim import claim_is_live
 from app.services.wiring_due import STARTED_REASONS, reservation_frozen, retryable_reason
@@ -66,6 +65,20 @@ class OwedDefine:
         return again and self.retryable and not claim_is_live(self.record.claimed_until)
 
 
+def _has_a_port():
+    """SQL: a port is joined on the allocation, or is to be. One whose rows only owe removals
+    crosses no switch any more."""
+    row = L2PortAssignment
+    return (
+        select(row.id)
+        .where(
+            row.vlan_assignment_id == VlanAssignment.id,
+            or_(row.status == "ACTIVE", (row.status == "FAILED") & (row.intended == "ACTIVE")),
+        )
+        .exists()
+    )
+
+
 async def owed_defines(
     db: AsyncSession, reservation_id: uuid.UUID | None = None
 ) -> list[OwedDefine]:
@@ -78,7 +91,7 @@ async def owed_defines(
             VlanAssignment.status == "ACTIVE",
             cast(VlanAssignment.switch_device_ids, Text)
             != cast(VlanAssignment.defined_switch_ids, Text),
-            named_by_an_unreleased_membership(),
+            _has_a_port(),
             not_(reservation_frozen(VlanAssignment)),
         )
         .order_by(VlanAssignment.created_at, VlanAssignment.id)

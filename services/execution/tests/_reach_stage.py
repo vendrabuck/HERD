@@ -383,8 +383,11 @@ async def a_save_that_read_the_rows_before_the_move(stage, join: str) -> None:
     if join == "fails":
         stage.answers[RETRY, "add_to_vlan"] = "acted_then_refused"
     with stage.switches():
-        login = stage.on(SAVE, "login")
+        creates = stage.on(SAVE, "login")
         save = asyncio.create_task(stage.commit(*newer))
+        await creates.until_sent()
+        login = stage.on(SAVE, "login")  # past its create of the VLAN, which the retry waits for
+        creates.let_it_go()
         await login.until_sent()
         stage.wanted = older
         with no_number(stage) if join == "none" else nullcontext():

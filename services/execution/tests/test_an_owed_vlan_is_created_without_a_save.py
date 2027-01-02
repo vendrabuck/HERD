@@ -357,12 +357,15 @@ async def test_nothing_is_created_for_a_reservation_that_ended(stage):
     assert stage.vlans == set()
 
 
-@pytest.mark.parametrize("state", ["released", "held", "no_member"])
+@pytest.mark.parametrize("state", ["released", "held", "no_member", "ports_leave"])
 async def test_an_allocation_nothing_uses_is_owed_nothing(stage, state):
     await a_create_that_failed_once(stage, "the_login_is_refused")
     until = claim_until(claim_budget()) if state == "held" else None
     async with Sessions() as s:
-        if state == "no_member":
+        if state == "ports_leave":
+            leaves = {"status": "FAILED", "intended": "RELEASED", "attempts": 99}
+            await s.execute(update(L2PortAssignment).values(**leaves))
+        elif state == "no_member":
             await s.execute(update(L2PortAssignment).values(status="RELEASED"))
         else:
             values = {"status": "RELEASED", "number_held_until": until}
@@ -468,6 +471,7 @@ async def test_a_claimed_create_is_its_holder_s(stage):
     stage.calls.clear()
     path = stage.path(stage.t1, ports=(P1, (stage.s2, P2), (stage.t1, P3)))
     await stage.tick(*path)
+    assert stage.stats["defines_due"] == 0
     await stage.manual_retry(*path)
     assert [one["outcome"] for one in stage.results] == ["in_progress"]
     await stage.save(*path)
