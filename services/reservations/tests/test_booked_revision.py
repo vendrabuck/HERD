@@ -1003,7 +1003,7 @@ async def test_a_scheduled_start_waits_while_cabling_does_not_say(network, forks
     await expiration._run_expiration_cycle()
     (row,), events = await _rows_and_events()
     assert (row.status, events) == (ReservationStatus.PENDING, [])
-    assert "RESERVED" not in statuses
+    assert statuses == ["AVAILABLE"]
 
     network.get(STAYS).mock(
         return_value=httpx.Response(200, json={"topology_id": TOPOLOGY}), side_effect=None
