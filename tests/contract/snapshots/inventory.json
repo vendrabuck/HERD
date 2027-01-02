@@ -86,6 +86,10 @@
     ],
     [
       "POST",
+      "/devices/internal/requests/{request_id}/close"
+    ],
+    [
+      "POST",
       "/devices/resolve-by-name"
     ],
     [
@@ -955,6 +959,17 @@
         "secret_id": "anyOf"
       },
       "required": [],
+      "type": "object"
+    },
+    "InstanceRequestClosedResponse": {
+      "properties": {
+        "device_id": "anyOf",
+        "request_id": "string"
+      },
+      "required": [
+        "device_id",
+        "request_id"
+      ],
       "type": "object"
     },
     "InternalDeviceBatchEntry": {

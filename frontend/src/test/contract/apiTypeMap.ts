@@ -473,6 +473,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "inventory.HealthConfigEntry",
       "inventory.HypervisorInternalResponse",
       "inventory.HypervisorSecretRefResponse",
+      "inventory.InstanceRequestClosedResponse",
       "inventory.ResolveByNameResponse",
       "inventory.TemplateRecipeHoldResponse",
       "reservations.HeldDevicesResponse",
