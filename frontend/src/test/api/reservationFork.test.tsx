@@ -139,7 +139,7 @@ describe("reservation fork api", () => {
     const { result } = renderHook(() => useRestoreForkVersion(RES_ID), { wrapper });
     onlineManager.setOnline(false);
     try {
-      result.current.mutate("v-1");
+      result.current.mutate({ versionId: "v-1" });
       await vi.waitFor(() => expect(restores).toBe(1));
       await waitFor(() => expect(result.current.isError).toBe(true));
     } finally {

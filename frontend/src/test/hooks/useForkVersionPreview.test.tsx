@@ -484,7 +484,7 @@ describe("useForkVersionPreview", () => {
 
     let answerInventory!: (canvas: unknown) => void;
     hydrateCanvasNodesMock.mockImplementationOnce(() => new Promise((resolve) => (answerInventory = resolve)));
-    let restored!: Promise<void>;
+    let restored!: Promise<unknown>;
     act(() => {
       restored = result.current.restoreVersion(V1);
     });
@@ -754,7 +754,7 @@ describe("useForkVersionPreview restore that fails", () => {
       const loadCanvas = vi.fn<LoadCanvas>();
       const { result } = renderPreview(loadCanvas);
 
-      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+      await expect(result.current.restoreVersion(V1)).resolves.toBe("not restored");
 
       expect(toastError.mock.calls).toEqual([[text]]);
       expect(toastSuccess).not.toHaveBeenCalled();
@@ -798,7 +798,7 @@ describe("useForkVersionPreview restore that fails", () => {
     await waitFor(() => expect(loadCanvas).toHaveBeenCalledTimes(1));
 
     await act(async () => {
-      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+      await expect(result.current.restoreVersion(V1)).resolves.toBe(shown.untilDismissed ? "unknown" : "not restored");
     });
 
     expect(restores).toBe(1);
@@ -816,11 +816,11 @@ describe("useForkVersionPreview restore that fails", () => {
   });
 
   it.each([
-    ["refused (409)", () => HttpResponse.json({ detail: "Fork is archived" }, { status: 409 })],
-    ["lost to a network error", () => HttpResponse.error()],
+    ["refused (409)", () => HttpResponse.json({ detail: "Fork is archived" }, { status: 409 }), "not restored"],
+    ["lost to a network error", () => HttpResponse.error(), "unknown"],
   ])(
     "a restore %s reads the fork again, and the failure shows while that read is still held (issue #1782)",
-    async (_case, answer) => {
+    async (_case, answer, outcome) => {
       let forkReads = 0;
       let release: () => void = () => {};
       let holding = false;
@@ -853,7 +853,7 @@ describe("useForkVersionPreview restore that fails", () => {
       holding = true;
       try {
         await act(async () => {
-          await expect(result.current.preview.restoreVersion(V1)).resolves.toBeUndefined();
+          await expect(result.current.preview.restoreVersion(V1)).resolves.toBe(outcome);
         });
         expect(toastError).toHaveBeenCalledTimes(1);
         await waitFor(() => expect(forkReads).toBe(2));
@@ -920,7 +920,7 @@ describe("useForkVersionPreview restore that fails", () => {
       onlineManager.setOnline(false);
       try {
         await act(async () => {
-          await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+          await expect(result.current.restoreVersion(V1)).resolves.toBe("not restored");
         });
       } finally {
         onlineManager.setOnline(true);
@@ -984,7 +984,7 @@ describe("useForkVersionPreview restore that fails", () => {
     );
 
     await act(async () => {
-      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+      await expect(result.current.restoreVersion(V1)).resolves.toBe("restored");
     });
 
     expect(fetchesBeforeRestore).toBe(0);
@@ -1009,7 +1009,7 @@ describe("useForkVersionPreview restore that fails", () => {
     await waitFor(() => expect(loadCanvas).toHaveBeenCalledTimes(1));
 
     await act(async () => {
-      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+      await expect(result.current.restoreVersion(V1)).resolves.toBe("not restored");
     });
 
     await waitFor(() => expect(toastError.mock.calls).toEqual([["Version not found"]]));
@@ -1042,7 +1042,7 @@ describe("useForkVersionPreview restore that fails", () => {
     await waitFor(() => expect(fetches).toBe(1));
 
     await act(async () => {
-      await expect(result.current.restoreVersion(V1)).resolves.toBeUndefined();
+      await expect(result.current.restoreVersion(V1)).resolves.toBe("not restored");
     });
     expect(fetches).toBe(2);
     expect(toastError.mock.calls).toEqual([["Version not found"]]);

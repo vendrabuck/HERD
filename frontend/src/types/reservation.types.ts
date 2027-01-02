@@ -376,6 +376,8 @@ export interface ReservationFork {
   connections: ForkConnection[];
   versions: ForkVersionSummary[];
   draft_restored_from_id: string | null;
+  // The version the draft was made from, which a Commit of it names (TOPO-ORDER-4).
+  draft_from_version: number;
   // ADR 0014 phase 1 (issue #34): the fork's resolved Layer 3 routes, sorted by
   // device and route. No component reads them yet (issue #1322 added the field
   // so the type matches what cabling sends).
@@ -427,6 +429,15 @@ export interface ForkConnectionDelta {
 export interface ForkWriteOrder {
   session_id: string;
   number: number;
+}
+
+/**
+ * `made_from` of a fork's draft PUT, save, and restore: the newest version whose wiring the
+ * person had in view, and the id of the canvas they edit (TOPO-ORDER-4).
+ */
+export interface ForkCanvasOrigin {
+  version: number;
+  canvas_id?: string;
 }
 
 // POST /reservations/{id}/fork/save: the reconcile result. The parent topology's
@@ -495,6 +506,28 @@ export interface ForkConflictDetail {
 export interface ForkDeviceNotMemberDetail {
   error: "fork_device_not_member";
   device_ids: string[];
+}
+
+/** A line a save would release, by its two devices and the ports it was drawn on; null for a
+ * port nobody chose. */
+export interface ForkLineToRelease {
+  device_a_id: string;
+  port_a: string | null;
+  device_b_id: string;
+  port_b: string | null;
+}
+
+/**
+ * The 409 of a save made from an older version than the newest (TOPO-ORDER-4): nothing was
+ * stored. It names the newest version, and what the save would release of it.
+ */
+export interface ForkVersionChangedDetail {
+  error: "fork_version_changed";
+  message: string;
+  current_version: number;
+  current_version_id: string;
+  released_lines: ForkLineToRelease[];
+  released_routes: { device_id: string; destination: string }[];
 }
 
 // ADR 0014 phase 1/2 (issue #34): the structured fork-save 409 a save's L3

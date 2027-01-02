@@ -21,6 +21,7 @@ import type {
   ForkL3IntentInvalidDetail,
   ForkL3IntentMalformedDetail,
   ForkSaveResult,
+  ForkVersionChangedDetail,
   ForkVersionDetail,
   ForkVersionRestoreResult,
   LongRunningDeclaration,
@@ -64,6 +65,7 @@ import {
   wiringRowsInFlight,
   type WiringPollContext,
 } from "@/lib/statusPolling";
+import { forkCanvasOrigin } from "@/lib/forkCanvasOrigin";
 import { nextForkWriteOrder } from "@/lib/forkWriteOrder";
 import {
   hasFields,
@@ -910,21 +912,31 @@ export async function putForkCanvas(
     reservationId,
     apiClient.put<ForkCanvasDraftResult>(
       `/reservations/${reservationId}/fork/canvas`,
-      { canvas_data: canvasData, write_order: nextForkWriteOrder(reservationId, canvasData) },
+      {
+        canvas_data: canvasData,
+        write_order: nextForkWriteOrder(reservationId, canvasData),
+        made_from: forkCanvasOrigin(reservationId),
+      },
       { limitMs: null },
     ),
   );
   return resp.data;
 }
 
-// Reconcile-on-save: appends a fork version and returns the released/built delta.
+// Reconcile-on-save: appends a fork version and returns the released/built delta. `over` is
+// the newer version the person was shown and chose to replace (TOPO-UIFORK-20).
 export async function saveReservationFork(
   reservationId: string,
   canvasData: CanvasData,
+  over?: number,
 ): Promise<ForkSaveResult> {
   const resp = await apiClient.post<ForkSaveResult>(
     `/reservations/${reservationId}/fork/save`,
-    { canvas_data: canvasData, write_order: nextForkWriteOrder(reservationId, canvasData) },
+    {
+      canvas_data: canvasData,
+      write_order: nextForkWriteOrder(reservationId, canvasData),
+      made_from: forkCanvasOrigin(reservationId, over),
+    },
     { limitMs: null },
   );
   return resp.data;
@@ -994,8 +1006,15 @@ export function useReservationForkToEdit(reservationId: string | null) {
 export function useSaveReservationFork() {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: ({ reservationId, canvasData }: { reservationId: string; canvasData: CanvasData }) =>
-      saveReservationFork(reservationId, canvasData),
+    mutationFn: ({
+      reservationId,
+      canvasData,
+      over,
+    }: {
+      reservationId: string;
+      canvasData: CanvasData;
+      over?: number;
+    }) => saveReservationFork(reservationId, canvasData, over),
     onSuccess: (_result, { reservationId }) => {
       // Refresh the fork so the History version list and status reflect the new
       // version. The canvas is NOT reloaded (the editor guards re-init), so an
@@ -1049,7 +1068,10 @@ export async function restoreForkVersion(
     Promise.race([
       apiClient.post<ForkVersionRestoreResult>(
         `/reservations/${reservationId}/fork/versions/${versionId}/restore`,
-        { write_order: nextForkWriteOrder(reservationId, null) },
+        {
+          write_order: nextForkWriteOrder(reservationId, null),
+          made_from: forkCanvasOrigin(reservationId),
+        },
         { signal: bound },
       ),
       rejectOnAbort(bound),
@@ -1075,14 +1097,20 @@ export function useForkVersion(
 export const FORK_RESTORE_ANSWER_LOST_TEXT =
   "No usable answer came back, so the draft may have been replaced with the restored version. Reload the page before editing to see the stored draft.";
 
+export const FORK_RESTORED_TEXT =
+  "Draft replaced with the restored version. Nothing is wired until you Save.";
+
+/** Restores a version onto the draft; `doneText` is said in place of the usual words once it
+ * is stored. */
 export function useRestoreForkVersion(reservationId: string) {
   const queryClient = useQueryClient();
   return useMutation({
-    mutationFn: (versionId: string) => restoreForkVersion(reservationId, versionId),
+    mutationFn: ({ versionId }: { versionId: string; doneText?: string }) =>
+      restoreForkVersion(reservationId, versionId),
     // Never paused for the network: a paused restore would hold the editor past the
     // bound and go out later, unasked. The caller sends none while offline.
     networkMode: "always",
-    onSuccess: () => {
+    onSuccess: (_result, { doneText }) => {
       // The fork's draft canvas_data AND draft_restored_from_id changed
       // server-side (no new version yet: that lands on the next Save); refresh
       // so the panel's "Draft restored from vN (unsaved)" chip picks it up.
@@ -1090,7 +1118,7 @@ export function useRestoreForkVersion(reservationId: string) {
       // editor (this response carries no canvas payload; see
       // ForkVersionRestoreResult).
       queryClient.invalidateQueries({ queryKey: forkKey(reservationId) });
-      toast.success("Draft replaced with the restored version. Nothing is wired until you Save.");
+      toast.success(doneText ?? FORK_RESTORED_TEXT);
     },
     // The route answers 503 for a cabling 5xx or a lost cabling answer, both
     // of which may follow a restore cabling made, so only a 4xx means the
@@ -1360,6 +1388,28 @@ export function forkDeviceNotMemberDetail(err: unknown): ForkDeviceNotMemberDeta
     err,
     409,
     (d) => d.error === "fork_device_not_member" && isStringList(d.device_ids),
+  );
+}
+
+/**
+ * Narrows a failed fork save to the 409 of one made from an older version than the newest
+ * (TOPO-ORDER-4). Every field the dialog reads has its type, or it is null.
+ */
+export function forkVersionChangedDetail(err: unknown): ForkVersionChangedDetail | null {
+  const isPort = (v: unknown) => v === null || isString(v);
+  return structuredDetail<ForkVersionChangedDetail>(
+    err,
+    409,
+    (d) =>
+      d.error === "fork_version_changed" &&
+      Number.isInteger(d.current_version) &&
+      isString(d.current_version_id) &&
+      isListOf(d.released_lines, (line) =>
+        hasFields(line, { device_a_id: isString, port_a: isPort, device_b_id: isString, port_b: isPort }),
+      ) &&
+      isListOf(d.released_routes, (route) =>
+        hasFields(route, { device_id: isString, destination: isString }),
+      ),
   );
 }
 

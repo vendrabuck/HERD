@@ -54,6 +54,9 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
   const heldRef = useRef(new Set<string>());
   const restoredRef = useRef(new Set<string>());
   const savedRef = useRef<ForkVersionSummary | null>(null);
+  // The ones a Commit of this page put on the reservation or still owes it, whatever canvas
+  // is on screen: added with no save after it, or taken off and still booked.
+  const unsettledRef = useRef(new Set<string>());
   // Every dynamic instance a canvas of this page drew, known whatever inventory answers.
   const instancesRef = useRef(new Set<string>());
 
@@ -72,6 +75,7 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
       opened(draft: CanvasNodes | null, fork: OpenedFork) {
         heldRef.current = new Set();
         restoredRef.current = new Set();
+        unsettledRef.current = new Set();
         hold(deviceIdsIn(draft ?? []));
         const named = fork.canvas_data?.draftOfVersion;
         savedRef.current = fork.versions?.find((v) => v.version_number === named) ?? null;
@@ -100,8 +104,19 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
       restored(nodes: CanvasNodes) {
         restoredRef.current = new Set(deviceIdsIn(nodes).map(same));
       },
+      /** The version just restored was taken in place of the person's own canvas, because
+       * somebody committed it meanwhile (TOPO-UIFORK-20). What their canvas held and this
+       * one does not draw was taken off by nobody here. */
+      reloaded() {
+        heldRef.current = new Set([...restoredRef.current, ...unsettledRef.current]);
+        restoredRef.current = new Set();
+        savedRef.current = null;
+      },
       /** A Commit added these to the reservation, or may have; its save comes after. */
-      added: hold,
+      added(ids: readonly string[]) {
+        hold(ids);
+        ids.forEach((id) => unsettledRef.current.add(same(id)));
+      },
       /** A Commit's canvas was saved. `owed` are the devices it took off that are still
        * booked: they stay taken off until the reservation has let them go. */
       committed(drawn: readonly string[], owed: readonly string[]) {
@@ -109,6 +124,7 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
         restoredRef.current = new Set();
         hold(drawn);
         hold(owed);
+        unsettledRef.current = new Set(owed.map(same));
         savedRef.current = null;
       },
       /** The booked devices the person took off the canvas that now draws `drawn`. Reads

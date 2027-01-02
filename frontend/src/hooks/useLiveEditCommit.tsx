@@ -3,7 +3,9 @@ import { onlineManager, useQueryClient } from "@tanstack/react-query";
 import type { Node } from "@xyflow/react";
 import toast from "react-hot-toast";
 import { fetchDevicesByIds } from "@/api/inventory";
+import { readAgainWithoutWaiting } from "@/api/readAgain";
 import {
+  forkKey,
   readReservationAgain,
   readReservationDeviceIds,
   useSaveReservationFork,
@@ -32,6 +34,7 @@ import {
 } from "@/lib/deviceSetAfterSave";
 import { applySkippedConstrainedEdges, type ServerEdgeProblems } from "@/lib/edgeProblems";
 import { detailText, responseStatus, type DeviceNameLookup } from "@/lib/errors";
+import { forkVersionSeen } from "@/lib/forkCanvasOrigin";
 import {
   forkSaveRefusal,
   type ForkSaveRefusal,
@@ -49,7 +52,12 @@ import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 import { NOT_OWNER_COMMIT_TEXT, type ReservationReadMode } from "@/lib/reservationStatus";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
 import { toastReservationSaveFailure } from "@/lib/windowConflictToast";
-import type { ForkConflictDetail, ForkSaveResult, Reservation } from "@/types/reservation.types";
+import type {
+  ForkConflictDetail,
+  ForkSaveResult,
+  ForkVersionChangedDetail,
+  Reservation,
+} from "@/types/reservation.types";
 import type { CanvasData, CanvasNodeData, DeviceNodeData } from "@/types/topology.types";
 
 /** What a Commit needs of the page, as it stands in the render the Commit is pressed in. */
@@ -80,6 +88,8 @@ export interface LiveEditCommitInputs {
   setDraftOfVersion: (versionNumber: number) => void;
   setRouteProblems: (problems: ResolvedRouteProblem[]) => void;
   setServerEdgeProblems: Dispatch<SetStateAction<ServerEdgeProblems>>;
+  /** Ends a version's preview or a diff, so that the person's own canvas is on screen. */
+  endHistoryView: () => void;
 }
 
 /** One Commit from its press to its last answer: the page as it was then, and what it sends with. */
@@ -94,8 +104,27 @@ interface Commit extends LiveEditCommitInputs {
    * from this: a device added elsewhere since the page read the reservation stays (#2320). */
   readBooked: () => Promise<string[]>;
   sendDeviceSet: (deviceIds: string[]) => Promise<unknown>;
-  sendCanvas: () => Promise<ForkSaveResult>;
+  /** `over` is the newer version the person chose to replace (TOPO-UIFORK-20). */
+  sendCanvas: (over?: number) => Promise<ForkSaveResult>;
   openConflict: (conflict: ForkConflictDetail) => void;
+  openVersionConflict: (conflict: ForkVersionConflict) => void;
+}
+
+/** A Commit whose canvas is ready to go: its new devices are on the reservation. */
+interface ReadyCommit extends Commit {
+  added: string[];
+  /** The booked devices that leave once the canvas is stored. */
+  takenOff: string[];
+}
+
+/** A Commit that was refused for a newer version. It waits for the person's choice, and
+ * Overwrite sends this one again and no other: what it releases is what was listed. */
+export interface ForkVersionConflict {
+  detail: ForkVersionChangedDetail;
+  takenOff: string[];
+  added: string[];
+  drawnNames: ReadonlyMap<string, string>;
+  overwrite: () => Promise<void>;
 }
 
 // Why the page has no reservation; while its read is out there is no more to say of it.
@@ -132,14 +161,25 @@ function reservationToCommit(inputs: LiveEditCommitInputs): Reservation | null {
     );
     return null;
   }
-  // TanStack Query would keep its requests back until the network returns, with no word,
-  // and the canvas would be held until then. This is the state it goes by, so nothing it
-  // would have sent is refused.
-  if (!onlineManager.isOnline()) {
-    toastErrorUntilDismissed(OFFLINE_COMMIT_TEXT, { id: OFFLINE_COMMIT_TOAST_ID });
-    return null;
-  }
-  return reservation;
+  return canSendNow() ? reservation : null;
+}
+
+/**
+ * Whether the browser reports a network; says so when it reports none. TanStack Query would
+ * keep its requests back until the network returns, with no word, and the canvas would be
+ * held until then. This is the state it goes by, so nothing it would have sent is refused.
+ */
+function canSendNow(): boolean {
+  if (onlineManager.isOnline()) return true;
+  toastErrorUntilDismissed(OFFLINE_COMMIT_TEXT, { id: OFFLINE_COMMIT_TOAST_ID });
+  return false;
+}
+
+/** What an earlier Commit left on screen no longer stands. */
+function dismissEarlierCommit(): void {
+  dismissDeviceSetAfterSave();
+  toast.dismiss(OFFLINE_COMMIT_TOAST_ID);
+  toast.dismiss(COMMIT_MAY_BE_STORED_TOAST_ID);
 }
 
 /**
@@ -214,8 +254,20 @@ async function addDevices(commit: Commit, added: string[]): Promise<boolean> {
 // What the person is told when the fork save fails, by what became of it. The drawing
 // stays as it is each time, so it can be worked on and committed again.
 const ON_REFUSAL: {
-  [K in ForkSaveRefusalKind]: (detail: ForkSaveRefusalDetails[K], commit: Commit) => void;
+  [K in ForkSaveRefusalKind]: (detail: ForkSaveRefusalDetails[K], commit: ReadyCommit) => void;
 } = {
+  "newer version": (detail, commit) => {
+    // A version may have been opened while the Commit was out. What the person decides on
+    // is their own canvas.
+    commit.endHistoryView();
+    commit.openVersionConflict({
+      detail,
+      takenOff: commit.takenOff,
+      added: commit.added,
+      drawnNames: commit.drawnNames,
+      overwrite: () => storeCanvas(commit, detail.current_version),
+    });
+  },
   "port claimed": (conflict, { openConflict }) => openConflict(conflict),
   "device not booked": ({ device_ids }, { drawnNames }) => {
     const names = device_ids.map((deviceId) => {
@@ -249,15 +301,15 @@ const ON_REFUSAL: {
 
 function answerRefusal<K extends ForkSaveRefusalKind>(
   { kind, detail }: ForkSaveRefusal<K>,
-  commit: Commit,
+  commit: ReadyCommit,
 ): void {
   ON_REFUSAL[kind](detail, commit);
 }
 
 /** The save's answer, or undefined after telling the person what a refused one came to. */
-async function saveCanvas(commit: Commit): Promise<ForkSaveResult | undefined> {
+async function saveCanvas(commit: ReadyCommit, over?: number): Promise<ForkSaveResult | undefined> {
   try {
-    return await commit.sendCanvas();
+    return await commit.sendCanvas(over);
   } catch (err) {
     answerRefusal(forkSaveRefusal(err), commit);
     return undefined;
@@ -270,6 +322,7 @@ function recordSaved(commit: Commit, result: ForkSaveResult, removed: string[]):
   commit.autosave.markClean(commit.canvas);
   commit.devicesHeld.committed(commit.deviceIds, removed);
   commit.setDraftOfVersion(result.version_number);
+  forkVersionSeen(commit.reservation.id, result.version_number);
   commit.setRouteProblems([]);
   // The save judged every line with chosen ports again (issue #1066): one it skipped is
   // marked, and an earlier mark of that kind goes.
@@ -324,14 +377,20 @@ async function removeDevices(commit: Commit, removed: string[]): Promise<void> {
  * removal prunes the wiring of the SAVED canvas and not of the draft (ADR 0006).
  */
 async function carryOut(commit: Commit, added: string[]): Promise<void> {
-  const removed = await devicesTakenOff(commit);
-  if (removed === null) return;
+  const takenOff = await devicesTakenOff(commit);
+  if (takenOff === null) return;
   if (added.length > 0 && !(await addDevices(commit, added))) return;
-  const result = await saveCanvas(commit);
+  await storeCanvas({ ...commit, added, takenOff });
+}
+
+/** The steps from the save on, which Overwrite takes again, naming the version it is `over`. */
+async function storeCanvas(commit: ReadyCommit, over?: number): Promise<void> {
+  const { takenOff } = commit;
+  const result = await saveCanvas(commit, over);
   if (result === undefined) return;
-  recordSaved(commit, result, removed);
-  toastSaved(commit, result, removed);
-  if (removed.length > 0) await removeDevices(commit, removed);
+  recordSaved(commit, result, takenOff);
+  toastSaved(commit, result, takenOff);
+  if (takenOff.length > 0) await removeDevices(commit, takenOff);
 }
 
 /**
@@ -340,13 +399,15 @@ async function carryOut(commit: Commit, added: string[]): Promise<void> {
  *
  * `commit` settles once the last request is answered, and holds the canvas until then
  * (`setIsCommitting`, TOPO-UIFORK-18). `saveConflict` is the port claim a refused save
- * named, until `closeSaveConflict`.
+ * named, until `closeSaveConflict`. `versionConflict` is a Commit refused for a newer
+ * version, until `overwrite` has ended it or `closeVersionConflict`.
  */
 export function useLiveEditCommit(inputs: LiveEditCommitInputs) {
   const queryClient = useQueryClient();
   const updateReservation = useUpdateReservation();
   const saveFork = useSaveReservationFork();
   const [saveConflict, setSaveConflict] = useState<ForkConflictDetail | null>(null);
+  const [versionConflict, setVersionConflict] = useState<ForkVersionConflict | null>(null);
 
   const commit = async (): Promise<void> => {
     const { reservationId, readMode, canvas, deviceIds, takenOffNameOf, setIsCommitting } = inputs;
@@ -359,10 +420,7 @@ export function useLiveEditCommit(inputs: LiveEditCommitInputs) {
         .filter(isDeviceNode)
         .map((node) => [(node.data as DeviceNodeData).device.id, nodeDisplayName(node)]),
     );
-    // What an earlier Commit left on screen no longer stands.
-    dismissDeviceSetAfterSave();
-    toast.dismiss(OFFLINE_COMMIT_TOAST_ID);
-    toast.dismiss(COMMIT_MAY_BE_STORED_TOAST_ID);
+    dismissEarlierCommit();
     setIsCommitting(true);
     try {
       await carryOut(
@@ -375,8 +433,13 @@ export function useLiveEditCommit(inputs: LiveEditCommitInputs) {
           readBooked: () => readReservationDeviceIds(queryClient, reservationId, readMode),
           sendDeviceSet: (device_ids) =>
             updateReservation.mutateAsync({ id: reservationId, data: { device_ids } }),
-          sendCanvas: () => saveFork.mutateAsync({ reservationId, canvasData: canvas }),
+          sendCanvas: (over) => saveFork.mutateAsync({ reservationId, canvasData: canvas, over }),
           openConflict: setSaveConflict,
+          openVersionConflict: (conflict) => {
+            setVersionConflict(conflict);
+            // So that the History panel lists the version the dialog speaks of.
+            readAgainWithoutWaiting(queryClient, { queryKey: forkKey(reservationId) });
+          },
         },
         added,
       );
@@ -385,5 +448,25 @@ export function useLiveEditCommit(inputs: LiveEditCommitInputs) {
     }
   };
 
-  return { commit, saveConflict, closeSaveConflict: () => setSaveConflict(null) };
+  const overwrite = async (): Promise<void> => {
+    if (!versionConflict || !canSendNow()) return;
+    dismissEarlierCommit();
+    inputs.setIsCommitting(true);
+    try {
+      await versionConflict.overwrite();
+    } finally {
+      // Unless a still newer version refused it again, and is the one shown now.
+      setVersionConflict((shown) => (shown === versionConflict ? null : shown));
+      inputs.setIsCommitting(false);
+    }
+  };
+
+  return {
+    commit,
+    saveConflict,
+    closeSaveConflict: () => setSaveConflict(null),
+    versionConflict,
+    overwrite,
+    closeVersionConflict: () => setVersionConflict(null),
+  };
 }
