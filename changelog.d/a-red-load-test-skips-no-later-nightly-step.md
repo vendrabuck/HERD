@@ -1,0 +1,1 @@
+- CI: the nightly runs its manual screenshots check and its Config Save and Restart test whether the load test before them passed or failed, so one slow row no longer hides what they find; both are still skipped when a step before the load test failed.
