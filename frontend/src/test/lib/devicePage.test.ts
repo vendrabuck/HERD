@@ -3,6 +3,9 @@ import { opensDevicePage } from "@/lib/devicePage";
 import type { ReservationStatus } from "@/types/reservation.types";
 
 const physical = { request_id: null, connection_type: "Management" };
+// A device that is not under test, such as a switch granted to the viewer's group.
+const granted = { request_id: null, connection_type: "Layer 1 Switch" };
+const undriven = { request_id: null, connection_type: null };
 const instance = { request_id: "req-1", connection_type: "Hypervisor" };
 // An inventory answer that carries one of the two marks of an instance.
 const byRequest = { request_id: "req-1", connection_type: null };
@@ -22,7 +25,9 @@ describe("opensDevicePage (issue #2582)", () => {
     for (const device of [instance, byRequest, byDriver]) {
       expect(opensDevicePage(device, status)).toBe(opens);
     }
-    expect(opensDevicePage(physical, status)).toBe(true);
+    for (const device of [physical, granted, undriven]) {
+      expect(opensDevicePage(device, status)).toBe(true);
+    }
     expect(opensDevicePage(undefined, status)).toBe(false);
   });
 });
