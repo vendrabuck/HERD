@@ -16,7 +16,12 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 
 from app.config import settings
-from app.models.reservation import LONG_RUNNING_NOTE_MAX_LENGTH, ReservationStatus, TopologyType
+from app.models.reservation import (
+    LONG_RUNNING_NOTE_MAX_LENGTH,
+    ProvisionFailure,
+    ReservationStatus,
+    TopologyType,
+)
 
 logger = logging.getLogger(__name__)
 
@@ -530,6 +535,21 @@ class WiringRefusal(BaseModel):
     refused_at: datetime
 
 
+class Provisioning(BaseModel):
+    """How far the instances of a reservation with dynamic requests are (RES-PROGRESS-6).
+
+    `waiting`: execution has not taken the request up. `making`: it is at work on it.
+    `retrying`: a try failed and another follows. `finishing`: every instance is made and
+    the reservation is about to start. `stopped`: execution does no more for it, and the
+    reservation fails unless a result arrives. `failed`: it has failed, for `failure`.
+    """
+
+    state: Literal["waiting", "making", "retrying", "finishing", "stopped", "failed"]
+    made: int
+    wanted: int
+    failure: ProvisionFailure | None = None
+
+
 class ReservationResponse(BaseModel):
     id: uuid.UUID
     user_id: uuid.UUID
@@ -583,6 +603,10 @@ class ReservationResponse(BaseModel):
     # ACTIVE. The owner's and an admin's alone: a route that answers another user's
     # reservation sets it to null (the calendar, `_withhold_from_other_users`).
     wiring_refusal: WiringRefusal | None = None
+    # How many of the reservation's instances are made and, once it failed, why
+    # (issue #2584, RES-PROGRESS-6): null for a reservation without dynamic requests and
+    # outside PENDING_PROVISION and FAILED. The owner's and an admin's alone.
+    provisioning: Provisioning | None = None
     # The name each device had when it joined the reservation, by device id (issue
     # #2150, RES-VIEW-10): filled only once the reservation has ended, since a device it
     # held may be deleted by then, and only for a device whose name is known. The

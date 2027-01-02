@@ -108,6 +108,7 @@ _BOUNDS: dict[str, tuple[list[str], list[tuple[str, object]], object]] = {
     "expiration_interval_seconds": (*_POSITIVE, 60),
     "expiry_reminder_lead_seconds": (*_NON_NEGATIVE, 3600),
     "provision_timeout_seconds": (*_NON_NEGATIVE, 900),
+    "provision_queue_limit_seconds": (*_POSITIVE, 24 * 3600),
     "reservation_start_grace_seconds": (*_NON_NEGATIVE, 300),
     "reservation_max_duration_seconds": (*_NON_NEGATIVE, 30 * 24 * 3600),
     "reservation_max_start_ahead_seconds": (*_NON_NEGATIVE, 365 * 24 * 3600),

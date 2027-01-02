@@ -194,7 +194,7 @@ async def test_restart_backstop_lost_cas_releases_nothing(spy):
     rid = await _insert(ReservationStatus.PENDING_PROVISION, [dev], updated_at=STALE)
     real_claim = svc._claim_provision_transition
 
-    async def racing_claim(db, reservation_id, new_status, *, ended_at=None):
+    async def racing_claim(db, reservation_id, new_status, *, ended_at=None, **more):
         await db.execute(
             update(Reservation)
             .where(Reservation.id == reservation_id)
@@ -202,7 +202,7 @@ async def test_restart_backstop_lost_cas_releases_nothing(spy):
             .execution_options(synchronize_session=False)
         )
         await db.commit()
-        return await real_claim(db, reservation_id, new_status, ended_at=ended_at)
+        return await real_claim(db, reservation_id, new_status, ended_at=ended_at, **more)
 
     with patch.object(exp, "_claim_provision_transition", new=racing_claim):
         await _run_expiration_cycle()
@@ -286,12 +286,12 @@ async def test_restart_backstop_leaves_a_dynamic_row_that_appears_after_the_dyna
     real_claim = svc._claim_provision_transition
     added: list[uuid.UUID] = []
 
-    async def claim_after_a_late_commit(db, reservation_id, new_status, *, ended_at=None):
+    async def claim_after_a_late_commit(db, reservation_id, new_status, *, ended_at=None, **more):
         if new_status == ReservationStatus.FAILED and not added:
             db.add(late)
             await db.flush()
             added.append(late.id)
-        return await real_claim(db, reservation_id, new_status, ended_at=ended_at)
+        return await real_claim(db, reservation_id, new_status, ended_at=ended_at, **more)
 
     with patch.object(exp, "_claim_provision_transition", new=claim_after_a_late_commit):
         await _run_expiration_cycle()

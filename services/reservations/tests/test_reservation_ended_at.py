@@ -957,7 +957,8 @@ def test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended
         ("services/reservation_service.py", "release_reservation"): 1,
         ("tasks/expiration.py", "_complete_expired_rows"): 1,
         # The elapsed-window failure and the dynamic timeout failure.
-        ("tasks/expiration.py", "_run_expiration_cycle"): 2,
+        ("tasks/expiration.py", "_fail_timed_out_provisions"): 1,
+        ("tasks/expiration.py", "_run_expiration_cycle"): 1,
     }
 
 

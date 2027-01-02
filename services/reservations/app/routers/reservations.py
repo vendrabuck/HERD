@@ -447,8 +447,9 @@ def _withhold_from_other_users(
     """Take out of every answer the caller does not own, unless the caller is an admin,
     what only the owner and an admin may read: the `wiring_refusal` (RES-FORK-21), like
     the fork itself (RES-FORK-4), the stored `device_names` (RES-VIEW-10), which the
-    owner could read when they booked and this caller perhaps never could, and
-    `device_added_at` (RES-VIEW-11), which only live edit needs. Every other
+    owner could read when they booked and this caller perhaps never could,
+    `device_added_at` (RES-VIEW-11), which only live edit needs, and `provisioning`
+    (RES-PROGRESS-6). Every other
     route that answers a reservation answers only the owner or an admin."""
     if not is_admin:
         for answer in answers:
@@ -456,6 +457,7 @@ def _withhold_from_other_users(
                 answer.wiring_refusal = None
                 answer.device_names = {}
                 answer.device_added_at = {}
+                answer.provisioning = None
     return answers
 
 

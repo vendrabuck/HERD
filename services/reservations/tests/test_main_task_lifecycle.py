@@ -69,7 +69,7 @@ async def test_lifespan_creates_and_cancels_expiration_and_purpose_classify_task
     expiration_intervals: list[int] = []
     purpose_classify_intervals: list[int] = []
 
-    async def fake_expiration_loop(interval_seconds=60):
+    async def fake_expiration_loop(interval_seconds=60, listening=None):
         expiration_intervals.append(interval_seconds)
         expiration_started.set()
 
@@ -114,7 +114,7 @@ async def test_lifespan_purpose_classify_task_uses_its_own_interval_setting():
     purpose_classify_started = asyncio.Event()
     seen_intervals: list[int] = []
 
-    async def fake_expiration_loop(interval_seconds=60):
+    async def fake_expiration_loop(interval_seconds=60, listening=None):
         return None
 
     async def fake_purpose_classify_loop(interval_seconds=60):
@@ -152,7 +152,7 @@ async def test_lifespan_starts_without_nats_using_the_real_client(monkeypatch, c
     monkeypatch.setattr(jetstream, "NATS_RECONNECT_TIME_WAIT_SECONDS", 0.01)
     monkeypatch.setattr(settings, "nats_url", BROKER_URL_WITH_USERINFO)
 
-    async def fake_loop(interval_seconds=60):
+    async def fake_loop(interval_seconds=60, listening=None):
         return None
 
     entered = asyncio.Event()
@@ -200,7 +200,7 @@ async def test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect
     nc = MagicMock()
     nc.close = AsyncMock()
 
-    async def fake_loop(interval_seconds=60):
+    async def fake_loop(interval_seconds=60, listening=None):
         return None
 
     async def _run():
@@ -245,7 +245,7 @@ _ENSURE_STREAM_SIGNATURE = inspect.signature(herd_common.jetstream.ensure_stream
 async def _run_lifespan_recording_nats(connect: AsyncMock, ensure: AsyncMock) -> None:
     from app.main import lifespan
 
-    async def fake_loop(interval_seconds=60):
+    async def fake_loop(interval_seconds=60, listening=None):
         return None
 
     with (
@@ -864,7 +864,7 @@ async def test_the_lifespan_starts_the_activity_consumer_through_the_schema_gate
     start = AsyncMock(return_value=True)
     outcome = SchemaInitOutcome(SchemaInitResult.ALREADY_MANAGED, missing)
 
-    async def fake_loop(interval_seconds=60):
+    async def fake_loop(interval_seconds=60, listening=None):
         return None
 
     async def stop_gate(app):

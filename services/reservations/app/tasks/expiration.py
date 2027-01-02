@@ -4,11 +4,11 @@ import asyncio
 import logging
 import time
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from datetime import datetime, timedelta, timezone
 
 from herd_common.outbox import enqueue_event
-from sqlalchemy import and_, exists, func, or_, select
+from sqlalchemy import and_, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -18,10 +18,9 @@ from app.models.outbox import OutboxEvent
 from app.models.reservation import (
     WIRING_REFUSAL_PORT_CLAIMED,
     Reservation,
-    ReservationDynamicRequest,
     ReservationStatus,
 )
-from app.services import owed_release
+from app.services import owed_release, provision_progress
 from app.services.fork_instances import forget_instances_told, instances_drawn
 from app.services.purpose_service import classify_purpose_one, stamp_purpose_classify_requested
 from app.services.reservation_service import (
@@ -357,36 +356,18 @@ async def _claim_due_pending_rows(db: AsyncSession, stmt, now: datetime) -> list
     return [res.id for res in claimed]
 
 
-def _provision_clock():
-    """What both provisioning backstops measure the timeout from: provision_started_at,
-    stamped by every transition INTO PENDING_PROVISION (issue #997), not updated_at:
-    other writes do touch a stuck row (a purpose-category PATCH is allowed in every
-    status, and the self-transition CAS guards rewrite the status), and each would
-    restart the timeout. Rows that predate migration 0017 have no stamp and fall back
-    to updated_at."""
-    return func.coalesce(Reservation.provision_started_at, Reservation.updated_at)
-
-
 async def _fail_timed_out_provisions(
-    db: AsyncSession, now: datetime, deadline: datetime
+    db: AsyncSession, now: datetime, heard_since: datetime | None
 ) -> list[Reservation]:
-    """Timeout backstop (ADR 0004): fail the dynamic-carrying reservations stuck in
-    PENDING_PROVISION since before `deadline`, so a lost provision-result callback never
-    strands a reservation. Returns the rows THIS call failed; the caller commits and
+    """Timeout backstop (ADR 0004): fail the dynamic-carrying reservations whose wait in
+    PENDING_PROVISION is `provision_progress.overdue`, so a lost provision-result callback
+    never strands a reservation. Returns the rows THIS call failed; the caller commits and
     releases their devices. reservation.failed drives execution-side instance teardown.
     Physical-only rows take `_revert_stranded_rows`, not this.
     """
     stuck: list[Reservation] = []
-    result = await db.execute(
-        select(Reservation).where(
-            and_(
-                Reservation.status == ReservationStatus.PENDING_PROVISION,
-                _provision_clock() <= deadline,
-                exists().where(ReservationDynamicRequest.reservation_id == Reservation.id),
-            )
-        )
-    )
-    candidates = list(result.scalars().all())
+    overdue = provision_progress.overdue(now, heard_since)
+    candidates = list((await db.scalars(select(Reservation).where(overdue))).all())
     for res in candidates:
         # Compare-and-swap the transition (issue #276). A provision-result
         # callback that committed ACTIVE (or FAILED) between the SELECT
@@ -395,9 +376,16 @@ async def _fail_timed_out_provisions(
         # and, crucially, never tearing down instances the callback just
         # activated. Only rows this call actually failed join `stuck`, so
         # the release loop below never touches a reservation another
-        # writer just activated.
+        # writer just activated. A sign of work that committed in that time keeps
+        # the row too: the UPDATE judges `overdue` again (issue #2584).
+        reason = provision_progress.failure_of(res, now)
         if not await _claim_provision_transition(
-            db, res.id, ReservationStatus.FAILED, ended_at=now
+            db,
+            res.id,
+            ReservationStatus.FAILED,
+            ended_at=now,
+            only_if=overdue,
+            provision_failure=reason,
         ):
             continue
         stuck.append(res)
@@ -410,11 +398,13 @@ async def _fail_timed_out_provisions(
         stamp_purpose_classify_requested(res)
         await enqueue_event(db, OutboxEvent, FAILED_SUBJECT, _reservation_failed_event(res))
         logger.error(
-            "Provisioning timed out for reservation %s; failing it",
+            "Provisioning timed out for reservation %s (%s); failing it",
             res.id,
+            reason.value,
             extra={
                 "action": "provision_timeout_failed",
                 "reservation_id": str(res.id),
+                "reason": reason.value,
             },
         )
     return stuck
@@ -448,8 +438,8 @@ async def _revert_stranded_rows(db: AsyncSession, deadline: datetime) -> list[Re
         select(Reservation).where(
             and_(
                 Reservation.status == ReservationStatus.PENDING_PROVISION,
-                _provision_clock() <= deadline,
-                ~exists().where(ReservationDynamicRequest.reservation_id == Reservation.id),
+                provision_progress.waiting_since() <= deadline,
+                ~provision_progress.has_dynamic_requests(),
             )
         )
     )
@@ -474,8 +464,13 @@ async def _revert_stranded_rows(db: AsyncSession, deadline: datetime) -> list[Re
     return reverted
 
 
-async def _run_expiration_cycle() -> None:
+async def _run_expiration_cycle(
+    heard_since: datetime | None = provision_progress.HEARD_ALWAYS,
+) -> None:
     """Single expiration cycle: activate pending, complete expired.
+
+    `heard_since` is since when this process can hear execution's signs of work, None while
+    it cannot (`provision_progress.Hearing`).
 
     Auto-completion is the normal end-of-life path for a reservation (most end by
     reaching end_time, not by manual release). For each reservation it completes,
@@ -549,12 +544,12 @@ async def _run_expiration_cycle() -> None:
         completed = await _complete_expired_rows(db, expired, now)
 
         # The two provisioning backstops. A timeout of 0 disables both rather than
-        # instantly reclaiming every in-flight provisioning.
-        stuck: list[Reservation] = []
+        # instantly reclaiming every in-flight provisioning; a row whose own window
+        # ended is failed all the same.
+        stuck = await _fail_timed_out_provisions(db, now, heard_since)
         reverted: list[Reservation] = []
         if settings.provision_timeout_seconds > 0:
             deadline = now - timedelta(seconds=settings.provision_timeout_seconds)
-            stuck = await _fail_timed_out_provisions(db, now, deadline)
             reverted = await _revert_stranded_rows(db, deadline)
 
         await db.commit()
@@ -1332,8 +1327,13 @@ async def _run_purpose_classify_reconcile() -> None:
             break
 
 
-async def expiration_loop(interval_seconds: int = 60) -> None:
+async def expiration_loop(
+    interval_seconds: int = 60, listening: Callable[[], bool] = lambda: True
+) -> None:
     """Run expiration cycles forever at the given interval.
+
+    `listening` answers whether execution's signs of work can be heard now
+    (`provision_progress.Hearing`).
 
     Each tick runs the state-machine cycle (activate/complete) and then the
     upcoming-expiry reminder cycle. Both cycles stage their NATS events
@@ -1351,6 +1351,7 @@ async def expiration_loop(interval_seconds: int = 60) -> None:
     """
     logger.info("Expiration loop started, interval=%ds", interval_seconds)
     names_after: tuple[uuid.UUID, uuid.UUID] | None = None
+    hearing = provision_progress.Hearing(listening)
     while True:
         try:
             await _run_owed_release_reconcile()
@@ -1359,7 +1360,7 @@ async def expiration_loop(interval_seconds: int = 60) -> None:
                 "Owed release cycle failed (%s)", failure_label(exc), exc_info=traceback_for(exc)
             )
         try:
-            await _run_expiration_cycle()
+            await _run_expiration_cycle(hearing.since(datetime.now(timezone.utc)))
         except Exception as exc:
             logger.error(
                 "Expiration cycle failed (%s)", failure_label(exc), exc_info=traceback_for(exc)

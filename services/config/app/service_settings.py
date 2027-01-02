@@ -156,6 +156,7 @@ SERVICE_SETTING_FIELDS = frozenset(
         "outbox_retention_seconds",
         "outbox_wake_on_write",
         "preferences_cache_ttl_seconds",
+        "provision_queue_limit_seconds",
         "provision_timeout_seconds",
         "purpose_categories",
         "purpose_classify_batch_size",

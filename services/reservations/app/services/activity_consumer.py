@@ -1,5 +1,6 @@
 """The activity consumer: the `device.activity` events of execution and inventory into
-the ledger (issues #1944 and #1945, RES-ACTIVITY-6).
+the ledger (issues #1944 and #1945, RES-ACTIVITY-6), and execution's `provision.progress`
+events onto the reservations that wait for instances (issue #2584, RES-PROGRESS-1).
 
 Reservations' durable pull consumers, on the shared runtime
 (`herd_common.jetstream.run_durable_consumer`), started through the schema gate
@@ -8,7 +9,7 @@ durables, one per producing stream, with the same handler:
 
 - `reservations-execution-activity` on stream `HERD_EXECUTION`, filter
   `herd.execution.*`, dead-letter subject `herd.execution.dlq.reservations` (counted
-  runs, issue #1944);
+  runs, issue #1944, and signs of work on instances, issue #2584);
 - `reservations-inventory-activity` on stream `HERD_INVENTORY`, filter
   `herd.inventory.*`, dead-letter subject `herd.inventory.dlq.reservations` (committed
   config versions, issue #1945; an event that names no reservation, attributed by
@@ -20,10 +21,13 @@ Each dead-letter subject has four tokens, outside its durable's filter, and is k
 Settlement (`process_message`, through `process_durable_message`):
 
 - a body that is not a JSON object is dead-lettered and acked;
-- an `event` other than `device.activity` is acked and writes nothing;
-- a `device.activity` payload the contract refuses
-  (`herd_common.activity.parse_activity_event`) raises `PermanentMessageError` with
-  the contract's fixed text, so it is dead-lettered on that delivery;
+- an `event` other than `device.activity` and `provision.progress` is acked and writes
+  nothing;
+- a payload of either that its contract refuses
+  (`herd_common.activity.parse_activity_event`,
+  `herd_common.provision_progress.parse_provision_progress`) raises
+  `PermanentMessageError` with the contract's fixed text, so it is dead-lettered on that
+  delivery;
 - any other failure (a database error) NAKs with the `NATS_NAK_BACKOFF_SECONDS` delay
   until `NATS_MAX_DELIVER`, where it is dead-lettered.
 
@@ -52,9 +56,11 @@ from herd_common.jetstream import (
     run_durable_consumer,
     stop_durable_consumer,
 )
+from herd_common.provision_progress import PROVISION_PROGRESS_EVENT, ProvisionProgressRefused
 
 from app.config import settings
 from app.services.activity_service import record_activity
+from app.services.provision_progress import handle_progress_event
 
 logger = logging.getLogger(__name__)
 
@@ -96,10 +102,17 @@ SUBSCRIPTIONS = (
 async def handle_event(event_data: dict, session_factory) -> list:
     """Record one delivered event; returns the reservations it was written for.
 
-    An `event` other than `device.activity` returns at once with nothing written. A
-    payload the contract refuses raises `PermanentMessageError` with the contract's
-    fixed text. The write commits once, after every upsert; anything it raises
+    A `provision.progress` event goes to `provision_progress.handle_progress_event` and
+    writes no activity. Any other `event` but `device.activity` returns at once with nothing
+    written. A payload the contract refuses raises `PermanentMessageError` with the
+    contract's fixed text. The write commits once, after every upsert; anything it raises
     propagates (a retry)."""
+    if event_data.get("event") == PROVISION_PROGRESS_EVENT:
+        try:
+            await handle_progress_event(event_data, session_factory)
+        except ProvisionProgressRefused as exc:
+            raise PermanentMessageError(str(exc)) from None
+        return []
     if event_data.get("event") != ACTIVITY_EVENT:
         return []
     try:
@@ -142,6 +155,17 @@ def _host(app) -> SimpleNamespace:
         host = SimpleNamespace(state=SimpleNamespace())
         setattr(app.state, HOST_ATTR, host)
     return host
+
+
+def hears_execution(app) -> bool:
+    """Whether the durable on execution's stream is running on a connected broker, so that
+    a sign of work sent now arrives (RES-PROGRESS-4)."""
+    state = _host(app).state
+    task = getattr(state, SUBSCRIPTIONS[0].task_attr, None)
+    connection = getattr(state, "nats", None)
+    return (
+        task is not None and not task.done() and connection is not None and connection.is_connected
+    )
 
 
 async def start_activity_consumer(app) -> bool:

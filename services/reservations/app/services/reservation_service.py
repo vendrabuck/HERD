@@ -51,6 +51,7 @@ from sqlalchemy import (
     update,
 )
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.sql.elements import ColumnElement
 
 from app.config import settings
 from app.database import AsyncSessionLocal
@@ -64,6 +65,7 @@ from app.models.reservation import (
     WIRING_REFUSAL_PORT_CLAIMED,
     WIRING_REFUSAL_PORT_MAX_LENGTH,
     WIRING_REFUSAL_TOPOLOGY_GONE,
+    ProvisionFailure,
     Reservation,
     ReservationDevice,
     ReservationDynamicRequest,
@@ -4277,6 +4279,8 @@ async def _claim_status_transition(
     new_status: ReservationStatus,
     *,
     ended_at: datetime | None = None,
+    only_if: ColumnElement[bool] | None = None,
+    provision_failure: ProvisionFailure | None = None,
 ) -> bool:
     """Compare-and-swap a reservation's status (issues #276, #897, #898, #899).
 
@@ -4309,6 +4313,11 @@ async def _claim_status_transition(
     writes nothing and a terminal row, which no claim matches again, keeps the
     value its winning transition wrote.
 
+    `only_if` is one more condition on the row, judged in the same UPDATE, for a writer
+    whose reason to move the row can pass while it decides (issue #2584: a sign of work
+    that commits after the sweep's select). `provision_failure` is written beside the
+    status (RES-PROGRESS-5).
+
     What it leaves owed (issue #2384, RES-HOLD-12): a claim out of a status that holds
     devices into one that holds none stores, in the same transaction, that the release of
     the row's devices is owed. Always, whatever the caller knows of its own writes: a
@@ -4322,11 +4331,14 @@ async def _claim_status_transition(
         values["ended_at"] = ended_at
     elif ended_at is not None:
         raise ValueError(CLAIM_LIVE_TAKES_NO_ENDED_AT)
+    if provision_failure is not None:
+        values["provision_failure"] = provision_failure.value
     result = await db.execute(
         update(Reservation)
         .where(
             Reservation.id == reservation_id,
             Reservation.status.in_(expected),
+            *(() if only_if is None else (only_if,)),
         )
         .values(**values)
         .execution_options(synchronize_session=False)
@@ -4345,6 +4357,8 @@ async def _claim_provision_transition(
     new_status: ReservationStatus,
     *,
     ended_at: datetime | None = None,
+    only_if: ColumnElement[bool] | None = None,
+    provision_failure: ProvisionFailure | None = None,
 ) -> bool:
     """Atomically move a reservation out of PENDING_PROVISION (issue #276).
 
@@ -4353,10 +4367,17 @@ async def _claim_provision_transition(
     provision-result callback, the expiration task's timeout backstops, and the
     create and scheduled activation paths), exactly one finds the row still
     PENDING_PROVISION and performs the transition. `ended_at` is passed through
-    unchanged: required for FAILED, refused for any other target.
+    unchanged: required for FAILED, refused for any other target. So are `only_if` and
+    `provision_failure`.
     """
     return await _claim_status_transition(
-        db, reservation_id, (ReservationStatus.PENDING_PROVISION,), new_status, ended_at=ended_at
+        db,
+        reservation_id,
+        (ReservationStatus.PENDING_PROVISION,),
+        new_status,
+        ended_at=ended_at,
+        only_if=only_if,
+        provision_failure=provision_failure,
     )
 
 
@@ -4461,6 +4482,7 @@ async def apply_provision_result(
         reservation_id,
         target,
         ended_at=None if activate else datetime.now(timezone.utc),
+        provision_failure=None if succeeded else ProvisionFailure.CREATE_FAILED,
     ):
         # Ends the transaction, so the device locks the gate took are let go now.
         await db.rollback()
