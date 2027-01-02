@@ -18,6 +18,7 @@ import {
   marksOf,
   NOT_ANSWERED_TEXT,
   PASSWORD_ANSWERED_NO_TEXT,
+  presetFields,
   templateRequest,
   whatIsOpen,
   withAnswer,
@@ -31,7 +32,7 @@ import {
   type FieldKind,
   type TemplateDraft,
 } from "@/lib/templateDrafts";
-import type { PlannedTemplate } from "@/types/devicePlan.types";
+import type { PlannedTemplate, ProposedTemplate } from "@/types/devicePlan.types";
 import type { DeviceTemplate } from "@/types/template.types";
 import { DRIVER, plannedTemplate, proposal } from "../fixtures/devicePlans";
 import { generatedProposal, generatedTemplate } from "../fixtures/generatedTemplates";
@@ -57,13 +58,14 @@ const withTexts = (draft: TemplateDraft): TemplateDraft => ({
   model: draft.model || "M",
 });
 
-describe("a proposal fills the structure and answers nothing (AI-PLAN-26, AI-PLAN-27)", () => {
-  it("of 300 generated ones, whatever they propose: no answer, no default, no driver, and exclusive as it was", () => {
+describe("a proposal fills the structure, and the page sets a yes where something points to a secret (AI-PLAN-26, AI-PLAN-27)", () => {
+  it("of 300 generated ones, whatever they propose: never a no, no default, no driver, and exclusive as it was", () => {
     for (const seed of SEEDS) {
       const proposed = generatedProposal(seed);
       const exclusive = seed % 2 === 0;
       const form = formOfProposal({ ...EMPTY_TEMPLATE, exclusive }, proposed);
-      expect(fieldsOf(form).map((field) => [field.secret, field.defaultText])).toEqual(fieldsOf(form).map(() => [null, ""]));
+      const points = proposed.sections.flatMap(({ fields }) => fields.map(({ type, secret }) => type !== "boolean" && (type === "password" || secret === true)));
+      expect(fieldsOf(form).map(({ secret, isPreset, defaultText }) => [secret, isPreset, defaultText])).toEqual(points.map((is) => [is ? true : null, is, ""]));
       expect([form.driverId, form.exclusive]).toEqual(["", exclusive]);
       expect(fieldsOf(form).map(({ key, label, type, required }) => [key, label, type, required])).toEqual(
         proposed.sections.flatMap(({ fields }) => fields.map(({ key, label, type, required }) => [key, label.trim(), type, required])),
@@ -76,11 +78,10 @@ describe("a proposal fills the structure and answers nothing (AI-PLAN-26, AI-PLA
   it("of 300 generated ones, no request is made while one field has no answer, and each answer is sent as it was given", () => {
     for (const seed of SEEDS) {
       let form = withTexts(formOfProposal({ ...EMPTY_TEMPLATE, driverId: DRIVER }, generatedProposal(seed)));
-      const asked = fieldsOf(form).filter((field) => field.type !== "boolean");
-      for (const [index, { id, type }] of asked.entries()) {
+      for (const [index, { id }] of fieldsOf(form).filter((field) => field.type !== "boolean" && field.secret === null).entries()) {
         expect(templateRequest(form, true)).toBeNull();
         expect(whatIsOpen(form, true).join()).toMatch(/not answered/);
-        form = withField(form, id, (field) => withAnswer(field, type === "password" || (seed + index) % 2 === 0));
+        form = withField(form, id, (field) => withAnswer(field, (seed + index) % 2 === 0));
       }
       const request = templateRequest(form, true);
       expect(whatIsOpen(form, true)).toEqual([]);
@@ -92,6 +93,60 @@ describe("a proposal fills the structure and answers nothing (AI-PLAN-26, AI-PLA
       }
       expect(Object.keys(request ?? {}).sort()).toEqual(["description", "driver_id", "exclusive", "model", "name", "part_number", "sections", "vendor"]);
     }
+  });
+
+  // The service gives `secret` from the kind, the key, and the label alone (AI-NEW-5). Nothing else of the field counts.
+  const field = { key: "k", label: "L", type: "string" as const, required: false, options: null, secret: null };
+  const proposed = (...fields: ProposedTemplate["sections"][number]["fields"]) => fieldsOf(formOfProposal(EMPTY_TEMPLATE, proposal({ sections: [{ name: "S", fields }] })));
+  it("sets a yes by the kind and by the name, in both directions, whatever else the field holds", () => {
+    const others = [
+      {},
+      { required: true },
+      { options: [{ value: "secret", marks: [] }] },
+      { options: [{ value: "password", marks: ["not_in_text" as const, "hidden_characters" as const] }], required: true },
+      // Words alone decide nothing here: whether a name reads like a password's is the service's to say.
+      { key: "password", label: "Password" },
+    ];
+    for (const over of others) {
+      for (const type of KINDS) {
+        for (const secret of [null, true] as const) {
+          const [made] = proposed({ ...field, ...over, type, secret });
+          const isSet = type !== "boolean" && (type === "password" || secret === true);
+          expect([made.secret, made.isPreset]).toEqual(isSet ? [true, true] : [null, false]);
+        }
+      }
+    }
+  });
+
+  it("carries no choices and no default of a field it set to yes into the request, and a no brings the choices back", () => {
+    const options = [{ value: "a", marks: [] }, { value: "b", marks: [] }];
+    for (const type of KINDS.filter((kind) => kind !== "boolean")) {
+      const [made] = proposed({ ...field, type, secret: true, options });
+      expect(sentField(formOf({ ...made, id: 2 }))).toEqual({ key: "k", label: "L", type, secret: true, required: false, default: null, options: null });
+      // Nothing that is in the form by any way goes along either.
+      expect(sentField(formOf({ ...made, id: 2, defaultText: "a" }))).toMatchObject({ default: null, options: null });
+    }
+    const [speed] = proposed({ ...field, type: "dropdown", secret: true, options });
+    expect(sentField(formOf({ ...withAnswer(speed, false), id: 2 }))).toMatchObject({ secret: false, options: ["a", "b"] });
+  });
+
+  it("is the page's answer until the person gives one, and is listed as such", () => {
+    const draft = formOfProposal(EMPTY_TEMPLATE, proposal());
+    expect(presetFields(draft).map(({ label }) => label)).toEqual(["Password", "SNMP community"]);
+    const [, password, snmp] = fieldsOf(draft);
+    for (const answer of [true, false]) expect(withAnswer(snmp, answer)).toMatchObject({ secret: answer, isPreset: false });
+    expect(hintOf(withAnswer(snmp, false))).toBe("name");
+    expect(hintOf(withAnswer(snmp, true))).toBeNull();
+    // Another key or label does not take the protection away.
+    expect({ ...password, label: "Site code" }).toMatchObject({ secret: true, isPreset: true });
+  });
+
+  it("a yes or no that becomes another kind is asked about then, with a yes where its name points to one", () => {
+    const [named, plain] = proposed({ ...field, type: "boolean", secret: true }, { ...field, key: "b", type: "boolean" });
+    expect([named.secret, plain.secret]).toEqual([null, null]);
+    expect(withKind(named, "string")).toMatchObject({ secret: true, isPreset: true });
+    expect(withKind({ ...named, label: "Other" }, "string")).toMatchObject({ secret: null, isPreset: false });
+    expect(withKind(plain, "string")).toMatchObject({ secret: null, isPreset: false });
   });
 
   it("points at a field its kind or its name calls a password, while the words are the assistant's", () => {

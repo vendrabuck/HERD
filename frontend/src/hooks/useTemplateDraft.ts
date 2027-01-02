@@ -5,6 +5,7 @@ import { isFocusLoose } from "@/lib/looseFocus";
 import { BREAK_ANYWHERE_CLASS } from "@/lib/operatorText";
 import { EMPTY_TEMPLATE, formOfPlan, formOfProposal, isFormOf, proposalFailureText } from "@/lib/templateDrafts";
 import { toastErrorUntilDismissed } from "@/lib/toastUntilDismissed";
+import type { TemplateDraft } from "@/lib/templateDrafts";
 import type { PlannedTemplate } from "@/types/devicePlan.types";
 
 /** What the page says beside a form that the assistant filled. */
@@ -22,6 +23,8 @@ export interface ProposalNotes {
  */
 export function useTemplateDraft() {
   const [draft, setDraft] = useState(EMPTY_TEMPLATE);
+  // The forms that another took the place of, and those a plan was made of, newest last.
+  const [kept, setKept] = useState<readonly TemplateDraft[]>([]);
   const [text, setText] = useState("");
   const [notes, setNotes] = useState<ProposalNotes | null>(null);
   const [refusal, setRefusal] = useState<string | null>(null);
@@ -47,6 +50,7 @@ export function useTemplateDraft() {
       const proposal = await proposeTemplate(text, mine.signal);
       if (out.current !== mine) return;
       isNew.current = true;
+      setKept((before) => [...before, draft]);
       setDraft((before) => formOfProposal(before, proposal));
       setNotes({ explanation: proposal.explanation, maskedLines: proposal.masked_lines, text });
       if (!isHere()) toast.success("Create with AI: the assistant proposed a template. Correct it under Plan a new template.");
@@ -78,14 +82,17 @@ export function useTemplateDraft() {
       setNotes(null);
       setRefusal(null);
     }, []),
-    /** The form of a plan's template: as the person left it while it is still that one, else filled from the plan with every question open. */
+    /** A plan was made of this form, whose answers stay there to go back to. */
+    keep: useCallback((planned: TemplateDraft) => setKept((before) => [...before, planned]), []),
+    /** The form of a plan's template: the one it was made of, with its own answers, or one filled from the plan with every question open. */
     reopen: (template: PlannedTemplate) => {
       // A proposal still out was asked for the form as it was, and would replace this one.
       out.current?.abort();
       out.current = null;
       setIsProposing(false);
       if (isFormOf(draft, template)) return;
-      setDraft((before) => formOfPlan(before, template));
+      setKept([...kept, draft]);
+      setDraft([...kept].reverse().find((each) => isFormOf(each, template)) ?? formOfPlan(draft, template));
       setNotes(null);
     },
     /** Whether a proposal just filled the form and the focus is to go to it. True once for each. */

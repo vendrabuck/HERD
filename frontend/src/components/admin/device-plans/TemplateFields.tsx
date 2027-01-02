@@ -36,6 +36,8 @@ const HINT_TEXT = {
   name: "The name of this field is one that passwords often have.",
 };
 
+const PRESET_TEXT = "HERD set this answer; change it if it is wrong.";
+
 type Change = (change: (draft: TemplateDraft) => TemplateDraft) => void;
 
 /** The sections of a new template and their fields, each with the question only the person answers (AI-PLAN-27). */
@@ -230,7 +232,7 @@ function Field({
   );
 }
 
-/** No answer stands here before the person gave one; what the proposal says of the field stands beside it. */
+/** A "yes" that the page set beforehand says so, and why; a "no" is the person's alone (AI-PLAN-27). */
 function SecretQuestion({ field, id, onChange }: { field: FieldDraft; id: string; onChange: (change: (field: FieldDraft) => FieldDraft) => void }) {
   const hint = hintOf(field);
   const named = field.label.trim() || field.key.trim();
@@ -253,9 +255,12 @@ function SecretQuestion({ field, id, onChange }: { field: FieldDraft; id: string
         ))}
       </div>
       <div id={`${id}-secret-notes`} className="text-xs text-gray-600">
-        {hint !== null && (
+        {(field.isPreset || hint !== null) && (
           <Notes>
-            <Note tone="look">{HINT_TEXT[hint]}</Note>
+            <Note tone="look">
+              {field.isPreset && PRESET_TEXT} 
+              {hint !== null && HINT_TEXT[hint]}
+            </Note>
           </Notes>
         )}
         {field.secret === true && (

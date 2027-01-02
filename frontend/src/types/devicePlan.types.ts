@@ -233,7 +233,7 @@ export interface ProposedTemplateField {
   required: boolean;
   options: ProposedTemplateChoice[] | null;
   // Whether the field holds a secret is the person's to say. True says that its kind or its name
-  // points to one, and there is no "no". The page shows it beside the question and answers nothing.
+  // points to one, and there is no "no". The page sets its "yes" by it, and says so.
   secret: true | null;
 }
 

@@ -173,7 +173,14 @@ function DevicePlans({ status }: { status: AIStatusResponse }) {
         <DescribeModel template={template} isHere={isHere} isPlanning={templatePlanning.isPending} aiOffReason={aiOffReason} />
         <TemplateForm
           template={template}
-          onPlan={(given) => void templatePlanning.ask(() => templateRequest.request(given))}
+          onPlan={(given) => {
+            const form = template.draft;
+            void templatePlanning.ask(async () => {
+              const plan = await templateRequest.request(given);
+              template.keep(form);
+              return plan;
+            });
+          }}
           isPlanning={templatePlanning.isPending}
           refusal={templatePlanning.refusal}
         />

@@ -94,11 +94,16 @@ describe("Create with AI: the form of a new template (AI-PLAN-26, AI-PLAN-27)", 
     await user.clear(screen.getByLabelText("Name"));
     await user.type(screen.getByLabelText("Name"), "Leaf 7280");
     expect(screen.getByLabelText("Name")).not.toHaveAccessibleDescription();
+    expect(screen.getByText(/^HERD answered/)).toHaveTextContent(`HERD answered "Yes, a secret" for these 2 fields, and you did not change it: ${stored("Password")}, ${stored("SNMP community")}.`);
     await pickDriver(user);
     await user.click(screen.getByRole("checkbox", { name: /^Exclusive/ }));
     await answer(user, "IP address", "No");
-    await answer(user, "Password", "Yes");
+    // One act makes the page's yes the person's no, and one their own yes.
+    await answer(user, "SNMP community", "No");
+    expect(questionOf("SNMP community")).toHaveAccessibleDescription(/^The name of this field is one that passwords often have/);
     await answer(user, "SNMP community", "Yes");
+    expect(questionOf("SNMP community")).not.toHaveAccessibleDescription(/HERD set|often have/);
+    expect(screen.getByText(/^HERD answered/)).toHaveTextContent(/for this field, and you did not change it: value Password\.$/);
     expect(planIt()).toBeDisabled();
     await answer(user, "Speed", "No");
     await user.selectOptions(within(fieldGroup("1.4")).getByLabelText("Default"), "25G");
@@ -130,7 +135,7 @@ describe("Create with AI: the form of a new template (AI-PLAN-26, AI-PLAN-27)", 
     expect([service.bodiesOf("confirm"), service.bodiesOf("draft")]).toEqual([[], []]);
   });
 
-  it.each([1, 2, 3, 5, 8, 13, 21, 34])("whatever is proposed (%i), no question is answered, no default filled, no driver picked, and nothing can be sent", async (seed) => {
+  it.each([1, 2, 3, 5, 8, 13, 21, 34])("whatever is proposed (%i), a yes stands only where the kind or the name points to a secret, no default is filled, no driver picked, and nothing can be sent", async (seed) => {
     const service = fakeService();
     const proposed = generatedProposal(seed);
     service.answers.propose = () => HttpResponse.json(proposed);
@@ -141,12 +146,18 @@ describe("Create with AI: the form of a new template (AI-PLAN-26, AI-PLAN-27)", 
     await user.click(button("Propose the fields"));
     const fields = proposed.sections.flatMap((section) => section.fields);
     await waitFor(() => expect(screen.getAllByRole("group", { name: /^Field \d/ })).toHaveLength(fields.length));
-    expect(questions()).toHaveLength(fields.filter((field) => field.type !== "boolean").length);
-    for (const radio of questions().flatMap((each) => within(each).getAllByRole("radio"))) expect(radio).not.toBeChecked();
+    const asked = fields.filter((field) => field.type !== "boolean");
+    expect(questions()).toHaveLength(asked.length);
+    for (const [index, question] of questions().entries()) {
+      const isSet = asked[index].type === "password" || asked[index].secret === true;
+      expect((within(question).getByRole("radio", { name: "Yes" }) as HTMLInputElement).checked).toBe(isSet);
+      expect(within(question).getByRole("radio", { name: "No" })).not.toBeChecked();
+      expect(within(question).queryByText(/HERD set this answer/) !== null).toBe(isSet);
+    }
     for (const box of screen.queryAllByLabelText("Default")) expect(box).toHaveValue("");
     // A field that is proposed as a password is shown as one, without a box for a default.
     for (const [index, group] of screen.getAllByRole("group", { name: /^Field \d/ }).entries()) {
-      const isPassword = fields[index].type === "password";
+      const isPassword = fields[index].type === "password" || (fields[index].type !== "boolean" && fields[index].secret === true);
       expect(within(group).getByLabelText("Kind")).toHaveDisplayValue(KIND_LABELS[fields[index].type as FieldKind]);
       expect(within(group).queryByLabelText("Default") === null).toBe(isPassword);
       expect(within(group).getByLabelText("Label")).toHaveValue(fields[index].label.trim());
@@ -155,7 +166,9 @@ describe("Create with AI: the form of a new template (AI-PLAN-26, AI-PLAN-27)", 
     expect(screen.getByRole("checkbox", { name: /^Exclusive/ })).toBeChecked();
     expect(planIt()).toBeDisabled();
     await pickDriver(user);
-    expect(planIt()).toBeDisabled();
+    for (const box of ["Name", "Vendor", "Model"]) await user.type(screen.getByLabelText(box), "x");
+    const isAllSet = asked.every((field) => field.type === "password" || field.secret === true);
+    expect((planIt() as HTMLButtonElement).disabled).toBe(!isAllSet);
     // Markup of the model is text.
     expect(container.querySelector("script, fieldset b")).toBeNull();
     expect(service.sent.filter(({ route }) => route !== "list" && route !== "propose")).toEqual([]);
@@ -554,7 +567,7 @@ describe("Create with AI: devices on a template that is not created yet (AI-PLAN
 });
 
 describe("Create with AI: changing the template of a plan (AI-PLAN-28)", () => {
-  it("goes back to the form with the answers the person gave, while it still is that template", async () => {
+  it("goes back to the form with its own answers, while it still is that template", async () => {
     const service = fakeService();
     const { user } = renderCreateWithAI(undefined, NEW);
     service.answers.template = () => {
@@ -575,6 +588,67 @@ describe("Create with AI: changing the template of a plan (AI-PLAN-28)", () => {
     expect(screen.getByTestId("location")).toHaveTextContent(NEW);
     expect(within(questionOf("SNMP community")).getByRole("radio", { name: "Yes" })).toBeChecked();
     expect(screen.getByText("I was not sure of the speeds.")).toBeVisible();
+    expect(planIt()).toBeEnabled();
+  });
+
+  it("keeps the answers of two templates apart, and finds each form's own again", async () => {
+    const [first, second] = ["First", "Second"].map((name, at) => {
+      const made = planOfTemplate({ id: at === 0 ? PLAN_A : PLAN_B });
+      return { ...made, template_name: name, new_template: plannedTemplate({ name }) };
+    });
+    fakeService(first, second);
+    const { user } = renderCreateWithAI();
+    const go = async (name: string) => {
+      await user.click(screen.queryByRole("link", { name: "Back to all plans" }) ?? document.body);
+      await user.click(await screen.findByRole("link", { name: `New template ${name}` }));
+      await user.click(await screen.findByRole("button", { name: "Change the template" }));
+      expect(screen.getByLabelText("Name")).toHaveValue(name);
+    };
+    const answers = () => questions().map((each) => within(each).getAllByRole("radio").map((radio) => (radio as HTMLInputElement).checked));
+    const open = [false, false];
+    await go("First");
+    await answer(user, "IP address", "No");
+    await go("Second");
+    expect(answers()).toEqual(Array(6).fill(open));
+    await answer(user, "IP address", "Yes");
+    // A secret is another template than the one planned, so this form is no more the second's.
+    await answer(user, "IP address", "No");
+    await answer(user, "Login", "No");
+    await go("First");
+    expect(answers()).toEqual([[false, true], ...Array(5).fill(open)]);
+    await go("Second");
+    // The default of the field went with the yes, so nothing but the two answers is there.
+    expect(answers()).toEqual([[false, true], [false, true], ...Array(4).fill(open)]);
+  });
+
+  it("finds the answers of a template it planned after another proposal took the form", async () => {
+    const service = fakeService();
+    const { user } = renderCreateWithAI(undefined, NEW);
+    service.answers.template = () => {
+      const given = service.bodiesOf("template").at(-1) as PlanTemplateRequest;
+      const sections = given.sections.map(({ name, fields }) => ({
+        name,
+        fields: fields.map(({ secret, type, ...field }) => ({ ...field, type: secret ? ("password" as const) : type, warning: null }) as never),
+      }));
+      const made = planOfTemplate({ new_template: plannedTemplate({ ...(given as object), sections }) });
+      service.stored.set(PLAN_A, made);
+      return HttpResponse.json(made, { status: 201 });
+    };
+    await propose(user);
+    await pickDriver(user);
+    for (const label of ["IP address", "SNMP community", "Speed"]) await answer(user, label, "No");
+    await user.click(planIt());
+    await user.click(await screen.findByRole("link", { name: "Back to all plans" }));
+    await user.click(await screen.findByRole("link", { name: "Plan a new template" }));
+    service.answers.propose = () => HttpResponse.json(proposal({ name: "Another" }));
+    await user.click(button("Propose the fields"));
+    await waitFor(() => expect(screen.getByLabelText("Name")).toHaveValue("Another"));
+    expect(within(questionOf("SNMP community")).getByRole("radio", { name: "Yes" })).toBeChecked();
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await user.click(await screen.findByRole("link", { name: "New template Arista 7280" }));
+    await user.click(await screen.findByRole("button", { name: "Change the template" }));
+    expect(screen.getByLabelText("Name")).toHaveValue("Arista 7280");
+    expect(within(questionOf("SNMP community")).getByRole("radio", { name: "No" })).toBeChecked();
     expect(planIt()).toBeEnabled();
   });
 

@@ -21,6 +21,7 @@ import {
   isStarted,
   keysOfDriver,
   marksOf,
+  presetFields,
   templateRequest,
   whatIsOpen,
   type IdentityPart,
@@ -147,6 +148,7 @@ export function TemplateForm({
             </ul>
           </div>
         )}
+        <PresetAnswers draft={draft} />
         {refusal && <EndNotice key={refusal}>{refusal}</EndNotice>}
         <div className="flex flex-wrap items-center gap-3">
           <Button disabled={request === null} aria-busy={isPlanning} onClick={() => request !== null && onPlan(request)}>
@@ -161,6 +163,25 @@ export function TemplateForm({
         </div>
       </fieldset>
     </section>
+  );
+}
+
+/** Which answers are not the person's own: the plan does not say it any more (AI-PLAN-27). */
+function PresetAnswers({ draft }: { draft: TemplateDraft }) {
+  const preset = presetFields(draft);
+  if (preset.length === 0) return null;
+  return (
+    <p className={cn("text-sm text-gray-700", BREAK_ANYWHERE_CLASS)}>
+      HERD answered &quot;Yes, a secret&quot; for {preset.length === 1 ? "this field" : `these ${preset.length} fields`}, and you did not
+      change it:{" "}
+      {preset.map((field, index) => (
+        <span key={field.id}>
+          {index > 0 && ", "}
+          <StoredText>{field.label.trim() || field.key.trim()}</StoredText>
+        </span>
+      ))}
+      .
+    </p>
   );
 }
 

@@ -737,22 +737,19 @@ def test_a_template_is_proposed_corrected_and_created_with_its_devices(pw_page, 
     page.get_by_role("button", name="Propose the fields", exact=True).click()
     expect(_question(page, "Speed")).to_be_visible(timeout=WAIT_MS)
     expect(page.get_by_role("heading", name="The new template", exact=True)).to_be_focused()
-    # The model called the password a text. Nothing is answered, no driver picked.
-    for radio in page.get_by_role("radio").all():
-        expect(radio).not_to_be_checked()
+    # The model called the password a text. HERD sets a yes by the names, and nothing else.
+    for label in ("IP address", "Port", "Password", "SNMP community", "Speed"):
+        yes, no = (_question(page, label).get_by_label(a, exact=True) for a in ("Yes", "No"))
+        expect(yes).to_be_checked(checked=label in ("Password", "SNMP community"))
+        expect(no).not_to_be_checked()
     expect(page.get_by_label("Driver", exact=True)).to_have_value("")
     plan_it = page.get_by_role("button", name="Plan the template", exact=True)
     expect(plan_it).to_be_disabled()
     expect(page.get_by_text("Model is empty.", exact=True)).to_be_visible()
     page.get_by_label("Model", exact=True).fill("E2EModel")
     page.get_by_label("Driver", exact=True).select_option(lab["template"]["driver_id"])
-    for label, answer in (
-        ("IP address", "No"),
-        ("Port", "No"),
-        ("Password", "Yes"),
-        ("SNMP community", "Yes"),
-    ):
-        _question(page, label).get_by_label(answer, exact=True).check()
+    for label in ("IP address", "Port"):
+        _question(page, label).get_by_label("No", exact=True).check()
     expect(plan_it).to_be_disabled()
     _question(page, "Speed").get_by_label("No", exact=True).check()
     ip, port = (page.get_by_role("group", name=f"Field 1.{n}", exact=True) for n in (1, 2))

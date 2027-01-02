@@ -13,10 +13,11 @@ import type { DeviceTemplate } from "@/types/template.types";
 
 /**
  * The new device template a person gives on Create with AI (AI-PLAN-26 to AI-PLAN-29), apart from
- * how the form draws it. Nothing but the person answers whether a field holds a secret, types a
- * default, picks the driver, or says "exclusive": `formOfProposal` has no place to take one of
- * them from. `templateRequest` is the one way from the form to a request, and gives none while
- * anything is open.
+ * how the form draws it. The person answers whether a field holds a secret, types each default,
+ * picks the driver, and says "exclusive"; `formOfProposal` takes none of them from the model. It
+ * sets one answer beforehand, a "yes" where the kind or the name of a field points to a secret,
+ * and never a "no". `templateRequest` is the one way from the form to a request, and gives none
+ * while anything is open.
  */
 
 export type FieldKind = PlannedTemplateField["type"];
@@ -29,7 +30,7 @@ export const KIND_LABELS: Record<FieldKind, string> = {
   password: "Password",
 };
 
-/** Why the page points at the question of a field. It answers nothing. */
+/** What points to a secret: that the kind is a password, or the name of the field. */
 export type SecretHint = "kind" | "name";
 
 export interface FieldDraft {
@@ -43,8 +44,10 @@ export interface FieldDraft {
   choices: string;
   /** As typed. For a yes or no "true", "false", or "". */
   defaultText: string;
-  /** The person's answer; null until they gave one. */
+  /** The answer; null until there is one. */
   secret: boolean | null;
+  /** Whether `secret` is the "yes" the page set beforehand, which the person has not touched. */
+  isPreset: boolean;
   /** What of the field the assistant wrote and nobody has changed. */
   proposed: { key: string; label: string; type: FieldKind; hint: SecretHint | null } | null;
   /** What the service says of the choices the assistant wrote, by choice. */
@@ -102,6 +105,14 @@ const shownMarks = (marks: readonly DevicePlanMark[]) => marks.filter((mark) => 
 
 // --- From a proposal, and back from a plan -------------------------------------------------
 
+/**
+ * "Yes" beforehand where something points to a secret, and else no answer. The service judges the
+ * kind, the key, and the label and nothing else (AI-NEW-5), and refuses a model that answers the
+ * question itself (AI-NEW-3). A yes or no is not asked about.
+ */
+const preset = (type: FieldKind, hint: SecretHint | null): Pick<FieldDraft, "secret" | "isPreset"> =>
+  type !== "boolean" && hint !== null ? { secret: true, isPreset: true } : { secret: null, isPreset: false };
+
 function fieldOfProposal(field: ProposedTemplateField, id: number): FieldDraft {
   const choices = (field.options ?? []).map(({ value, marks }) => [oneLine(value), shownMarks(marks)] as const);
   const key = oneLine(field.key);
@@ -115,7 +126,7 @@ function fieldOfProposal(field: ProposedTemplateField, id: number): FieldDraft {
     required: field.required,
     choices: choices.map(([value]) => value).join("\n"),
     defaultText: "",
-    secret: null,
+    ...preset(field.type, hint),
     proposed: { key, label, type: field.type, hint },
     choiceMarks: new Map(choices),
   };
@@ -183,6 +194,7 @@ const newField = (id: number): FieldDraft => ({
   choices: "",
   defaultText: "",
   secret: null,
+  isPreset: false,
   proposed: null,
   choiceMarks: new Map(),
 });
@@ -218,22 +230,33 @@ export const withField = (draft: TemplateDraft, id: number, change: (field: Fiel
   sections: draft.sections.map((section) => ({ ...section, fields: section.fields.map((field) => (field.id === id ? change(field) : field)) })),
 });
 
-/** Another kind has another default, and only a choice has choices. A yes or no is not asked about. */
-export const withKind = (field: FieldDraft, type: FieldKind): FieldDraft => ({
-  ...field,
-  type,
-  defaultText: "",
-  choices: type === "dropdown" ? field.choices : "",
-  secret: type === "boolean" ? null : field.secret,
-});
+/**
+ * Another kind has another default, and only a choice has choices. A yes or no is not asked about,
+ * so one that becomes another kind is asked about for the first time, by the name it was proposed with.
+ */
+export const withKind = (field: FieldDraft, type: FieldKind): FieldDraft => {
+  const { proposed, key, label } = field;
+  const isNamed = proposed !== null && proposed.key === key && proposed.label === label;
+  return {
+    ...field,
+    type,
+    defaultText: "",
+    choices: type === "dropdown" ? field.choices : "",
+    ...(type === "boolean" || field.type === "boolean" ? preset(type, isNamed ? proposed.hint : null) : {}),
+  };
+};
 
 /** A typed default of a field that holds a secret can be the secret, so it is forgotten. */
 export const withAnswer = (field: FieldDraft, secret: boolean): FieldDraft =>
-  secret ? { ...field, secret, defaultText: "" } : { ...field, secret };
+  ({ ...field, secret, isPreset: false, ...(secret ? { defaultText: "" } : {}) });
 
 // --- What the form says ------------------------------------------------------------------------
 
-/** Whether the field has a default and choices at all. One that holds a secret has neither: every signed-in user can read a template. */
+/**
+ * Whether the field has a default and choices at all. One that holds a secret has neither, since
+ * every signed-in user can read a template: choices that were proposed for it are not sent, and
+ * are there again only when the person says "no".
+ */
 export const hasValueBoxes = (field: FieldDraft) => field.type !== "password" && field.secret !== true;
 
 export const choicesOf = (field: FieldDraft): string[] =>
@@ -256,8 +279,12 @@ export const marksOf = (draft: TemplateDraft, part: IdentityPart): readonly Devi
 export const isAssistants = ({ proposed, key, label, type }: FieldDraft) =>
   proposed !== null && proposed.key === key && proposed.label === label && proposed.type === type;
 
-/** What points at the question of a field, while what it is said of has not changed. */
-export const hintOf = (field: FieldDraft): SecretHint | null => (isAssistants(field) ? (field.proposed?.hint ?? null) : null);
+/** Why the page set the answer, or what speaks against the person's "no", while the field is as it was proposed. */
+export const hintOf = (field: FieldDraft): SecretHint | null =>
+  isAssistants(field) && (field.isPreset || field.secret !== true) ? (field.proposed?.hint ?? null) : null;
+
+/** The fields whose "yes" the page set and the person has not touched. */
+export const presetFields = (draft: TemplateDraft) => fieldsOf(draft).filter((field) => field.isPreset);
 
 const NUMBER = /^[+-]?(\d+\.?\d*|\.\d+)(e[+-]?\d+)?$/i;
 
@@ -334,8 +361,10 @@ function givenField(field: FieldDraft): GivenTemplateField {
 }
 
 /** The whole template as the form shows it, or null while anything is open. `hasDriver`: the picked one is still offered. */
-export function templateRequest(draft: TemplateDraft, hasDriver: boolean): PlanTemplateRequest | null {
-  if (whatIsOpen(draft, hasDriver).length > 0) return null;
+export const templateRequest = (draft: TemplateDraft, hasDriver: boolean): PlanTemplateRequest | null =>
+  whatIsOpen(draft, hasDriver).length > 0 ? null : given(draft);
+
+function given(draft: TemplateDraft): PlanTemplateRequest {
   return {
     name: draft.name.trim(),
     vendor: draft.vendor.trim(),
@@ -349,12 +378,11 @@ export function templateRequest(draft: TemplateDraft, hasDriver: boolean): PlanT
 }
 
 /**
- * Whether the form still holds what `template` was planned from, so that going back to it finds
- * the person's own answers there.
+ * Whether the form holds what `template` was planned from, answered or not, so that going back to
+ * it finds its own answers there.
  */
 export function isFormOf(draft: TemplateDraft, template: PlannedTemplate): boolean {
-  const given = templateRequest(draft, true);
-  if (given === null) return false;
+  const held = given(draft);
   const planned = {
     name: template.name,
     vendor: template.vendor,
@@ -369,8 +397,8 @@ export function isFormOf(draft: TemplateDraft, template: PlannedTemplate): boole
     })),
   };
   const asPlanned = {
-    ...given,
-    sections: given.sections.map(({ name, fields }) => ({
+    ...held,
+    sections: held.sections.map(({ name, fields }) => ({
       name,
       fields: fields.map((field) => [field.key, field.label, field.secret ? "password" : field.type, field.required, field.default, field.options]),
     })),
