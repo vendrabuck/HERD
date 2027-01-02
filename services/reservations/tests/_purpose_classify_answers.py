@@ -24,9 +24,10 @@ Most expected values come from the rule text in `docs/specs/reservations.md`, no
 `app/services/purpose_service.py`:
 
 - RES-PURPOSE-6: a feature-off answer (403 with the disabled marker, or 404), a
-  transient answer (429, 502, 503, 504, or a transport error other than a timeout), or
-  a 403 without the marker ends the tick and counts no attempt.
-- RES-PURPOSE-7: a timeout, any other non-200, or a 200 whose body is not a usable
+  transient answer (a 429 or a 5xx other than 500 with no `reason` of the row's own, or a
+  transport error other than a read timeout), or a 403 without the marker ends the tick and
+  counts no attempt.
+- RES-PURPOSE-7: a read timeout, any other non-200, or a 200 whose body is not a usable
   suggestion counts one attempt on that row and the tick continues.
 - RES-PURPOSE-8: a 200 whose body is a usable suggestion stores it verbatim.
 - RES-PURPOSE-13: Classify now answers 200 with the outcome word for every outcome

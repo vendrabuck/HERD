@@ -21,8 +21,7 @@ A reservation becomes eligible for the background classifier the moment
 `purpose_classify_requested_at` is non-null; `stamp_purpose_classify_requested`
 (called from every terminal-transition site) and
 `backfill_purpose_classification` (the admin endpoint) are the only two that set
-it from null, and both are idempotent. `settle_refused_requests` moves it forward,
-which sends a row to the back of the sweep's queue.
+it from null, and both are idempotent. `send_to_back_of_queue` moves it forward.
 
 `classify_purpose_one` (issue #646 phase 2; issue #706 amendment; moved here
 from app/tasks/expiration.py by issue #808) is the single-row classifier
@@ -118,10 +117,11 @@ def stamp_purpose_classify_requested(reservation: Reservation) -> None:
 # reason no reservation has a part in. The word beside the detail says which, never the
 # status. With no word (an orchestrator of before issue #2648, or a gateway in front of it)
 # or one this table does not hold, the refusal is "transient": a row is not charged for what
-# is not known to be its own, at the price that a row whose own answer it was stays first in
-# the queue until the orchestrator is upgraded. The orchestrator itself sends no 5xx but 500,
-# 502, and 503, so any other comes from something in between that did not get its answer. A
-# 500 is not here: it is the orchestrator's own error and can be this row's at every tick.
+# is not known to be its own, at the price that a row whose own answer it was is asked again,
+# behind the others, until the orchestrator is upgraded. The orchestrator itself sends no 5xx
+# but 500, 502, and 503, so any other comes from something in between that did not get its
+# answer. A 500 is not here: it is the orchestrator's own error and can be this row's at every
+# tick.
 _STATUSES_WITH_A_REASON = frozenset({429, *range(501, 600)})
 _OUTCOME_OF_REASON = {
     PurposeRefusal.ANSWER_UNUSABLE: "unusable",
@@ -167,8 +167,8 @@ def _dynamic_requests_classify_payload(
 
 # The outcomes that belong to the row: each counts an attempt of that row, and the sweep
 # goes on to the next one. Every other outcome but "ok", OWNER_QUOTA_SPENT, and
-# REQUEST_REFUSED says nothing about the row, so it ends the tick and counts no attempt. This
-# one set decides both.
+# REQUEST_REFUSED does not say that it is the row's, so it ends the tick and counts no attempt.
+# This one set decides both.
 PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset({"timeout", "failed", "unusable", "model_timeout"})
 
 # The outcome that belongs to the row's owner: refused before any model is asked, and over by
@@ -212,6 +212,26 @@ async def _bump_purpose_classify_attempts(reservation_id: uuid.UUID) -> None:
         await db.commit()
 
 
+async def send_to_back_of_queue(ids: list[uuid.UUID]) -> None:
+    """Put rows behind every waiting one, in their own transaction, with no attempt counted.
+    Nothing a user could see changes, so `updated_at` stays.
+
+    The sweep calls it for the row on which a tick ended before the provider had answered for
+    any row: an outage, or that row's own ending at every tick, and nothing in it says which.
+    Asked again behind the others, it costs them one tick and never the queue."""
+    async with AsyncSessionLocal() as db:
+        await db.execute(
+            update(Reservation)
+            .where(Reservation.id.in_(ids))
+            .values(
+                purpose_classify_requested_at=datetime.now(timezone.utc),
+                updated_at=Reservation.updated_at,
+            )
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+
+
 async def settle_refused_requests(
     ids: list[uuid.UUID], *, provider_answered: bool, tick_was_full: bool
 ) -> None:
@@ -223,19 +243,17 @@ async def settle_refused_requests(
     of them as a tick takes never stand before the others."""
     if not ids or not (provider_answered or tick_was_full):
         return
-    settled = (
-        {"purpose_classify_attempts": Reservation.purpose_classify_attempts + 1}
-        if provider_answered
-        else {"purpose_classify_requested_at": datetime.now(timezone.utc)}
-    )
-    async with AsyncSessionLocal() as db:
-        await db.execute(
-            update(Reservation)
-            .where(Reservation.id.in_(ids))
-            .values(settled)
-            .execution_options(synchronize_session=False)
-        )
-        await db.commit()
+    if provider_answered:
+        async with AsyncSessionLocal() as db:
+            await db.execute(
+                update(Reservation)
+                .where(Reservation.id.in_(ids))
+                .values(purpose_classify_attempts=Reservation.purpose_classify_attempts + 1)
+                .execution_options(synchronize_session=False)
+            )
+            await db.commit()
+    else:
+        await send_to_back_of_queue(ids)
     logger.warning(
         "Purpose classify reconcile: the provider refused the request for %s reservation(s); %s",
         len(ids),
@@ -647,6 +665,8 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
       untouched and no attempt is counted: a sustained transient condition
       would otherwise burn a row's whole attempt cap before it ever gets a
       real classification try, and a tick ended too early costs one interval.
+      It can also be this row's own at every tick, so the sweep may send the row
+      to the back of its queue (send_to_back_of_queue).
     - "failed": any other non-200 status, or a 200 whose body is not a usable
       suggestion (issue #1543, and #1577 for the depth): one that does not parse
       (not JSON, not UTF-8, or nested past the decoder's recursion limit), or that

@@ -29,6 +29,7 @@ from app.services.purpose_service import (
     PURPOSE_CLASSIFY_ROW_OUTCOMES,
     REQUEST_REFUSED,
     classify_purpose_one,
+    send_to_back_of_queue,
     settle_refused_requests,
     stamp_purpose_classify_requested,
 )
@@ -1290,10 +1291,12 @@ async def _run_purpose_classify_reconcile() -> None:
     owner over the quota has waiting, the others' are reached. REQUEST_REFUSED
     is the row's own only when the provider answered for another row of the
     tick, which is known at its end (settle_refused_requests). Any other outcome
-    but "ok" says that nothing could be asked: it ends the WHOLE tick without
-    touching any row, including ones later in the batch, since N more round
-    trips would only confirm it, and an outage must not burn the attempts of
-    the rows it meets. Every per-row failure is caught inside
+    but "ok" ends the WHOLE tick and counts no attempt, since an outage must not
+    burn the attempts of the rows it meets and N more round trips would only
+    confirm it. It can be that one row's own at every tick all the same (a model
+    endpoint that fails on its prompt), so unless the feature is off, a tick that
+    ends before the provider answered for any row sends the row it ended on to the
+    back of the queue (send_to_back_of_queue). Every per-row failure is caught inside
     app.services.purpose_service.classify_purpose_one, a 200 whose body is not a
     usable suggestion included (issues #1543 and #1577: one nested past the JSON
     decoder's recursion limit used to raise RecursionError out of it, which ended
@@ -1330,6 +1333,10 @@ async def _run_purpose_classify_reconcile() -> None:
                 outcome,
                 extra={"action": "purpose_classify_tick_end", "outcome": outcome},
             )
+            # Not when the provider answered before it: then the tick got somewhere, and the
+            # row is asked first in the next one, as a row that met a rate limit should be.
+            if outcome != "feature_off" and not provider_answered:
+                await send_to_back_of_queue([row.id])
             break
     await settle_refused_requests(
         refused,

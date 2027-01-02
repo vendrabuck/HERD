@@ -160,6 +160,14 @@ def _naive_utc(value: datetime) -> datetime:
     return value.astimezone(timezone.utc).replace(tzinfo=None)
 
 
+async def _assert_only_its_place_moved(rid: uuid.UUID, before: dict) -> None:
+    """The row went to the back of the sweep's queue, and no other column of it moved."""
+    after = await _snapshot(rid)
+    place = "purpose_classify_requested_at"
+    assert _naive_utc(after[place]) >= _naive_utc(NOW) > _naive_utc(before[place])
+    assert after | {place: before[place]} == before
+
+
 def _assert_answer_applied(
     answer: Answer, before: dict, after: dict, started: datetime, finished: datetime
 ) -> None:
@@ -418,7 +426,8 @@ async def test_reconcile_timeout_head_of_line_row_stops_blocking_after_cap():
 async def test_reconcile_transport_error_ends_tick_without_bump():
     """A connection error is transient (RES-PURPOSE-6): the single-row classifier
     returns "transient" without raising, and the sweep makes one call, ends the tick
-    there, and counts no attempt on either of the two eligible rows."""
+    there, and counts no attempt on either of the two eligible rows. The classifier
+    itself moves no column; the sweep moves the place of the row it asked for."""
     rid_first = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10))
     rid_second = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=5))
     before = {rid: await _snapshot(rid) for rid in (rid_first, rid_second)}
@@ -427,8 +436,9 @@ async def test_reconcile_transport_error_ends_tick_without_bump():
         await _run_purpose_classify_reconcile()
     call.assert_awaited_once()
     assert call.await_args.kwargs["json_body"]["reservation_id"] == str(rid_first)
-    for rid in (rid_first, rid_second):
-        assert await _snapshot(rid) == before[rid]
+    await _assert_only_its_place_moved(rid_first, before[rid_first])
+    before[rid_first] = await _snapshot(rid_first)
+    assert await _snapshot(rid_second) == before[rid_second]
 
     call = AsyncMock(side_effect=httpx.ConnectError("down"))
     with patch("app.services.purpose_service.call_service", call):
@@ -441,7 +451,7 @@ async def test_reconcile_transport_error_ends_tick_without_bump():
 @pytest.mark.asyncio
 async def test_a_port_nobody_listens_on_costs_no_row_an_attempt(monkeypatch, caplog):
     """The real call, not a stand-in for it: the connection is refused, the tick ends at the
-    first row, and no column of either row moves."""
+    first row, which goes to the back of the queue, and nothing else of either row moves."""
     rids = [
         await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10 - i))
         for i in range(2)
@@ -455,7 +465,8 @@ async def test_a_port_nobody_listens_on_costs_no_row_an_attempt(monkeypatch, cap
         await _run_purpose_classify_reconcile()
     [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
     assert (record.action, record.reservation_id) == ("purpose_classify_transient", str(rids[0]))
-    assert [await _snapshot(rid) for rid in rids] == before
+    await _assert_only_its_place_moved(rids[0], before[0])
+    assert await _snapshot(rids[1]) == before[1]
 
 
 @pytest.mark.asyncio
@@ -717,9 +728,9 @@ async def test_reconcile_ends_or_continues_the_tick_by_answer(answer):
     """RES-PURPOSE-6 and RES-PURPOSE-7 at the sweep: two eligible rows, the older one
     answered with the case's answer and the newer one, of another owner, with a
     suggestion. An answer
-    that ends the tick leaves one call made and both rows as they were; any other
-    answer is applied to the older row only, and the newer row is classified in the
-    same tick."""
+    that ends the tick leaves one call made and the newer row as it was, and moves the
+    older one to the back of the queue unless the feature is off; any other answer is
+    applied to the older row only, and the newer row is classified in the same tick."""
     first = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10))
     second = await _insert(
         purpose_classify_requested_at=NOW - timedelta(minutes=5), user_id=uuid.uuid4()
@@ -742,7 +753,10 @@ async def test_reconcile_ends_or_continues_the_tick_by_answer(answer):
 
     if answer.ends_tick:
         assert sent == [str(first)]
-        assert await _snapshot(first) == first_before
+        if answer.outcome == "feature_off":
+            assert await _snapshot(first) == first_before
+        else:
+            await _assert_only_its_place_moved(first, first_before)
         assert await _snapshot(second) == second_before
         return
     assert sent == [str(first), str(second)]
@@ -1054,8 +1068,8 @@ async def test_a_batch_of_refused_rows_gives_way_once_their_attempts_are_used(mo
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("reason", "status", "_outcome"), OF_NOBODY)
 async def test_an_hour_of_outage_costs_no_row_an_attempt(reason, status, _outcome):
-    """Sixty ticks, one a minute: each asks once and stops, and no column of any row moves.
-    The first tick after it classifies them all."""
+    """Sixty ticks, one a minute: each asks for the next row and stops, and nothing of any row
+    moves but its place in the queue. The first tick after it classifies them all."""
     rids = [
         await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=30 - i))
         for i in range(3)
@@ -1065,8 +1079,9 @@ async def test_an_hour_of_outage_costs_no_row_an_attempt(reason, status, _outcom
     with _orchestrator(dict.fromkeys(rids, (reason, status)), asked):
         for _ in range(60):
             await _run_purpose_classify_reconcile()
-    assert asked == [rids[0]] * 60
-    assert [await _snapshot(rid) for rid in rids] == before
+    assert asked == rids * 20
+    for rid, row in zip(rids, before, strict=True):
+        await _assert_only_its_place_moved(rid, row)
 
     asked.clear()
     with _orchestrator({}, asked):
@@ -1074,6 +1089,81 @@ async def test_an_hour_of_outage_costs_no_row_an_attempt(reason, status, _outcom
     assert asked == rids
     for rid in rids:
         assert (await _get(rid)).purpose_suggestion is not None
+
+
+ENDS_THE_TICK = [a for a in ANSWERS if a.outcome in ("transient", "forbidden")]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("answer", ENDS_THE_TICK, ids=lambda a: a.id)
+async def test_a_row_that_ends_every_tick_by_itself_stops_nobody(answer):
+    """A model endpoint can fail on one row's prompt at every tick, with the answer it gives in
+    an outage. The first tick ends on that row, the second classifies the five behind it, and
+    the row has no attempt counted."""
+    alone = await _insert(purpose_classify_requested_at=NOW - timedelta(hours=1))
+    behind = [
+        await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10 - i))
+        for i in range(5)
+    ]
+    asked: list[uuid.UUID] = []
+
+    async def _call(*args, **kwargs):
+        asked.append(uuid.UUID(kwargs["json_body"]["reservation_id"]))
+        return deliver(answer) if asked[-1] == alone else _suggestion_response()
+
+    with patch("app.services.purpose_service.call_service", AsyncMock(side_effect=_call)):
+        for _ in range(2):
+            await _run_purpose_classify_reconcile()
+    assert asked == [alone, *behind, alone]
+    for rid in behind:
+        assert (await _get(rid)).purpose_suggestion is not None
+    assert (await _get(alone)).purpose_classify_attempts == 0
+
+
+@pytest.mark.asyncio
+async def test_rows_that_each_end_a_tick_cost_the_others_one_tick_each():
+    """Three such rows in front, a refused request among them: the row behind is classified in
+    the tick after the third, and no attempt is counted for any."""
+    refusals = [("provider_error", 502), ("request_refused", 502), ("provider_unreachable", 503)]
+    refused = {
+        await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=60 - i)): refusal
+        for i, refusal in enumerate(refusals)
+    }
+    behind = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=1))
+    asked: list[uuid.UUID] = []
+    with _orchestrator(refused, asked):
+        for _ in range(2):
+            await _run_purpose_classify_reconcile()
+            assert behind not in asked
+            for rid in refused:
+                assert (await _get(rid)).purpose_classify_attempts == 0
+        await _run_purpose_classify_reconcile()
+    assert (await _get(behind)).purpose_suggestion is not None
+    first, second, third = refused
+    assert asked == [first, second, third, second, behind, first]
+
+
+@pytest.mark.asyncio
+async def test_a_row_that_meets_a_rate_limit_after_an_answer_keeps_its_place():
+    """A provider that takes one request a tick. Each tick gets one further, so the row it ended
+    on stays where it is, is asked first in the next tick, and no row is passed over."""
+    rids = [
+        await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=30 - i))
+        for i in range(4)
+    ]
+    for i, rid in enumerate(rids):
+        before = [await _snapshot(r) for r in rids[i + 1 :]]
+        taken: list[str] = []
+
+        async def _call(*args, _taken=taken, **kwargs):
+            _taken.append(kwargs["json_body"]["reservation_id"])
+            return _suggestion_response() if len(_taken) == 1 else _refused("provider_error", 502)
+
+        with patch("app.services.purpose_service.call_service", AsyncMock(side_effect=_call)):
+            await _run_purpose_classify_reconcile()
+        assert taken == [str(r) for r in rids[i : i + 2]]
+        assert (await _get(rid)).purpose_suggestion is not None
+        assert [await _snapshot(r) for r in rids[i + 1 :]] == before
 
 
 REFUSED_REQUEST = ("request_refused", 502)
@@ -1143,8 +1233,11 @@ async def test_a_provider_that_refuses_every_request_costs_no_row_an_attempt(mon
         assert len(asked) == 60 * min(size, 5)
         for i, rid in enumerate(rids):
             assert (await _get(rid)).purpose_classify_attempts == i % 3
-        if size == 20:
-            assert [await _snapshot(rid) for rid in rids] == before
+        for rid, row in zip(rids, before, strict=True):
+            if size == 20:
+                assert await _snapshot(rid) == row
+            else:
+                await _assert_only_its_place_moved(rid, row)
 
     monkeypatch.setattr(settings, "purpose_classify_batch_size", 20)
     asked = []

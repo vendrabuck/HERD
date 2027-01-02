@@ -135,7 +135,8 @@ class Settings(HerdBaseSettings):
     # spent daily quota counts none, and the tick goes on with other owners' rows. A
     # request the provider refused counts when it answered for another row of the tick. What
     # says nothing about the row (the provider's own error or rate limit, an outage, the
-    # feature off, a refused internal token) ends the tick and counts none. A row
+    # feature off, a refused internal token) ends the tick and counts none; it can
+    # be one row's own at every tick, so that row then goes behind the others. A row
     # at the cap is skipped until an admin backfill or a taxonomy/config
     # change makes it worth retrying by hand; there is no automatic reset. At
     # least 1 (issue #1736): a cap below 1 lets no row be tried, so no requested

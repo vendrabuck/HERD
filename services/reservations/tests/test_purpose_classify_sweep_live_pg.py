@@ -4,7 +4,8 @@ RES-PURPOSE-7).
 
 The sweep's own step runs over rows of several owners, each refused for another of the
 reasons ai-orchestrator can give, with an outage in the middle. Then an hour in which
-ai-orchestrator cannot be reached, which moves no column of any row. Then a second actor: the
+ai-orchestrator cannot be reached, which moves nothing of any row but its place in the queue.
+Then a row that ends every tick by itself, which stops nobody. Then a second actor: the
 sweep and Classify now whose refusals arrive at the same moment, `ROUNDS` times, and another
 writer of the row between the question and the count. SQLite serializes writers, so only
 Postgres shows an attempt that two readers of one count both wrote.
@@ -149,8 +150,11 @@ async def test_every_owners_row_is_reached_past_every_refused_one(sessions):
     assert await _row(sessions, late) == (0, SUGGESTION_BODY, None)
 
 
-async def _whole_rows(sessions, rids: list[uuid.UUID]) -> dict[str, str]:
-    query = text("SELECT t.id::text, t::text FROM reservations t WHERE t.id = ANY(:ids)")
+async def _rows_but_their_place(sessions, rids: list[uuid.UUID]) -> dict[str, dict]:
+    query = text(
+        "SELECT t.id::text, to_jsonb(t) - 'purpose_classify_requested_at' "
+        "FROM reservations t WHERE t.id = ANY(:ids)"
+    )
     async with sessions() as s:
         return dict((await s.execute(query, {"ids": rids})).all())
 
@@ -166,11 +170,12 @@ NOT_REACHED = [
 
 
 @pytest.mark.parametrize("down", NOT_REACHED, ids=lambda d: type(d).__name__)
-async def test_an_hour_without_the_orchestrator_moves_no_column_of_any_row(sessions, down):
-    """Sixty ticks over rows of several owners, at 0, 1, and 2 attempts: each asks once and
-    stops. The first tick after it classifies them all."""
+async def test_an_hour_without_the_orchestrator_costs_no_row_an_attempt(sessions, down):
+    """Sixty ticks over rows of several owners, at 0, 1, and 2 attempts: each asks for the next
+    row and stops, and nothing of a row moves but its place in the queue. The first tick after
+    it classifies them all."""
     rids = [await _insert(sessions, minutes=90 - n, attempts=n % 3) for n in range(9)]
-    before = await _whole_rows(sessions, rids)
+    before = await _rows_but_their_place(sessions, rids)
     asked: list[uuid.UUID] = []
 
     async def unreachable(rid):
@@ -182,8 +187,8 @@ async def test_an_hour_without_the_orchestrator_moves_no_column_of_any_row(sessi
     with _orchestrator(unreachable):
         for _ in range(60):
             await _run_purpose_classify_reconcile()
-    assert asked == [rids[0]] * 60
-    assert await _whole_rows(sessions, rids) == before
+    assert asked == [rids[n % len(rids)] for n in range(60)]
+    assert await _rows_but_their_place(sessions, rids) == before
 
     async def answer(rid):
         return httpx.Response(200, json=SUGGESTION_BODY)
@@ -192,6 +197,33 @@ async def test_an_hour_without_the_orchestrator_moves_no_column_of_any_row(sessi
         await _run_purpose_classify_reconcile()
     for n, rid in enumerate(rids):
         assert await _row(sessions, rid) == (n % 3, SUGGESTION_BODY, None)
+
+
+@pytest.mark.parametrize("down", NOT_REACHED, ids=lambda d: type(d).__name__)
+async def test_a_row_that_ends_every_tick_by_itself_stops_nobody(sessions, down):
+    """Two such rows before three others, in ten ticks: each costs the others one tick, is asked
+    again once they are done, and has no attempt counted."""
+    alone = [await _insert(sessions, minutes=90 - n) for n in range(2)]
+    behind = [await _insert(sessions, minutes=30 - n) for n in range(3)]
+    asked: list[uuid.UUID] = []
+
+    async def answer(rid):
+        asked.append(rid)
+        if rid not in alone:
+            return httpx.Response(200, json=SUGGESTION_BODY)
+        if isinstance(down, httpx.Response):
+            return down
+        raise down
+
+    with _orchestrator(answer):
+        for _ in range(10):
+            await _run_purpose_classify_reconcile()
+    assert asked[:6] == [*alone, *behind, alone[0]]
+    assert set(asked[6:]) == set(alone)
+    for rid in behind:
+        assert await _row(sessions, rid) == (0, SUGGESTION_BODY, None)
+    for rid in alone:
+        assert await _row(sessions, rid) == (0, None, None)
 
 
 async def test_two_refusals_at_the_same_moment_are_two_attempts(sessions):
