@@ -48,7 +48,7 @@ itself. The endpoint matrix is in [ROLES.md](../ROLES.md).
 | Hop | One recorded physical cable segment between two device ports | cabling | cabling's `fork_connections` |
 | L1 cross-connect assignment | One switch port pair this reservation asked a matrix switch to connect. `reservation_id` and `switch_device_id` are bare ids, no foreign key | execution | `l1_connection_assignments` (`L1ConnectionAssignment` in `services/execution/app/models/l1_connection_assignment.py`) |
 | L2 membership | One (switch, port) this reservation put into its fabric VLAN | execution | `l2_port_assignments` (`L2PortAssignment`) |
-| VLAN allocation | The VLAN number one reservation uses in one fabric, plus the switches the VLAN must be defined on, has been defined on, and was created on by HERD's own `create_vlan` (as opposed to found already present), and until when a released one's number is held for its deletes (`number_held_until`, WIRE-VLAN-14) | execution | `vlan_assignments` (`VlanAssignment`); `fabric_id` comes from cabling, bare id, and is the component key at creation time only (WIRE-VLAN-2) |
+| VLAN allocation | The VLAN number one reservation uses in one fabric, plus the switches the VLAN must be defined on, has been defined on, and was created on by HERD's own `create_vlan` (as opposed to found already present), until when a released one's number is held for its deletes (`number_held_until`, WIRE-VLAN-14), and what is known of each create it is still owed (`define_records`, WIRE-VLAN-15) | execution | `vlan_assignments` (`VlanAssignment`); `fabric_id` comes from cabling, bare id, and is the component key at creation time only (WIRE-VLAN-2) |
 | L3 route pin | The route list this reservation installed on one L3 switch | execution | `route_assignments` (`RouteAssignment`) |
 | Assignment row fields | `status` (ACTIVE, FAILED, RELEASED), `intended` (ACTIVE or RELEASED: the direction the last write attempted), `attempts`, `last_error`, `claimed_until`, `created_at`, `released_at`, `revision` (raised by every `UPDATE`, WIRE-CLAIM-12) | execution | the three ledger tables |
 | Wiring state | Per reservation: the last fork version applied, whether wiring is frozen, and when it was frozen (`frozen_at`, since #1501; NULL on a row frozen before the column existed) | execution | `reservation_wiring_state` (`ReservationWiringState`) |
@@ -2139,7 +2139,7 @@ WIRE-VLAN-4.
   Pinned by: `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_define_runs_before_first_add_per_switch`, `test_a_define_that_lost_to_a_release_is_undone_and_stops_the_allocation`, `test_a_define_undo_is_skipped_when_the_number_was_reallocated_in_reach`, `test_a_define_undo_is_skipped_where_another_allocation_s_row_has_a_port_in_the_number`, `test_a_define_undo_that_cannot_be_judged_is_skipped_and_logged`, `test_a_failed_define_undo_is_logged_and_the_failures_stand`, `test_joins_of_a_switch_whose_define_lost_are_parked_not_driven`, `test_record_allocation_defined_appends_once_in_order_while_active`, `test_record_allocation_defined_refuses_an_allocation_that_is_not_active`, `test_record_allocation_defined_appends_to_the_row_as_it_stands_not_a_stale_copy`, `test_record_allocation_defined_only_adds_to_the_created_switches`, `test_vlan_create_reported_created_reads_only_a_literal_true`, `test_a_redelivered_define_does_not_turn_already_present_into_created`, `test_a_define_that_lost_to_a_release_leaves_a_vlan_it_did_not_create`); `services/execution/tests/test_vlan_join_release_race_live_pg.py` (`test_a_define_whose_create_ran_across_a_release_is_undone`, `test_a_define_holding_its_append_makes_the_release_wait_and_delete_it`, `test_two_defines_of_one_allocation_keep_both_switches`, `test_two_defines_of_one_switch_keep_it_created_whichever_records_first`); `tests/integration/test_vlan_assignment.py` (`test_vlan_assigned_on_reservation_create_with_l2_switch`)
 - **WIRE-VLAN-9.** A failed `create_vlan` parks that switch's additions FAILED intended
   `ACTIVE` with reason `create_vlan failed: ...`, keeps the allocation, and is attempted
-  again on the next apply or retry. \
+  again on the next apply or retry, or, where no port waits, by the retry of WIRE-VLAN-15. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_apply_l2_memberships`, `_define_pending_for_allocations`) \
   Pinned by: `services/execution/tests/test_nats_consumer_vlan_definitions.py` (`test_create_failure_parks_membership_build_and_keeps_allocation`, `test_create_failure_retry_defines_then_joins`)
 - **WIRE-VLAN-10.** A reconcile with no membership change still refreshes the scope and
@@ -2259,8 +2259,8 @@ WIRE-VLAN-4.
   question is asked, so either the create waits or the delete does not run. A create that waits is a
   define failure with attempts 0 and the reason `create_vlan failed: the VLAN is being deleted from
   the switch; waiting for the delete`. Where the switch has a port to join, the next tick tries it
-  again (WIRE-VLAN-9); on a switch the allocation only passes through there is no row to retry, and
-  the next save creates the VLAN (WIRE-VLAN-10). \
+  again (WIRE-VLAN-9), and on a switch the allocation only passes through so does the retry of
+  WIRE-VLAN-15. \
   What ends the hold: the pass itself, in the write that trims the lists (`settle_deletes`), once
   its deletes are over, whether they succeeded, failed on a login or a call, were stopped by an
   inventory read, found the switch gone, or were skipped because the number is in use or cabling did
@@ -2279,8 +2279,57 @@ WIRE-VLAN-4.
   three for an undo. The picker
   reads the held allocations in its read of the `ACTIVE` ones, through a partial index. Execution
   migration 0039 adds the column, empty. \
-  Enforced in: `services/execution/app/services/vlan_service.py` (`release_allocation_if_orphaned`, `number_held`, `NumberHold`, `hold_released_number`, `keep_number_held`, `settle_deletes`, `_reachable_active`); `services/execution/app/services/wiring_step.py` (`start_vlan_create`, `create_refusal`, `start_vlan_delete`, `why_not_started`, `CREATE_WAITS_FOR_A_DELETE`, `DELETE_WITHOUT_A_HOLD`); `services/execution/app/services/nats_consumer.py` (`_delete_freed_vlan`, `_run_vlan_definition_op`, `_undo_unrecorded_definition`, `_undo_definition`); `services/execution/app/models/vlan_assignment.py` (`number_held_until`) \
-  Pinned by: `services/execution/tests/test_a_released_number_waits_for_its_delete.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_an_undo_that_is_given_up_ends_its_hold`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_a_release_with_no_vlan_to_delete_holds_nothing`, `test_a_pass_slower_than_its_hold_deletes_nothing_more`, `test_a_delete_is_driven_only_when_its_hold_outlasts_it`, `test_a_delete_that_is_not_sent_leaves_the_next_one_a_renewed_hold`, `test_each_delete_renews_the_hold`, `test_a_create_waits_for_the_delete_of_its_number`, `test_a_create_waits_for_each_of_two_released_allocations`, `test_a_create_that_waited_says_so_when_the_delete_is_over_by_then`, `test_a_join_whose_create_waits_is_driven_by_a_later_tick`, `test_a_save_gets_the_last_number_once_its_delete_is_over`, `test_a_pass_holds_one_number_at_a_time`, `test_a_hold_that_met_no_other_ends_with_its_pass`, `test_a_hold_two_passes_share_ends_with_its_time`, `test_a_hold_whose_time_is_over_is_not_shared`, `test_a_hold_is_later_than_another_pass_s_of_the_same_instant`, `test_an_undo_beside_the_deletes_of_the_release_shares_the_hold`, `test_an_undo_that_deletes_before_the_release_pass_reads_the_row_shares_the_hold`, `test_a_delete_is_started_only_under_an_unbroken_hold`, `test_a_delete_is_not_started_when_the_hold_ends_before_the_renewal`, `test_no_hold_is_taken_on_an_allocation_that_is_not_released`, `test_the_reservation_s_own_number_is_assigned_again_after_its_delete`, `test_one_function_assigns_a_number_and_it_asks_what_is_counted`, `test_one_function_starts_each_change_of_a_definition`, `test_one_function_marks_an_allocation_released`); `services/execution/tests/test_wiring_claim.py` (`test_a_delete_s_margin_is_one_call_and_is_left_after_any_login`); `services/execution/tests/test_a_released_number_waits_for_its_delete_live_pg.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_an_undo_s_hold_waits_for_an_assignment_under_way`, `test_a_release_agrees_with_the_switch_at_rest_whatever_runs_beside_it`, `test_the_picker_reads_the_held_rows_and_not_the_history`, `test_the_migration_adds_the_hold_to_rows_that_are_there`); `tests/integration/test_l2_reconcile.py` (`test_a_released_number_is_assigned_again_after_its_delete`)
+  Enforced in: `services/execution/app/services/vlan_service.py` (`release_allocation_if_orphaned`, `number_held`, `NumberHold`, `hold_released_number`, `keep_number_held`, `settle_deletes`, `_reachable_active`); `services/execution/app/services/wiring_step.py` (`start_vlan_create`, `_create_refusal`, `start_vlan_delete`, `CREATE_WAITS_FOR_A_DELETE`, `DELETE_WITHOUT_A_HOLD`); `services/execution/app/services/nats_consumer.py` (`_delete_freed_vlan`, `_run_vlan_definition_op`, `_undo_unrecorded_definition`, `_undo_definition`); `services/execution/app/models/vlan_assignment.py` (`number_held_until`) \
+  Pinned by: `services/execution/tests/test_a_released_number_waits_for_its_delete.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_an_undo_that_is_given_up_ends_its_hold`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_a_release_with_no_vlan_to_delete_holds_nothing`, `test_a_pass_slower_than_its_hold_deletes_nothing_more`, `test_a_delete_is_driven_only_when_its_hold_outlasts_it`, `test_a_delete_that_is_not_sent_leaves_the_next_one_a_renewed_hold`, `test_each_delete_renews_the_hold`, `test_a_create_waits_for_the_delete_of_its_number`, `test_a_create_waits_for_each_of_two_released_allocations`, `test_a_join_whose_create_waits_is_driven_by_a_later_tick`, `test_a_save_gets_the_last_number_once_its_delete_is_over`, `test_a_pass_holds_one_number_at_a_time`, `test_a_hold_that_met_no_other_ends_with_its_pass`, `test_a_hold_two_passes_share_ends_with_its_time`, `test_a_hold_whose_time_is_over_is_not_shared`, `test_a_hold_is_later_than_another_pass_s_of_the_same_instant`, `test_an_undo_beside_the_deletes_of_the_release_shares_the_hold`, `test_an_undo_that_deletes_before_the_release_pass_reads_the_row_shares_the_hold`, `test_a_delete_is_started_only_under_an_unbroken_hold`, `test_a_delete_is_not_started_when_the_hold_ends_before_the_renewal`, `test_no_hold_is_taken_on_an_allocation_that_is_not_released`, `test_the_reservation_s_own_number_is_assigned_again_after_its_delete`, `test_one_function_assigns_a_number_and_it_asks_what_is_counted`, `test_one_function_starts_each_change_of_a_definition`, `test_one_function_marks_an_allocation_released`); `services/execution/tests/test_wiring_claim.py` (`test_a_delete_s_margin_is_one_call_and_is_left_after_any_login`); `services/execution/tests/test_a_released_number_waits_for_its_delete_live_pg.py` (`test_the_number_is_counted_at_every_step_of_its_delete`, `test_a_delete_that_is_given_up_frees_the_number`, `test_a_pass_that_is_cut_off_frees_the_number_by_its_time`, `test_an_undo_s_hold_waits_for_an_assignment_under_way`, `test_a_release_agrees_with_the_switch_at_rest_whatever_runs_beside_it`, `test_the_picker_reads_the_held_rows_and_not_the_history`, `test_the_migration_adds_the_hold_to_rows_that_are_there`); `tests/integration/test_l2_reconcile.py` (`test_a_released_number_is_assigned_again_after_its_delete`)
+- **WIRE-VLAN-15.** While a reservation is live, every switch its allocation names has the VLAN,
+  or the create is owed, tried again without a save, and shown (#2664). \
+  What is owed has no record of its own that could be missing: it is every switch of an
+  `ACTIVE` allocation's `switch_device_ids` that `defined_switch_ids` does not hold
+  (`owed_switches`), while a port is joined on the allocation or is to be (a row that is `ACTIVE`, or
+  `FAILED` intended `ACTIVE`) and the reservation's wiring is not frozen (`owed_defines`). So a create that failed, one whose pass was
+  cut off, and one from before the upgrade are all owed. \
+  What is known of an owed create is in the allocation's `define_records`, by switch: its
+  attempts, its last reason, and the claim of the pass that asks the switch now. The claim is taken
+  in the start of every create, a save's, a retried join's, and a retry's, for one claim budget
+  (WIRE-CLAIM-3), so no two passes ask one switch for one VLAN at once. A create another pass holds is a
+  define failure with attempts 0 and the reason `create_vlan failed: another pass is creating the
+  VLAN on the switch; waiting for it`, so a port there is joined by the next tick (WIRE-VLAN-9). A
+  claim ends with the outcome, or with a pass that raised; a cancelled pass and a process that
+  ended leave it to its time. A failure is written only under the pass's own claim, or, for a create that was
+  not started, under no live one. A success is recorded whoever holds the claim, in the write that adds
+  the switch to `defined_switch_ids`, which drops the record. Each write is under the allocation's
+  row lock. \
+  Who tries again: the next save (WIRE-VLAN-8, WIRE-VLAN-10) and every retry of a join on the
+  allocation (WIRE-VLAN-9), as before; and, for a switch on which no such join waits (a `FAILED` row
+  intended `ACTIVE` on that allocation and switch without a pinned reason), the retry channels
+  themselves. Each retry tick reads what is owed before it drives anything, and takes at most
+  `WIRING_RETRY_BATCH_SIZE` creates, oldest allocation first, by the rules of a `FAILED` row:
+  attempts below `WIRING_RETRY_MAX_ATTEMPTS`, or a create that was started and never recorded, no
+  pinned reason, and no live claim. At the defaults a switch that never answers is asked by the
+  save and by the next three ticks, three calls each, and then no more until a manual retry or a
+  save. The manual retry takes those at the cap too, and reports one outcome for each:
+  `reconnected` when the VLAN is there, `released` when the allocation let go of the switch,
+  `in_progress` when another pass has it, `not_retryable` for a pinned reason, else
+  `still_failed`. \
+  A retry asks a switch only when the fork's current wires still cross it, and nothing when the
+  fork cannot be read (WIRE-RETRY-6, WIRE-RETRY-7). It holds the reservation's pass slot
+  (WIRE-LAG-4) without waiting for it: while a save runs, its creates are left to it, and a save
+  that arrives waits until the retry's calls are over. It starts nothing once the wiring is frozen, nor
+  when the record was written since it was read, so what a retried join made or failed to make is
+  not asked for twice in one tick. A create whose allocation is released meanwhile is undone, and
+  one of a number that is being deleted there waits (WIRE-VLAN-8, WIRE-VLAN-14). A failed upstream
+  read counts no attempt. What one reservation raises is logged by class name
+  (`wiring_retry_define_failed`) and stops no other. \
+  A switch that leaves the scope takes its record with it, so one that comes back starts with no
+  attempts. \
+  The reason holds no text of the driver or the switch, only that the login failed or the driver
+  reported a failure, with the class of what was raised or the sandbox's word on a timeout; the
+  execution run has the rest. \
+  The cost: one statement a tick while nothing is owed, and no driver call; one `UPDATE` more for
+  each create. Execution migration 0040 adds the column, which is NULL on the rows that are there
+  and reads as never asked. \
+  Enforced in: `services/execution/app/services/vlan_define.py` (`owed_switches`, `DefineRecord`, `DefineClaim`, `record_define_failed`, `claim_ended_if_raised`, `forget_left_defines`, `without_driver_text`); `services/execution/app/services/vlan_define_retry.py` (`owed_defines`, `due_defines`, `retry_due_defines`, `retry_owed_defines_of`, `drive_owed_defines`, `outcomes_of`); `services/execution/app/services/wiring_step.py` (`start_vlan_create`, `CREATE_IS_ANOTHER_PASS_S`, `CREATE_AFTER_THE_END`); `services/execution/app/services/vlan_service.py` (`record_allocation_defined`); `services/execution/app/services/nats_consumer.py` (`_define_pending_for_allocations`, `_refresh_allocation_scopes`); `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`, `reattempt_reservation`); `services/execution/app/models/vlan_assignment.py` (`define_records`) \
+  Pinned by: `services/execution/tests/test_an_owed_vlan_is_created_without_a_save.py` (`test_a_create_that_failed_on_a_switch_between_is_made_without_a_save`, `test_a_switch_that_never_answers_is_asked_up_to_the_cap_of_a_row`, `test_of_two_switches_between_only_the_one_that_failed_is_asked_again`, `test_a_switch_where_a_port_waits_is_left_to_the_port_s_row`, `test_one_tick_asks_a_switch_once_whoever_comes_to_it`, `test_a_create_that_was_never_asked_reads_as_in_progress_and_is_made`, `test_a_pinned_reason_is_left_to_a_save`, `test_a_save_that_arrives_makes_it_and_the_tick_asks_nothing`, `test_a_switch_a_save_took_off_the_path_gets_nothing_and_starts_anew_when_it_is_back`, `test_a_switch_the_fork_uses_no_more_is_not_asked_before_the_save_is_applied`, `test_while_a_save_runs_its_creates_are_left_to_it`, `test_an_upstream_that_does_not_answer_counts_no_attempt`, `test_a_healthy_lab_is_asked_nothing_over_a_hundred_ticks`, `test_nothing_is_created_for_a_reservation_that_ended`, `test_an_allocation_nothing_uses_is_owed_nothing`, `test_a_create_waits_for_the_delete_of_its_number_and_says_so`, `test_a_create_whose_allocation_is_released_meanwhile_is_undone`, `test_what_one_reservation_raises_keeps_no_other_from_its_turn`, `test_a_tick_takes_a_batch_and_leaves_the_allocation_s_other_switch`, `test_a_claimed_create_is_its_holder_s`, `test_a_claim_that_ran_out_is_work_again_at_the_cap_too`, `test_a_failure_is_written_only_while_the_create_is_owed`, `test_a_late_holder_writes_no_failure_over_another_pass`, `test_a_pass_that_raised_ends_its_claim_and_a_cancelled_one_keeps_it`, `test_a_claim_that_cannot_be_ended_hides_no_exception`, `test_what_is_known_of_a_switch_that_left_goes_unless_a_pass_holds_it`, `test_no_text_of_the_driver_or_switch_is_kept`); `services/execution/tests/test_an_owed_vlan_is_created_without_a_save_live_pg.py` (`test_a_create_that_failed_on_a_switch_between_is_made_without_a_save`, `test_two_passes_that_meet_on_a_create`, `test_a_tick_at_each_step_of_the_delete_of_its_vlan_waits_for_it`, `test_a_delete_that_comes_to_a_create_under_way_leaves_the_vlan`, `test_a_create_and_a_delete_of_one_vlan_never_meet_on_a_switch`, `test_a_tick_of_a_healthy_lab_sends_one_statement_more`, `test_what_is_owed_is_read_through_an_index_and_not_the_history`, `test_the_migration_adds_an_empty_record_to_rows_that_are_there`); `tests/integration/test_l2_reconcile.py` (`test_l2_vlan_refused_on_a_switch_between_is_created_without_a_save`)
 
 **Out of scope.** How cabling computes a fabric (`topology.md`).
 
@@ -2965,7 +3014,8 @@ interface in section 8.15.
 **Rules.**
 
 - **WIRE-RETRY-1.** A manual retry reads every FAILED row of the reservation in all three
-  ledgers and ignores the attempts cap. \
+  ledgers, and every VLAN the reservation is still owed on a switch (WIRE-VLAN-15), and ignores
+  the attempts cap. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`reattempt_reservation`) \
   Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_retry_flips_failed_build_to_active_on_success`, `test_retry_failed_reattempt_accumulates_attempts_and_updates_error`)
 - **WIRE-RETRY-2.** On a frozen reservation with no release-direction FAILED row in any
@@ -3147,7 +3197,9 @@ interface in section 8.15.
   (WIRE-RETRY-26), the two skip counts
   (WIRE-RETRY-19), the two excluded counts (WIRE-RETRY-20),
   `frozen_unsettled_reservations` (WIRE-RETRY-25), the two counts of what ended
-  reservations owed nothing for (WIRE-RETRY-33), and per-layer retried counts. \
+  reservations owed nothing for (WIRE-RETRY-33), per-layer retried counts, and, in none of
+  the totals, `defines_due` and `defines_made`, the owed creates it took and those whose VLAN is
+  there at its end (WIRE-VLAN-15). \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`) \
   Pinned by: `services/execution/tests/test_wiring_retry_service.py` (`test_tick_reports_released_stat_for_release_direction_rows`, `test_tick_reports_superseded_stat`); `services/execution/tests/test_wiring_retry_l2.py` (`test_tick_labels_layers_and_counts_per_layer`); `services/execution/tests/test_wiring_retry_l3.py` (`test_tick_labels_layers_and_counts_l3`)
 - **WIRE-RETRY-17.** The loop ticks every `WIRING_RETRY_INTERVAL_SECONDS` (at least 1); a
@@ -3171,8 +3223,8 @@ interface in section 8.15.
   (claimed rows included; a row with a pinned reason on a frozen reservation counts as
   not retryable). A count that cannot be read is logged, reports both as null, and does
   not fail the tick. The tick line is logged at INFO when `rows_due`, either excluded
-  count, `settled_owing_nothing`, or `ended_allocations` (WIRE-RETRY-33) is above zero,
-  and at DEBUG otherwise. \
+  count, `settled_owing_nothing`, `ended_allocations` (WIRE-RETRY-33), or `defines_due`
+  (WIRE-VLAN-15) is above zero, and at DEBUG otherwise. \
   Enforced in: `services/execution/app/services/wiring_retry_service.py` (`run_wiring_retry_tick`); `services/execution/app/services/wiring_due.py` (`count_tick_excluded`) \
   Pinned by: `services/execution/tests/test_wiring_due.py` (`test_count_tick_excluded_counts_failed_under_cap_rows_by_reason`, `test_tick_excluded_stats_sum_the_three_ledgers`, `test_tick_excluded_stats_leave_out_rows_at_and_above_the_cap`, `test_tick_log_level_follows_each_excluded_count`, `test_a_failed_exclusion_count_does_not_fail_the_tick`, `test_tick_log_stays_at_info_while_only_excluded_rows_exist`); `services/execution/tests/test_wiring_retry_due_predicate_live_pg.py` (`test_count_tick_excluded_counts_the_case_product`)
 
@@ -3694,7 +3746,8 @@ reservations' proxy.
   intended, attempts, `last_error`, and `retryable` (FAILED without a pinned reason), plus
   `last_applied_fork_version` and `frozen`. Each row also carries `in_progress`, true while it
   is `FAILED` under a live claim: a pass is asking the switch for the row's change, in the
-  direction of `intended`, or is about to, and its result is not recorded yet (WIRE-STEP-1). \
+  direction of `intended`, or is about to, and its result is not recorded yet (WIRE-STEP-1). A
+  switch that still lacks the VLAN has a row that is in no ledger (WIRE-STATUS-15). \
   Enforced in: `services/execution/app/routers/executions.py` (`internal_wiring_status`, `WiringConnectionStatus`) \
   Pinned by: `services/execution/tests/test_router_wiring_endpoints.py` (`test_wiring_status_shape_includes_state_and_retryable`, `test_wiring_status_layered_l2_and_l3_rows`); `services/execution/tests/test_l1_assignment_service.py` (`test_all_assignments_returns_every_status_oldest_first`); `services/execution/tests/test_wiring_status_switch_names.py` (`test_a_row_is_in_progress_while_its_change_is_being_driven`)
 - **WIRE-STATUS-2.** An L2 row reports its allocation's VLAN number, or null when the
@@ -3824,6 +3877,23 @@ reservations' proxy.
   a `RELEASED` row whose removal HERD drove, or that a migration settled, shows neither. \
   Enforced in: `services/execution/app/routers/executions.py` (`internal_wiring_status`, `_settle_fields`); `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`) \
   Pinned by: `services/execution/tests/test_admin_settles_a_wiring_row.py` (`test_the_status_answer_tells_a_settled_row_from_a_removed_one`, `test_a_failed_row_that_quotes_the_prefix_is_not_read_as_settled`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`a row settled by hand says so, with its text shown as text`, `a removed row that keeps a reason shows neither`); `tests/e2e/test_wiring_settled_by_hand_playwright.py` (`test_an_ended_reservation_names_the_admin_s_step_and_then_the_settled_row`)
+- **WIRE-STATUS-15.** A switch that an allocation of the reservation names and its VLAN is not on
+  has a row of its own in the status answer, after the membership rows, in layer `l2` with `port`
+  null and the allocation's id and number, unless a port of the reservation waits for the VLAN there
+  and its row says so (`owed_defines`, WIRE-VLAN-15). So while every port is `ACTIVE` and a switch
+  between them lacks the VLAN, the tab does not read as wholly connected. It is `FAILED`, intended
+  `ACTIVE`, with the attempts, the reason, and `retryable` of the owed create; it is `in_progress`
+  while a pass asks the switch and before the first one has, so an ordinary save shows no failure
+  for a switch it has not come to. Its id is the same in every answer, and its `settle_token` is
+  null: the row is not stored, and is gone once the VLAN is there, the switch has left the path, or
+  the reservation has ended. \
+  The tab shows the row in the L2 section as `VLAN <n> on this switch`; in progress with `Creating
+  the VLAN on the switch.`; and failed with its reason and the sentence that the switch is on the
+  path between the reservation's ports and that HERD tries again a few times by itself, or, with a
+  pinned reason, the re-save hint. It counts as failed and offers Retry as any row does
+  (WIRE-STATUS-4). \
+  Enforced in: `services/execution/app/routers/executions.py` (`_owed_define_row`, `internal_wiring_status`); `services/execution/app/services/vlan_define_retry.py` (`OwedDefine`, `owed_defines`); `frontend/src/components/reservations/ReservationWiringTab.tsx` (`ReservationWiringTab`) \
+  Pinned by: `services/execution/tests/test_an_owed_vlan_is_created_without_a_save.py` (`test_a_create_that_failed_on_a_switch_between_is_made_without_a_save`, `test_a_create_that_was_never_asked_reads_as_in_progress_and_is_made`, `test_a_switch_where_a_port_waits_is_left_to_the_port_s_row`, `test_a_claimed_create_is_its_holder_s`, `test_nothing_is_created_for_a_reservation_that_ended`); `frontend/src/test/components/ReservationWiringTab.test.tsx` (`is failed beside joined ports, says what that means, and is retried`, `reads as connecting while the VLAN is created, and not as failed`, `says to save again when a retry does not help`, `a port that failed keeps its own line and no such hint`); `tests/integration/test_l2_reconcile.py` (`test_l2_vlan_refused_on_a_switch_between_is_created_without_a_save`); `tests/e2e/test_wiring_owed_vlan_playwright.py` (`test_the_wiring_tab_names_a_switch_that_lacks_the_vlan`)
 
 **Out of scope.** Who may see the tab and the proxy's status gate (`reservations.md`,
 RES-FORK-4, RES-FORK-18, RES-FORK-19).
@@ -4191,11 +4261,12 @@ next pass finishes it.
   WIRE-RETRY-13), and so do a manual retry and a save. \
   The outcome is recorded on that row, by its id and under the claim (WIRE-CLAIM-8). \
   A VLAN's own create and delete have no row of theirs: the allocation says it. The start of a
-  create reads that the allocation is `ACTIVE` and has the switch in its definition scope, which
-  an earlier commit wrote, and the start of a delete lists the switch on the `RELEASED`
+  create finds the allocation `ACTIVE` with the switch in its definition scope, which an earlier
+  commit wrote, and puts the switch's record there under the pass's claim (WIRE-VLAN-15); the
+  start of a delete lists the switch on the `RELEASED`
   allocation among those where HERD created the VLAN (WIRE-VLAN-8, WIRE-VLAN-12). \
   The cost against a pass without it, for each change: nothing for a connect and for a join,
-  one statement and its commit for a disconnect and for a removal from a VLAN, and for each L3
+  one `UPDATE` for the create of a VLAN, one statement and its commit for a disconnect and for a removal from a VLAN, and for each L3
   switch three statements to provision it and two to deprovision it, with one commit. \
   A run a person starts, a health poll, a configuration apply, and a dynamic instance's recipe
   are no wiring pass and are outside this rule. \
@@ -4561,6 +4632,16 @@ wait, and writes the switches the allocation lists in the database. No load test
 applies: a pass makes one request to cabling more for each switch with a pending join, and one
 for each other switch the allocation lists when its stored fabric is not the current one. No
 browser test applies: the Wiring tab shows rows of a kind it already knows.
+
+An owed create (WIRE-VLAN-15, WIRE-STATUS-15) has the unit and functional suite
+`test_an_owed_vlan_is_created_without_a_save.py` and the live-Postgres suite
+`test_an_owed_vlan_is_created_without_a_save_live_pg.py`, on the stage of
+`_owed_define_stage.py`: a reservation whose ports are joined across switches on which it has none,
+through the service's own save, tick, manual retry, and status route. The live suite puts a tick
+beside every other pass, with the pass slot and with the claim alone between them, and beside the
+delete of the same VLAN. The mock driver's `mock_fail_actions` refuses the create on a stack
+(`tests/integration/test_l2_reconcile.py`), and one browser test reads the tab. There is no load
+test: a tick sends one statement more when nothing is owed, which both suites count.
 
 A released number that waits for its delete (WIRE-VLAN-14) has the unit and functional suite
 `test_a_released_number_waits_for_its_delete.py` and the live-Postgres suite
@@ -4947,6 +5028,13 @@ driver call or request is added, and no answer changes.
   join its number is counted as in use on its switch, whatever the allocation lists
   (WIRE-VLAN-2), until the row is settled. Recorded in issue
   #1003 and the module docstring of `vlan_service.py`.
+- An owed create is tried by the tick up to the attempts cap of a row (WIRE-VLAN-15), which a
+  switch that is down for some minutes uses up. The Wiring tab goes on showing it as failed, and a
+  manual retry or a save creates the VLAN. A pass that was killed while it asked a switch
+  for the VLAN leaves its claim, so for at most 5 minutes at the defaults the redelivered save leaves that switch and
+  the ports on it to the tick. A create that was under way when a save took its switch off the
+  path is not undone: the VLAN is recorded, stays, as on any switch that leaves the scope, and is
+  deleted when the allocation is released.
 - A released number is held for a delete by a time (WIRE-VLAN-14), on the clock of the host that
   runs the pass, as the row claims are: a second execution host whose clock is ahead by minutes reads
   the hold as over that much sooner. An execution replica on code from before migration 0039 neither

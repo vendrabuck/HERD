@@ -850,7 +850,7 @@ describe("ReservationWiringTab switch names", () => {
 
   // WIRE-STATUS-15: a switch on the path, on which no port of the reservation waits.
   describe("a switch that does not have the VLAN yet", () => {
-    const HINT = /on the path between the reservation's ports, and its VLAN is not there yet/;
+    const HINT = "on the path between the reservation's ports, and its VLAN is not there yet";
     const owed = (overrides: Partial<WiringConnectionStatus> = {}) =>
       l2Conn({
         id: "d-1",
@@ -875,7 +875,7 @@ describe("ReservationWiringTab switch names", () => {
       expect(screen.getByText("FAILED")).toBeInTheDocument();
       expect(screen.getByText("1 failed")).toBeInTheDocument();
       expect(screen.getByText("create_vlan failed: driver login failed")).toBeInTheDocument();
-      expect(screen.getByText(HINT)).toBeInTheDocument();
+      expect(screen.getByText(HINT, { exact: false })).toBeInTheDocument();
       fireEvent.click(screen.getByRole("button", { name: "Retry failed" }));
       expect(retryMutate).toHaveBeenCalledWith(RES_ID);
     });
@@ -885,19 +885,19 @@ describe("ReservationWiringTab switch names", () => {
       expect(screen.getByText("CONNECTING")).toBeInTheDocument();
       expect(screen.getByText("Creating the VLAN on the switch.")).toBeInTheDocument();
       expect(screen.queryByText(/failed/i)).not.toBeInTheDocument();
-      expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+      expect(screen.queryByText(HINT, { exact: false })).not.toBeInTheDocument();
     });
 
     it("says to save again when a retry does not help", () => {
       show(owed({ retryable: false, last_error: "recorded hop unresolvable" }));
       expect(screen.getByText(/Recovery is to re-save/)).toBeInTheDocument();
-      expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+      expect(screen.queryByText(HINT, { exact: false })).not.toBeInTheDocument();
     });
 
     it("a port that failed keeps its own line and no such hint", () => {
       show(owed({ port: "p3" }));
       expect(screen.getByText("port p3 VLAN 101")).toBeInTheDocument();
-      expect(screen.queryByText(HINT)).not.toBeInTheDocument();
+      expect(screen.queryByText(HINT, { exact: false })).not.toBeInTheDocument();
     });
   });
 });

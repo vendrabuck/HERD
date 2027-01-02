@@ -294,9 +294,9 @@ services:
     image: postgres:16.16-alpine@sha256:e7642ac3e515e24afb33f63eb6a21f3326e4c0ae6110129f5ef206ee48502c93
     # max_connections (issue #1352): the eleven database services pool at most
     # 11 x (DB_POOL_SIZE + DB_MAX_OVERFLOW) = 11 x (5 + 10) = 165 connections with
-    # the defaults, and 7 more are opened outside the pools (docs/OPERATIONS.md):
-    # execution 3, auth, inventory, and reservations 1 each, and the health check
-    # below 1. 165 + 7 = 172, so 200 leaves 28 for psql sessions, `make migrate`,
+    # the defaults, and 8 more are opened outside the pools (docs/OPERATIONS.md):
+    # execution 4, auth, inventory, and reservations 1 each, and the health check
+    # below 1. 165 + 8 = 173, so 200 leaves 27 for psql sessions, `make migrate`,
     # and the Postgres-live suites. Takes effect when the container is recreated.
     command: ["postgres", "-c", "max_connections=200"]
     environment:

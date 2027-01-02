@@ -956,10 +956,23 @@ wiring, so no driver call ran. The reason tells the two cases apart (issue #1002
   fork wiring. The execution log line `Wiring driver load failed for switch ...` carries
   the validation detail.
 
+### The Wiring tab shows `VLAN <number> on this switch` as `FAILED`
+
+The switch is between the ports of the reservation, which has none on it, and HERD could not
+create the reservation's VLAN there: the ports can all be `ACTIVE` and devices on either side of the
+switch still not reach each other. The reason says whether the login failed or the driver reported a
+failure; the `create_vlan` run of the reservation on that switch (`GET /api/execution/runs`) has
+what the driver said. The retry tick asks the switch again until the attempts reach
+`WIRING_RETRY_MAX_ATTEMPTS`, which at the defaults is about three minutes after the save. Once the
+switch answers, press **Retry failed**, or save the topology again. With a reason that starts with
+`recorded hop unresolvable`, fix what it names and save the topology again. The row goes away
+once the VLAN is on the switch.
+
 ### A wiring row's last error ends in `started; its result is not recorded yet`
 
 The text before it names the change: `connect`, `disconnect`, `join`, `removal from the VLAN`,
-`route change`, `route replacement` (one that removes routes too), or `route removal`. HERD
+`route change`, `route replacement` (one that removes routes too), `route removal`, or `creation of
+the VLAN`. HERD
 writes the row just before it asks the switch, so an ordinary save makes such rows too, for the
 seconds each call takes, and the Wiring tab reads `CONNECTING` or `DISCONNECTING` for them.
 
