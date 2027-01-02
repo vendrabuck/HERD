@@ -193,6 +193,56 @@ async def test_a_stored_template_of_the_name_is_never_drafted_on(world, way):
     assert "their_field" not in world.model.sent() and await _count() == 2
 
 
+async def test_the_name_and_the_topology_type_are_the_same_in_every_request(world):
+    """A cloud plan, and a name with a space at its end, which inventory keeps."""
+    name = f"{NAME} "
+    base = await world.template_plan(name=name)
+    plan = (await world.draft_on(base, topology_type="CLOUD")).json()
+    assert (plan["template_name"], plan["topology_type"]) == (name, "CLOUD")
+    assert (await world.confirm_all(plan)).json()["outcomes"] == {"created": 2}
+    _path, rehearsed = world.inventory.template_bodies[1]
+    [write] = world.inventory.writes
+    for items in (rehearsed["devices"], write.items):
+        assert [(i["template_name"], i["topology_type"]) for i in items] == [(name, "CLOUD")] * 2
+
+
+async def test_a_line_with_too_many_cells_is_not_rehearsed_on_a_planned_template(world):
+    base = await world.template_plan()
+    table = "name,ip\nleaf-01,10.0.0.1\nleaf-02,10.0.0.2,more\nleaf-03,10.0.0.3\n"
+    resp = await world.client.post("/admin/plans/table", **_on(base, table, separator="comma"))
+    assert resp.status_code == 201, resp.text
+    assert [bool(row["refused"]) for row in resp.json()["rows"]] == [False, True, False]
+    _path, rehearsed = world.inventory.template_bodies[-1]
+    assert [item["name"] for item in rehearsed["devices"]] == ["leaf-01", "leaf-03"]
+
+
+async def test_another_persons_confirmed_plan_is_no_basis(world):
+    """Every admin may read it, and only its own person drafts on it."""
+    plan = await world.plan_of_both()
+    assert (await world.confirm_all(plan)).status_code == 200
+    assert (await world.get(plan, OTHER_ADMIN)).status_code == 200
+    resp = await world.client.post(
+        f"/admin/plans/{plan['id']}/devices",
+        json={"topology_type": "PHYSICAL", "text": "x"},
+        headers=headers(person=OTHER_ADMIN),
+    )
+    assert _refusal(resp) == (404, "plan_not_found")
+
+
+async def test_a_table_the_model_would_map_is_refused_for_its_plan_before_the_quota(
+    world, monkeypatch
+):
+    plan = await world.plan_of_both()
+    assert (await world.confirm_all(plan)).status_code == 200
+
+    async def no_quota(*_):
+        raise AssertionError("the quota was read")
+
+    monkeypatch.setattr(flow.usage_repo, "enforce_quota", no_quota)
+    resp = await world.client.post("/admin/plans/table", **_on(plan, mapping=None))
+    assert _refusal(resp) == (409, "plan_not_open")
+
+
 async def test_a_template_planned_anew_has_no_devices_of_the_one_before(world):
     """The one way to change a template. Its devices are drafted again, on its own fields."""
     before = await world.plan_of_both()
