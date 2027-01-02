@@ -714,7 +714,7 @@ The durable consumers below feed off these source streams (`HERD_RESERVATIONS` f
 - `notifications` health consumer (`notifications-health-consumer`), DLQ `herd.health.dlq.notifications`
 - `integration` webhooks consumer (`integration-webhooks-consumer`), DLQ `herd.reservations.dlq.integration`
 - `integration` webhooks health consumer (`integration-webhooks-health-consumer`, issue #831), DLQ `herd.health.dlq.integration`
-- `reservations` activity consumer (`reservations-execution-activity`, issue #1944), DLQ `herd.execution.dlq.reservations`
+- `reservations` activity consumer (`reservations-execution-activity`, issue #1944), DLQ `herd.execution.dlq.reservations`; it also hears execution's signs of work on dynamic instances (issue #2584): while it does not run, no dynamic reservation is failed for silence until `PROVISION_QUEUE_LIMIT_SECONDS` plus `PROVISION_TIMEOUT_SECONDS` after its booking
 - `reservations` inventory activity consumer (`reservations-inventory-activity`, issue #1945), DLQ `herd.inventory.dlq.reservations`
 
 Messages that poisoned any consumer (bad JSON, JSON that is not an object, or exhausted `max_deliver=5`) land on the consumer's DLQ subject, as does an execution event whose failure no retry can change, on its first delivery (log action `nats_dlq_permanent`; for example a dynamic recipe whose template, hypervisor, or secret is missing, or whose package fails the load's checks), and a `device.activity` event the contract refuses, on its first delivery too. They are retained in `HERD_DLQ` within the stream's `max_age` (see JetStream durability below); on the dev/test path they are retained only until the next container recreate.
@@ -1224,7 +1224,7 @@ docker compose logs reservations --no-log-prefix --tail 1000 | \
   jq -R 'fromjson? | select(.level=="ERROR")'
 
 # The reservation actions named reservation_... (create, update, cancel, ...) in the last 500 lines;
-# a scheduled activation is named scheduled_..., a provision timeout provision_timeout_failed
+# a scheduled activation is named scheduled_..., a provision timeout provision_timeout_failed (its `reason` says what was last heard)
 docker compose logs reservations --no-log-prefix --tail 500 | \
   jq -R 'fromjson? | select((.action? // "") | startswith("reservation_"))'
 

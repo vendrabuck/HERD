@@ -452,9 +452,10 @@ one per area; all ten areas are written.
   name deterministically from the per-instance request id so a NATS redelivery
   converges on the same instance instead of duplicating it. Completion, cancellation,
   or failure tears the instance down from that ledger, mirroring the applied-state
-  discipline used for L2/L3 teardown. A configurable timeout (default 900s) fails a
-  reservation stuck in `PENDING_PROVISION` if the completion callback is ever lost, so
-  provisioning can never strand a booking. See
+  discipline used for L2/L3 teardown. The reservation's page counts the instances while
+  they are made. A reservation is failed, with the reason, once nothing has been heard of
+  its instances or of the work ahead of them for a configurable time (default 900s), so
+  provisioning can never strand a booking, and a long queue does not fail one. See
   [docs/design/0004-dynamic-resources.md](docs/design/0004-dynamic-resources.md) and
   [docs/DRIVERS.md](docs/DRIVERS.md). (Issue #32.)
 

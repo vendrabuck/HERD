@@ -1714,7 +1714,8 @@ reaches a stack that keeps its broker state and no consumer drifts from the othe
   Enforced in: `services/reservations/app/main.py` (`lifespan`) \
   Pinned by: `services/reservations/tests/test_main_task_lifecycle.py` (`test_lifespan_declares_herd_reservations_with_the_configured_max_age`, `test_lifespan_declares_no_stream_when_the_connect_fails`, `test_lifespan_names_a_failed_stream_ensure_apart_from_a_failed_connect`)
 - **OPS-NATS-18.** Execution owns `HERD_EXECUTION` (`herd.execution.*`, issue #1944),
-  which carries the `device.activity` event on `herd.execution.activity`, and declares it
+  which carries the `device.activity` event on `herd.execution.activity` and the
+  `provision.progress` event on `herd.execution.provision_progress` (DYN-SIGN-1), and declares it
   with `ensure_stream` and `NATS_STREAM_MAX_AGE_SECONDS`, as `HERD_HEALTH`, once its
   consumer has connected (also when the consumer's durable setup then failed); a failed
   declaration is logged with the exception class name only and the service keeps

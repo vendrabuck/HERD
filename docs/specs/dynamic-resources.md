@@ -173,7 +173,13 @@ template administration is in `inventory.md`.
 
 ## 6. Events
 
-This area publishes no event of its own. Dead-letter copies of a failed
+### Events published
+
+| Subject | Published by | Staged when | Consumers | Payload keys | Rules |
+|---|---|---|---|---|---|
+| `herd.execution.provision_progress` (stream `HERD_EXECUTION`) | execution | its consumer takes a `provision_requested` up, makes an instance, or is done with the request or puts it back; and every 15 seconds of unbroken work on any reservation event | reservations | `event` (`provision.progress`), `reservation_id`, `stage`, `made` (the three null for work on another kind of event), `occurred_at` | DYN-SIGN-1 to DYN-SIGN-4 |
+
+Dead-letter copies of a failed
 `provision_requested` go to `herd.reservations.dlq.execution`, which
 `provisioning-and-wiring.md` owns (WIRE-CONSUME-9, WIRE-CONSUME-11).
 
@@ -487,7 +493,8 @@ goes live.
 - **DYN-CREATE-25.** Only when every request returned a device id does execution post
   the success callback `{succeeded: true, device_ids, error: null}`, with up to three
   attempts and then a logged error; a callback that never lands is covered by the
-  timeout backstop (RES-SWEEP-6). Every provision-result callback is posted with the
+  timeout backstop (RES-SWEEP-6), counted from the sign that closes the event
+  (DYN-SIGN-2). Every provision-result callback is posted with the
   internal token and a 10 second timeout. \
   Enforced in: `services/execution/app/services/nats_consumer.py` (`_handle_provision_requested`, `_post_provision_result_best_effort`, `_post_provision_result`) \
   Pinned by: `services/execution/tests/test_nats_consumer_dynamic.py` (`test_provision_happy_path_records_runs_ledger_device_and_callback`, `test_callback_retries_then_succeeds`, `test_callback_persistent_failure_is_swallowed`, `test_post_provision_result_posts_body_and_raises_for_status`); `services/execution/tests/test_dynamic_instance_edges.py` (`test_a_success_callback_that_keeps_failing_is_tried_three_times_then_logged`, `test_the_provision_result_callback_carries_the_token_and_ten_seconds`)
@@ -1263,6 +1270,47 @@ row is committed. Issues #2004 and #2005 (option 1, the owner's decision of
 in place, and a template's sections changed while a row is live, neither of which this
 holds (section 13, Limits by decision).
 
+### 8.12 The consumer's signs of work
+
+**What it does.** A request for instances can wait behind other events, and making its own
+instances can take long. Execution says what it is doing, so that reservations can tell a
+long wait from a lost one (`reservations.md`, section 8.20).
+
+**Surfaces.** `services/execution/app/services/work_signs.py` (`WorkSigns`), around each message in
+`process_batch`; `stage_progress` in
+`services/execution/app/services/dynamic_instance_service.py`;
+`services/common/herd_common/provision_progress.py` (the contract).
+
+**Rules.**
+
+- **DYN-SIGN-1.** A sign is a `provision.progress` event, staged in execution's outbox and
+  never published directly. It names a reservation with its stage (`making`, `retrying`,
+  `finished`, `gave_up`, `stalled`) and how many of its instances are `ACTIVE`, or none of
+  the three. It carries no device, no error, and no driver text. \
+  Enforced in: `services/common/herd_common/provision_progress.py` (`ProvisionProgress`, `build_provision_progress`); `services/execution/app/services/dynamic_instance_service.py` (`stage_progress`) \
+  Pinned by: `services/common/tests/test_provision_progress.py` (`test_a_sign_of_a_reservation_is_read_as_it_was_built`, `test_a_sign_of_other_work_names_nothing`, `test_a_sign_with_half_a_reservation_cannot_be_built`, `test_the_subject_is_one_executions_stream_and_its_consumer_carry`)
+- **DYN-SIGN-2.** A `provision_requested` event gives a sign when it is taken up (`making`),
+  one in the transaction that makes each instance's row `ACTIVE`, and one when its message is
+  settled: `finished` when it was acked with every instance made, `retrying` when it was
+  nacked, `gave_up` when it was dead-lettered or abandoned (DYN-CREATE-26). A handler that is
+  cut off (a shutdown) closes nothing: the broker delivers the event again. \
+  Enforced in: `services/execution/app/services/work_signs.py` (`WorkSigns`, `give_up`); `services/execution/app/services/dynamic_instance_service.py` (`mark_active`); `services/execution/app/services/nats_consumer.py` (`process_batch`, `_handle_provision_requested`) \
+  Pinned by: `services/execution/tests/test_work_signs.py` (`test_a_request_says_when_it_is_taken_up_each_instance_and_its_end`, `test_a_redelivery_counts_the_instances_made_before`, `test_a_failed_create_is_put_back_until_the_last_delivery`, `test_a_request_that_ends_with_an_instance_not_made_says_so`, `test_the_row_and_its_sign_are_one_transaction`, `test_a_handler_that_raises_is_not_hidden_and_closes_nothing`)
+- **DYN-SIGN-3.** While the consumer works without a pause of 15 seconds, on one event or on
+  many, it gives a sign at least every 15 seconds (`SIGN_EVERY_SECONDS`), as long as the step
+  it is at is inside its own time limit: a driver call's timeout and the install of the
+  package's requirements (60 seconds), plus 120 seconds for what lies between two driver
+  calls. Past that it gives one `stalled` sign for a request for instances and none for
+  another event, logs `consumer_step_overran`, and stays silent until the step returns. So a
+  live process does not hide a create that hangs. \
+  Enforced in: `services/execution/app/services/work_signs.py` (`WorkSigns`, `allow`); `services/execution/app/services/nats_consumer.py` (`_run_sandbox`) \
+  Pinned by: `services/execution/tests/test_work_signs.py` (`test_work_that_goes_on_gives_a_sign_again_and_again`, `test_many_short_events_in_a_row_are_unbroken_work`, `test_a_pause_ends_the_unbroken_work`, `test_a_short_event_of_another_kind_gives_no_sign`, `test_a_step_that_overruns_is_said_once_until_it_returns`, `test_another_event_that_overruns_gives_no_sign`, `test_a_driver_call_may_take_its_own_timeout_and_the_install`, `test_a_sign_is_given_often_enough_for_a_timeout_of_a_minute`)
+- **DYN-SIGN-4.** A sign beside the work that cannot be staged within 10 seconds is logged as
+  `provision_progress_not_staged`, with the exception's class name only, and changes nothing
+  about the event's handling, its ack, or its dead letter. \
+  Enforced in: `services/execution/app/services/work_signs.py` (`WorkSigns`) \
+  Pinned by: `services/execution/tests/test_work_signs.py` (`test_a_sign_that_cannot_be_staged_changes_nothing_about_the_work`, `test_a_message_that_names_no_request_is_carried_all_the_same`, `test_a_driver_call_outside_the_consumer_gives_nothing`)
+
 ## 9. Errors
 
 None of its own over HTTP. The internal device routes' errors are in `inventory.md`
@@ -1321,7 +1369,8 @@ Browser refusals (toasts and inline alerts, no request sent):
 |---|---|---|
 | `RECIPE_TIMEOUT_SECONDS` (execution) | `300` | Wall-clock limit for each recipe call |
 | `DRIVER_RLIMIT_CPU_SECONDS` (execution) | `60` | CPU limit for the recipe process; waiting on the hypervisor does not count |
-| `PROVISION_TIMEOUT_SECONDS` (reservations) | `900` | Deadline after which a dynamic reservation stuck in `PENDING_PROVISION` fails (RES-SWEEP-6) |
+| `PROVISION_TIMEOUT_SECONDS` (reservations) | `900` | The longest silence about a reservation's instances before it fails (RES-SWEEP-6); not the longest time they may take |
+| `PROVISION_QUEUE_LIMIT_SECONDS` (reservations) | `86400` | The longest the consumer's work on other events keeps a reservation waiting (RES-PROGRESS-2) |
 | `NATS_NAK_BACKOFF_SECONDS` (execution) | `1,5,15,60,120` | Delay before each redelivery of a nacked event; the dev and test override pins `0,1,1,1,1` |
 | `NATS_ACK_WAIT_SECONDS` (execution) | `30` | In-flight window; the heartbeat keeps a long recipe call from being redelivered (WIRE-CONSUME-6) |
 | `SECRETS_SERVICE_URL` (execution) | `http://secrets:8000` | Where the hypervisor credential is read |

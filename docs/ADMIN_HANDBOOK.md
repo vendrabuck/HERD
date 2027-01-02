@@ -197,7 +197,7 @@ own gets 404.
 A FAILED reservation never became active and holds no devices; the row is kept for audit. What it held while it was being set up is released. If you need to investigate, there are three causes:
 
 - **The devices could not be reserved** when an immediate booking was made: the log of the reservations service has `action=reservation_provision_failed` with the reservation id. The usual cause is that inventory did not answer during the three attempts. Book again once inventory is healthy.
-- **A dynamic instance could not be created**, or execution reported no result within `PROVISION_TIMEOUT_SECONDS` (900 by default). Look at the execution runs of the reservation, and see [Hypervisors](#hypervisors).
+- **A dynamic instance could not be created**, or nothing was heard for `PROVISION_TIMEOUT_SECONDS` (900 by default) of execution's work on the instances or on what was ahead of them, or the reservation's end time came first. The reservation's page says which. Look at the execution runs of the reservation, and see [Hypervisors](#hypervisors).
 - **The window passed before the reservation could start**, for example because HERD was down. A scheduled reservation whose devices cannot be reserved at its start goes back to `PENDING` and is tried again until its end time.
 
 See [TROUBLESHOOTING.md](TROUBLESHOOTING.md#reservation-is-failed).

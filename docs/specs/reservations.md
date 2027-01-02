@@ -91,7 +91,7 @@ numbered rules in section 8; section 5 names the caller condition for each route
 | `PENDING` | `FAILED` | expiration sweep | `end_time <= now` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-3, RES-STATUS-4 |
 | `PENDING_PROVISION` | `ACTIVE` | `POST /internal/{id}/provision-result` | succeeded | `reservation.created` | RES-DYN-6, RES-DYN-7 |
 | `PENDING_PROVISION` | `FAILED` | `POST /internal/{id}/provision-result` | failed | `reservation.failed`; `ended_at` is the callback's clock | RES-DYN-6, RES-DYN-8, RES-STATUS-4 |
-| `PENDING_PROVISION` | `FAILED` | expiration sweep (dynamic timeout backstop) | dynamic requests; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-6, RES-SWEEP-8, RES-STATUS-4 |
+| `PENDING_PROVISION` | `FAILED` | expiration sweep (dynamic timeout backstop) | dynamic requests; nothing heard of its instances for `PROVISION_TIMEOUT_SECONDS`, or `end_time <= now` | `reservation.failed`; `ended_at` is the cycle's `now` | RES-SWEEP-6, RES-SWEEP-8, RES-PROGRESS-5, RES-STATUS-4 |
 | `PENDING_PROVISION` | `PENDING` | expiration sweep (restart backstop) | no dynamic request; `provision_started_at` (else `updated_at`) older than `PROVISION_TIMEOUT_SECONDS` | nothing (the row's exclusive devices are released, holder-aware) | RES-SWEEP-7, RES-SWEEP-8 |
 | `ACTIVE` | `COMPLETED` | expiration sweep (auto-complete) | `end_time <= now` | `reservation.completed`; `ended_at` is the cycle's `now` | RES-SWEEP-4, RES-STATUS-4 |
 | `ACTIVE` | `COMPLETED` | `PUT /{id}/release` | owner or admin | `reservation.completed`; `ended_at` is the request's clock | RES-RELEASE-3, RES-RELEASE-4, RES-STATUS-4 |
@@ -233,20 +233,27 @@ as confirmed under its lock (RES-PATCH-15).
   concurrent release or cancel already ended is skipped. \
   Enforced in: `services/reservations/app/tasks/expiration.py` (`_complete_expired_rows`) \
   Pinned by: `services/reservations/tests/test_expiration.py` (`test_expiration_completes_expired_active`, `test_expiration_stages_one_completed_event_per_reservation`); `services/reservations/tests/test_expiration_status_cas.py` (`test_auto_complete_loses_to_a_concurrent_release_is_a_noop`)
-- **RES-SWEEP-6.** A `PENDING_PROVISION` row with dynamic requests that entered
-  `PENDING_PROVISION` more than `PROVISION_TIMEOUT_SECONDS` (default 900) ago is moved
-  to `FAILED` by compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4),
-  with `reservation.failed` and the purpose marker, then
-  its devices are released and its fork archived. Both provisioning backstops (this one
-  and RES-SWEEP-7) measure the timeout from `provision_started_at`, which every
+- **RES-SWEEP-6.** A `PENDING_PROVISION` row with dynamic requests is moved to `FAILED` by
+  compare-and-swap, with the cycle's `now` as `ended_at` (RES-STATUS-4), with
+  `reservation.failed`, the purpose marker and the reason (RES-PROGRESS-5), then
+  its devices are released and its fork archived, once its wait is over. It is over when:
+  the row's `end_time` has passed; or nothing was heard of it for
+  `PROVISION_TIMEOUT_SECONDS` (default 900) in which this service could hear
+  (RES-PROGRESS-4); or nothing was heard for that long and it began to wait more than
+  `PROVISION_QUEUE_LIMIT_SECONDS` (default 86400) before that, whether this service could
+  hear or not. So the timeout measures silence, not the time since the booking (issue
+  #2584): a row is measured from the last sign recorded on it (RES-PROGRESS-1,
+  RES-PROGRESS-2) and, until the first one, from `provision_started_at`, which every
   transition into `PENDING_PROVISION` writes in the same statement (the create path's
   insert, the sweep's claim), so a later write to the row, for example a
-  purpose-category PATCH, does not restart it. A row with no stamp (it predates
-  migration 0017) is measured from `updated_at`. \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`); `services/reservations/app/services/reservation_service.py` (`create_reservation`); `services/reservations/app/models/reservation.py` (`provision_started_at`) \
-  Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_timeout_backstop_fails_stuck_dynamic_reservation`, `test_timeout_backstop_leaves_fresh_dynamic_reservation`); `services/reservations/tests/test_fork_archive_reconcile.py` (`test_timeout_backstop_failed_archives_fork`); `services/reservations/tests/test_provision_clock.py` (`test_purpose_category_patch_does_not_move_the_backstop_deadline`, `test_backstop_reads_provision_started_at_not_updated_at`, `test_backstop_falls_back_to_updated_at_when_unstamped`, `test_create_stamps_provision_started_at_when_it_enters_pending_provision`, `test_create_leaves_provision_started_at_null_for_pending_and_active`, `test_sweep_claim_stamps_provision_started_at`, `test_every_entry_into_pending_provision_stamps_provision_started_at`, `test_cas_into_pending_provision_is_only_the_self_transition_guard`)
-- **RES-SWEEP-7.** A physical-only `PENDING_PROVISION` row stranded past the same
-  deadline (measured the same way) is moved back to `PENDING` by compare-and-swap, so a later tick re-activates
+  purpose-category PATCH, does not restart it. A sign from before that moment does not
+  count. A row with no stamp (it predates migration 0017) is measured from `updated_at`.
+  The compare-and-swap judges all of this again (RES-PROGRESS-3). \
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_fail_timed_out_provisions`, `_run_expiration_cycle`); `services/reservations/app/services/provision_progress.py` (`overdue`, `last_heard`, `waiting_since`); `services/reservations/app/services/reservation_service.py` (`create_reservation`); `services/reservations/app/models/reservation.py` (`provision_started_at`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_the_sweep_judges_the_silence`, `test_a_wait_ends_with_the_reservations_own_time`, `test_a_sign_from_before_the_row_began_to_wait_is_not_its_silence`); `tests/integration/test_provision_progress.py` (`test_a_booking_that_takes_longer_than_the_timeout_finishes`, `test_bookings_that_wait_behind_others_longer_than_the_timeout_finish`, `test_execution_stopped_partway_ends_the_reservations_and_their_instances`); `services/reservations/tests/test_dynamic_requests.py` (`test_timeout_backstop_fails_stuck_dynamic_reservation`, `test_timeout_backstop_leaves_fresh_dynamic_reservation`); `services/reservations/tests/test_fork_archive_reconcile.py` (`test_timeout_backstop_failed_archives_fork`); `services/reservations/tests/test_provision_clock.py` (`test_purpose_category_patch_does_not_move_the_backstop_deadline`, `test_backstop_reads_provision_started_at_not_updated_at`, `test_backstop_falls_back_to_updated_at_when_unstamped`, `test_create_stamps_provision_started_at_when_it_enters_pending_provision`, `test_create_leaves_provision_started_at_null_for_pending_and_active`, `test_sweep_claim_stamps_provision_started_at`, `test_every_entry_into_pending_provision_stamps_provision_started_at`, `test_cas_into_pending_provision_is_only_the_self_transition_guard`)
+- **RES-SWEEP-7.** A physical-only `PENDING_PROVISION` row that entered that status more than
+  `PROVISION_TIMEOUT_SECONDS` ago (`provision_started_at`, else `updated_at`; no sign of
+  work changes it) is moved back to `PENDING` by compare-and-swap, so a later tick re-activates
   it; nothing is torn down. Physical-only is judged by the row's own dynamic requests:
   another reservation's request does not hide it. The compare-and-swap stores the release of
   the row's devices as owed (RES-HOLD-1: a `PENDING`
@@ -254,11 +261,12 @@ as confirmed under its lock (RES-PATCH-15).
   status), and the writer that won it tries the release after the commit and before the
   tick's claimed rows activate; a device
   a live row holds stays `RESERVED`. A later claim re-flips the devices. \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`); `services/reservations/app/services/reservation_service.py` (`_release_exclusive_devices_best_effort`, `release_owed_devices`) \
-  Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_restart_backstop_reverts_stranded_physical_reservation`, `test_restart_backstop_reclaims_and_reactivates_across_cycles`, `test_restart_backstop_skips_row_activated_concurrently`); `services/reservations/tests/test_restart_backstop_release.py` (`test_restart_backstop_revert_releases_the_rows_devices`, `test_restart_backstop_revert_then_elapsed_window_releases_exactly_once`, `test_restart_backstop_revert_then_cancel_leaves_nothing_reserved`, `test_restart_backstop_release_skips_a_device_another_live_row_holds`, `test_restart_backstop_lost_cas_releases_nothing`, `test_restart_backstop_judges_each_row_by_its_own_dynamic_requests`, `test_restart_backstop_leaves_a_dynamic_row_that_appears_after_the_dynamic_select`)
-- **RES-SWEEP-8.** `PROVISION_TIMEOUT_SECONDS=0` disables both provisioning backstops. \
-  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`) \
-  Pinned by: `services/reservations/tests/test_dynamic_requests.py` (`test_timeout_backstop_disabled_when_zero`, `test_restart_backstop_disabled_when_timeout_zero`)
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_revert_stranded_rows`, `_run_expiration_cycle`); `services/reservations/app/services/reservation_service.py` (`_release_exclusive_devices_best_effort`, `release_owed_devices`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_a_physical_row_is_measured_from_its_claim_whatever_is_heard`); `services/reservations/tests/test_dynamic_requests.py` (`test_restart_backstop_reverts_stranded_physical_reservation`, `test_restart_backstop_reclaims_and_reactivates_across_cycles`, `test_restart_backstop_skips_row_activated_concurrently`); `services/reservations/tests/test_restart_backstop_release.py` (`test_restart_backstop_revert_releases_the_rows_devices`, `test_restart_backstop_revert_then_elapsed_window_releases_exactly_once`, `test_restart_backstop_revert_then_cancel_leaves_nothing_reserved`, `test_restart_backstop_release_skips_a_device_another_live_row_holds`, `test_restart_backstop_lost_cas_releases_nothing`, `test_restart_backstop_judges_each_row_by_its_own_dynamic_requests`, `test_restart_backstop_leaves_a_dynamic_row_that_appears_after_the_dynamic_select`)
+- **RES-SWEEP-8.** `PROVISION_TIMEOUT_SECONDS=0` disables both provisioning backstops; a row
+  with dynamic requests whose `end_time` has passed is failed all the same (RES-SWEEP-6). \
+  Enforced in: `services/reservations/app/tasks/expiration.py` (`_run_expiration_cycle`); `services/reservations/app/services/provision_progress.py` (`overdue`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_a_wait_ends_with_the_reservations_own_time`); `services/reservations/tests/test_dynamic_requests.py` (`test_timeout_backstop_disabled_when_zero`, `test_restart_backstop_disabled_when_timeout_zero`)
 - **RES-CANCEL-3.** Cancel on `COMPLETED`, `CANCELLED`, or `FAILED` answers 204 and
   changes nothing: no event, no inventory write. \
   Enforced in: `services/reservations/app/services/reservation_service.py` (`cancel_reservation`) \
@@ -1002,7 +1010,8 @@ reservation fails.
 **Surfaces.** User interface `frontend/src/components/reservations/CreateReservationModal.tsx`
 (Dynamic instances block); route `POST /` with `dynamic_requests`; internal route
 `POST /internal/{id}/provision-result`; event `herd.reservations.provision_requested`.
-The transitions are RES-DYN-4 to RES-DYN-9 and RES-SWEEP-6 (section 4).
+The transitions are RES-DYN-4 to RES-DYN-9 and RES-SWEEP-6 (section 4); the wait for the
+instances is section 8.20.
 
 **Rules.**
 
@@ -1397,7 +1406,7 @@ anything a crash or an outage left half-done. No error from the sweep reaches a 
 `purpose_classify_loop` every `PURPOSE_CLASSIFY_INTERVAL_SECONDS` (default 60), both in
 `services/reservations/app/tasks/expiration.py`, started by
 `services/reservations/app/main.py`. The transitions the sweep makes are RES-SWEEP-1 to
-RES-SWEEP-4 and RES-SWEEP-6 to RES-SWEEP-8 (section 4); the fork reconcile and
+RES-SWEEP-4 and RES-SWEEP-6 to RES-SWEEP-8 (section 4; what the provisioning timeout hears is section 8.20); the fork reconcile and
 pending-prune rules are in section 8.12, the purpose reconciler rules in section 8.11.
 
 One expiration tick runs, in order: the held devices shown `AVAILABLE` and everything still owed (RES-HOLD-13, RES-HOLD-15), the expiration cycle (claim due `PENDING` rows, fail
@@ -2680,7 +2689,7 @@ fork reconcile and pending-prune reconcile on the expiration loop.
     that has no fork validation either (RES-PATCH-8), `Cabling validation returned 404` when
     the reservation has a topology. \
   Enforced in: `services/reservations/app/models/reservation.py` (`Reservation`); `services/reservations/app/services/fork_device_set.py` (`for_device_set`, `device_set_to_send`, `told_number`, `DeviceSet`, `DeviceSetKeptChanging`, `DEVICE_SET_TRIES`); `services/reservations/app/routers/reservations.py` (`_forward_fork_save`); `services/reservations/app/services/reservation_service.py` (`_create_reservation_fork`, `_lazy_create_reservation_fork`, `_send_fork_create`, `_prune_removed_devices_from_fork`); `services/common/herd_common/fork_device_set.py` (`FORK_DEVICE_SET_CHANGED_ERROR`); `services/reservations/migrations/versions/0027_device_set_number.py` (`upgrade`) \
-  Pinned by: `services/reservations/tests/test_fork_device_set.py` (`test_a_change_of_the_set_raises_its_number`, `test_devices_that_join_raise_the_number_once`, `test_only_the_two_writers_of_the_set_write_a_membership`, `test_the_set_is_read_with_its_number_and_status`, `test_a_number_goes_past_one_cabling_was_told_and_it_lacks`, `test_there_is_no_set_to_send_for_no_reservation`, `test_a_request_reads_through_its_own_session_and_ends_its_transaction`, `test_only_a_refusal_of_the_number_names_one`, `test_a_refused_call_is_sent_again_for_the_set_there_is_now`, `test_a_call_refused_each_time_is_given_up_and_no_answer_is_made_of_it`, `test_any_other_answer_ends_it`, `test_a_save_carries_the_set_and_its_number_and_is_sent_again_when_refused`, `test_a_save_outrun_each_time_answers_503_and_that_nothing_was_stored`, `test_a_save_is_not_sent_again_for_a_reservation_that_ended_meanwhile`, `test_every_try_of_a_save_falls_under_its_one_time_limit`, `test_a_create_refused_for_its_number_is_never_final`, `test_each_try_of_a_create_reads_the_set_anew`); `services/reservations/tests/test_fork_device_set_live_pg.py` (`test_a_save_under_way_during_an_edit_is_judged_by_the_devices_after_it`, `test_a_save_under_way_during_an_edit_is_stored_when_the_devices_after_it_allow_it`, `test_a_create_under_way_during_an_edit_is_sent_again_for_the_devices_after_it`, `test_a_save_that_draws_a_device_an_edit_added_meanwhile_is_judged_by_the_devices_after_it`, `test_a_create_whose_topology_draws_a_device_an_edit_added_meanwhile_makes_the_fork`); `services/reservations/tests/test_device_set_number_migration.py` (`test_every_row_there_is_and_every_row_of_the_release_before_reads_0`, `test_downgrade_drops_the_column_and_an_upgrade_after_it_starts_at_0`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_reservations_chain_is_linear_and_ends_with_0025_to_0030`)
+  Pinned by: `services/reservations/tests/test_fork_device_set.py` (`test_a_change_of_the_set_raises_its_number`, `test_devices_that_join_raise_the_number_once`, `test_only_the_two_writers_of_the_set_write_a_membership`, `test_the_set_is_read_with_its_number_and_status`, `test_a_number_goes_past_one_cabling_was_told_and_it_lacks`, `test_there_is_no_set_to_send_for_no_reservation`, `test_a_request_reads_through_its_own_session_and_ends_its_transaction`, `test_only_a_refusal_of_the_number_names_one`, `test_a_refused_call_is_sent_again_for_the_set_there_is_now`, `test_a_call_refused_each_time_is_given_up_and_no_answer_is_made_of_it`, `test_any_other_answer_ends_it`, `test_a_save_carries_the_set_and_its_number_and_is_sent_again_when_refused`, `test_a_save_outrun_each_time_answers_503_and_that_nothing_was_stored`, `test_a_save_is_not_sent_again_for_a_reservation_that_ended_meanwhile`, `test_every_try_of_a_save_falls_under_its_one_time_limit`, `test_a_create_refused_for_its_number_is_never_final`, `test_each_try_of_a_create_reads_the_set_anew`); `services/reservations/tests/test_fork_device_set_live_pg.py` (`test_a_save_under_way_during_an_edit_is_judged_by_the_devices_after_it`, `test_a_save_under_way_during_an_edit_is_stored_when_the_devices_after_it_allow_it`, `test_a_create_under_way_during_an_edit_is_sent_again_for_the_devices_after_it`, `test_a_save_that_draws_a_device_an_edit_added_meanwhile_is_judged_by_the_devices_after_it`, `test_a_create_whose_topology_draws_a_device_an_edit_added_meanwhile_makes_the_fork`); `services/reservations/tests/test_device_set_number_migration.py` (`test_every_row_there_is_and_every_row_of_the_release_before_reads_0`, `test_downgrade_drops_the_column_and_an_upgrade_after_it_starts_at_0`); `services/reservations/tests/test_reservation_device_name_migration.py` (`test_reservations_chain_is_linear_and_ends_with_0025_to_0031`)
 - **RES-FORK-29.** Cabling is told which devices of a live reservation are instances, and draws
   them in its fork (TOPO-INST-1), whichever step makes the fork and also when it exists (issue
   #2652).
@@ -3509,13 +3518,14 @@ RES-ACTIVITY-12). The utilization report's activity section is `operations-and-o
   handler: `reservations-execution-activity` on `HERD_EXECUTION`, filter
   `herd.execution.*`, dead-letter subject `herd.execution.dlq.reservations`, and
   `reservations-inventory-activity` on `HERD_INVENTORY`, filter `herd.inventory.*`,
-  dead-letter subject `herd.inventory.dlq.reservations` (issue #1945). They run on the
+  dead-letter subject `herd.inventory.dlq.reservations` (issue #1945). The first also
+  carries execution's signs of work (RES-PROGRESS-1). They run on the
   shared runtime (OPS-NATS-16) behind the schema
   gate, on a connection of their own, never the outbox relay's `app.state.nats`, with
   `max_deliver` 5, `ack_wait` `NATS_ACK_WAIT_SECONDS`, and NAK delays from
   `NATS_NAK_BACKOFF_SECONDS`. A body that is not a JSON object is dead-lettered to its
-  durable's dead-letter subject and acked; an `event` other than `device.activity`
-  is acked with nothing written; a `device.activity` payload the contract refuses
+  durable's dead-letter subject and acked; an `event` other than `device.activity` and
+  `provision.progress` is acked with nothing written; a `device.activity` payload the contract refuses
   (`parse_activity_event`: a key outside the contract, a missing key, a kind outside the
   set, an id that is not a UUID string, an `occurred_at` without an offset) is
   dead-lettered on its first delivery, its log line carrying the contract's fixed text
@@ -3641,6 +3651,90 @@ RES-ACTIVITY-12). The utilization report's activity section is `operations-and-o
 a config apply job being scheduled (only its firing counts, as an execution run); a
 group-level view for non-admins, a comparison of people, a ranking, or preferring
 less-used gear in any picker.
+
+### 8.20 The wait for dynamic instances
+
+**What it does.** A reservation with dynamic requests waits in `PENDING_PROVISION` until
+execution has made its instances. Execution handles one reservation event at a time, so the
+wait can be long without anything being wrong. Reservations therefore listens to what
+execution says it is doing (`dynamic-resources.md`, section 8.12) and ends the wait when
+nothing is heard (RES-SWEEP-6). The person who booked sees how many instances are made and,
+when it fails, why.
+
+With `T` for `PROVISION_TIMEOUT_SECONDS` (900), `Q` for `PROVISION_QUEUE_LIMIT_SECONDS`
+(86400), `E` for `EXPIRATION_INTERVAL_SECONDS` (60), and execution's `R` for
+`RECIPE_TIMEOUT_SECONDS` (300), each way the work can stop ends the reservation, at its own
+`end_time` if that comes first, and otherwise within:
+
+| What happened | Ends within |
+|---|---|
+| execution is down, whether it had the request in hand or not | `T + E` of its last sign |
+| the instances were made, or the request was given up, and the result was lost | `T + E` of execution's closing sign |
+| a step of the recipe never returns | `T + E` after the step overran: at most `R + 195` seconds (60 for an install, 120 between steps, 15 to the next sign) after it began |
+| the request was lost before execution took it up, and execution is idle | `T + E` of the booking |
+| the same, and execution works on other events without a pause | `Q + T + E` of the booking |
+| reservations was restarted, or the broker was away | `T + 2E` after it hears again, and never later than `Q + T + E` of the booking unless work on its own instances was heard |
+
+And a booking HERD accepts is given the time it needs: work on its own instances keeps it
+waiting however long it takes (50 instances of 24 seconds are 20 minutes; 50 whose three
+steps each take the whole `R` are 12.5 hours), and work ahead of it does for `Q`.
+
+**Surfaces.** `services/reservations/app/services/provision_progress.py`; the consumer of RES-ACTIVITY-6; the
+`provisioning` field of a reservation answer; the notice in the reservation's dialog.
+
+**Rules.**
+
+- **RES-PROGRESS-1.** A `provision.progress` event that names a reservation writes, while the
+  reservation is `PENDING_PROVISION`, the moment it was heard (`provision_progress_at`, this
+  service's clock), execution's own time of it (`provision_signed_at`), its stage, and the
+  number of instances made. One whose own time is not later than the stored one (a
+  redelivery, or one that was overtaken) changes nothing. No sign changes `updated_at`, a
+  status, or a reservation in another status. A payload outside the contract is
+  dead-lettered on its first delivery with one fixed text. \
+  Enforced in: `services/reservations/app/services/provision_progress.py` (`record_progress`, `handle_progress_event`); `services/reservations/app/services/activity_consumer.py` (`handle_event`); `services/common/herd_common/provision_progress.py` (`parse_provision_progress`); `services/reservations/app/models/reservation.py` (`provision_progress_at`, `provision_signed_at`, `provision_stage`, `provision_made`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_a_sign_writes_what_it_says_on_the_reservation_it_names`, `test_a_sign_delivered_late_or_twice_changes_nothing`, `test_a_sign_changes_no_reservation_that_is_not_waiting`, `test_the_consumer_records_a_sign_and_no_activity`, `test_a_sign_outside_the_contract_is_dead_lettered_with_a_fixed_text`); `services/reservations/tests/test_provision_progress_migration.py` (`test_the_migration_adds_the_columns_and_the_downgrade_drops_them`, `test_the_model_has_the_columns_as_the_migration_adds_them`); `services/common/tests/test_provision_progress.py` (`test_anything_else_is_refused_without_its_content`)
+- **RES-PROGRESS-2.** Every sign, whatever it names, also moves `provision_progress_at` of the
+  other reservations that wait behind that work: `PENDING_PROVISION`, with a dynamic request,
+  in no closed stage (`finished`, `gave_up`, `stalled`: execution does nothing more for the
+  request unless it says so again), and waiting for less than
+  `PROVISION_QUEUE_LIMIT_SECONDS`. A `stalled` sign moves none: it says that the consumer is
+  not getting on. Reservations does not know the order of execution's queue, so a
+  reservation whose request was lost waits like one that is behind, which is what the limit
+  bounds. \
+  Enforced in: `services/reservations/app/services/provision_progress.py` (`_keeps_waiting`, `record_progress`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_work_on_one_event_keeps_waiting_what_is_behind_it`, `test_a_step_that_hangs_is_no_sign_for_what_is_behind_it`, `test_the_longest_wait_cannot_be_switched_off`)
+- **RES-PROGRESS-3.** A sign and the sweep that meet at one row leave one outcome: the row is
+  failed, or it goes on. The sweep's compare-and-swap judges the whole condition of
+  RES-SWEEP-6 again, and the sign's update requires `PENDING_PROVISION`. A sign's
+  transaction writes the named row first and takes the others with `SKIP LOCKED`, so it
+  never waits for a row while it holds one; a row that is skipped is reached by the next
+  sign. \
+  Enforced in: `services/reservations/app/services/provision_progress.py` (`record_progress`, `overdue`); `services/reservations/app/services/reservation_service.py` (`_claim_status_transition`); `services/reservations/app/tasks/expiration.py` (`_fail_timed_out_provisions`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_a_sign_that_commits_between_the_select_and_the_claim_keeps_the_row`); `services/reservations/tests/test_provision_progress_live_pg.py` (`test_a_sign_beside_the_sweep_is_one_or_the_other_in_every_round`, `test_the_sweep_first_leaves_the_sign_nothing_to_write`, `test_a_sign_first_keeps_the_row_from_a_sweep_that_already_chose_it`, `test_the_sweep_the_callback_and_a_sign_leave_one_end`, `test_signs_from_two_consumers_over_the_same_rows_never_deadlock`, `test_a_sign_while_a_person_edits_the_row_does_not_wait`)
+- **RES-PROGRESS-4.** Silence counts only while this process can hear: once a tick the sweep
+  asks whether the consumer of `HERD_EXECUTION` runs on a connected broker, and a row is
+  failed for silence only after it has answered yes at every tick for
+  `PROVISION_TIMEOUT_SECONDS`. So a restart of reservations, or a broker that was away, does
+  not fail the reservations execution went on working for. \
+  Enforced in: `services/reservations/app/services/provision_progress.py` (`Hearing`, `overdue`); `services/reservations/app/services/activity_consumer.py` (`hears_execution`); `services/reservations/app/tasks/expiration.py` (`expiration_loop`); `services/reservations/app/main.py` (`lifespan`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_silence_counts_only_while_signs_can_be_heard`, `test_hearing_starts_again_after_every_time_it_could_not_hear`, `test_it_hears_while_the_durable_runs_on_a_connected_broker`, `test_it_hears_nothing_before_the_consumer_started`, `test_the_loop_hands_each_cycle_since_when_it_hears`)
+- **RES-PROGRESS-5.** The `UPDATE` that fails a reservation with dynamic requests stores why, as
+  a fixed code in `provision_failure`: the sweep's `window_ended`, `not_started`,
+  `queue_too_long`, `stopped`, `step_overran`, `given_up`, or `result_lost`, by the last
+  stage heard, and a failed callback's `create_failed`. A callback whose device another
+  reservation holds (RES-DYN-11) stores none. No text of a driver or of another service is
+  stored. The sweep logs `provision_timeout_failed` with the code as `reason`. \
+  Enforced in: `services/reservations/app/services/provision_progress.py` (`failure_of`); `services/reservations/app/services/reservation_service.py` (`apply_provision_result`, `_claim_status_transition`); `services/reservations/app/models/reservation.py` (`ProvisionFailure`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_the_sweep_judges_the_silence`, `test_a_wait_ends_with_the_reservations_own_time`, `test_the_callback_stores_that_a_create_failed`)
+- **RES-PROGRESS-6.** A reservation answer carries `provisioning`, `{state, made, wanted,
+  failure}`, for a reservation with dynamic requests: while it is `PENDING_PROVISION`
+  (`waiting`, `making`, `retrying`, `finishing`, or `stopped`, with `failure` null), and once
+  it is `FAILED` with a stored reason (`failed`). It is null otherwise. `made` is never above
+  `wanted`. It is answered to those `device_names` is (RES-VIEW-10): the calendar empties it
+  on another user's row for a non-admin. The reservation's dialog says it in words on every
+  tab, the count first, and for a failure what happened and what to do. \
+  Enforced in: `services/reservations/app/models/reservation.py` (`provisioning_answer`); `services/reservations/app/schemas/reservation.py` (`Provisioning`); `services/reservations/app/routers/reservations.py` (`_withhold_from_other_users`); `frontend/src/lib/provisioning.ts` (`shownProvisioning`); `frontend/src/components/reservations/ProvisioningNotice.tsx` (`ProvisioningNotice`) \
+  Pinned by: `services/reservations/tests/test_provision_progress.py` (`test_the_answer_says_how_far_the_instances_are`, `test_a_reservation_without_dynamic_requests_has_no_provisioning`, `test_provisioning_is_the_owners_and_an_admins_alone`); `tests/integration/test_provision_progress.py` (`test_a_waiting_reservation_says_how_many_of_its_instances_are_made`); `frontend/src/test/lib/provisioning.test.ts` (`says how many are made and what %s means`, `says that the instances already made are removed`); `frontend/src/test/components/ReservationDetailModal.test.tsx` (`says on every tab how many instances are made while the reservation waits`, `says why the reservation failed`); `tests/e2e/test_provision_progress_playwright.py` (`test_the_dialog_counts_the_instances_while_the_reservation_waits`)
 
 ## 9. Errors
 
@@ -3771,7 +3865,7 @@ the row's other failures unless the row says otherwise.
 | Out | execution | `GET /internal/reservations/{id}/wiring-status`, `POST .../wiring/retry` (internal token, 30 s) | wiring proxies | 4xx relayed with its JSON detail, else `Execution request failed`; 5xx and transport 503; a 2xx that does not parse or nests past 63 levels 503, any other 2xx relayed (RES-FORK-18) |
 | Out | ai-orchestrator | `POST /internal/classify-purpose` (internal token, `PURPOSE_CLASSIFY_TIMEOUT_SECONDS`) | purpose suggestion | Never raises; outcome classes in RES-PURPOSE-6 and RES-PURPOSE-7. A 200 whose body does not parse (not JSON, not UTF-8, or nested deeper than the decoder's recursion limit) or is not a usable suggestion is `failed`: one attempt, nothing stored, the tick continues (RES-PURPOSE-7); a 403 whose body does not parse is `forbidden` (RES-PURPOSE-6) |
 | Out | NATS | `HERD_RESERVATIONS` via the outbox relay | lifecycle events (section 6) | Events wait in the outbox until a NATS connection exists (at-least-once, RES-EVENT-4) |
-| In | NATS | `HERD_EXECUTION` (`herd.execution.*`), durable `reservations-execution-activity`, on its own connection | execution's `device.activity` events into the activity ledger (RES-ACTIVITY-6) | A connect or setup that fails is retried in the background (OPS-NATS-16); events wait on the stream up to its max age. A payload the contract refuses is dead-lettered to `herd.execution.dlq.reservations` on its first delivery; a database error is retried with the `NATS_NAK_BACKOFF_SECONDS` delay and dead-lettered at the fifth delivery |
+| In | NATS | `HERD_EXECUTION` (`herd.execution.*`), durable `reservations-execution-activity`, on its own connection | execution's `device.activity` events into the activity ledger (RES-ACTIVITY-6), and its `provision.progress` events onto the reservations that wait for instances (RES-PROGRESS-1) | A connect or setup that fails is retried in the background (OPS-NATS-16); events wait on the stream up to its max age. A payload the contract refuses is dead-lettered to `herd.execution.dlq.reservations` on its first delivery; a database error is retried with the `NATS_NAK_BACKOFF_SECONDS` delay and dead-lettered at the fifth delivery |
 | In | NATS | `HERD_INVENTORY` (`herd.inventory.*`), durable `reservations-inventory-activity`, on the same connection as the durable above | inventory's `device.activity` events, one per committed config version, into the activity ledger, attributed by device and time (RES-ACTIVITY-3, RES-ACTIVITY-6) | As the row above; the dead-letter subject is `herd.inventory.dlq.reservations`. While inventory has not declared the stream, the runtime's stream check creates it with no max age (OPS-NATS-5) |
 
 Utilization reporting additionally calls inventory, auth, execution, and cabling; it
@@ -3788,7 +3882,8 @@ the full list.
 | `RESERVATION_START_GRACE_SECONDS` | `300` | Past-start tolerance, and the scheduled versus immediate boundary; `0` allows no grace; a negative value stops startup |
 | `RESERVATION_MAX_DURATION_SECONDS` | `2592000` | Longest window at create and at a PATCH of `end_time`; `0` disables; a negative value stops startup |
 | `RESERVATION_MAX_START_AHEAD_SECONDS` | `31536000` | Latest start at create, as seconds after now (365 days); `0` disables; a negative or non-integer value stops startup |
-| `PROVISION_TIMEOUT_SECONDS` | `900` | Deadline for both provisioning backstops; `0` disables both; a negative value stops startup |
+| `PROVISION_TIMEOUT_SECONDS` | `900` | The longest silence about a reservation's instances (RES-SWEEP-6), and the longest a physical-only row stays stranded (RES-SWEEP-7); `0` disables both; a negative value stops startup |
+| `PROVISION_QUEUE_LIMIT_SECONDS` | `86400` | The longest execution's work on other events keeps a reservation waiting for its instances (RES-PROGRESS-2); below `1` stops startup |
 | `EXPIRY_REMINDER_LEAD_SECONDS` | `3600` | Reminder lead window; `0` disables; a negative value stops startup |
 | `CALENDAR_MAX_SPAN_DAYS` | `366` | Widest calendar window; `0` disables; a negative value stops startup |
 | `PURPOSE_CATEGORIES` | `qa_regression,support_case_replication,feature_development,customer_demo_poc,training,performance_benchmark,other` | Category list, comma-separated |

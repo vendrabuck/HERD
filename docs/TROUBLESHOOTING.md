@@ -486,7 +486,14 @@ A `FAILED` reservation has ended: it holds no device and is kept for audit. Each
 - `reservation_provision_failed`: a booking that starts now could not set its exclusive devices to `RESERVED` in inventory in three tries. The create answered the 503 of the next entry. Check inventory (`https://<host>/api/inventory/health` and its log), and that `INTERNAL_API_TOKEN` is the same in every service (a mismatch here is the most common cause).
 - `reservation_provision_result_failed`: execution reported that it could not create the reservation's dynamic instances; `error_class` names the exception. Execution's log and the reservation's runs say why (see "Drivers and execution" below).
 - `reservation_provision_result_conflict`: another reservation holds one of the instance devices execution reported.
-- `provision_timeout_failed`: a reservation with dynamic instances was still `PENDING_PROVISION` after `PROVISION_TIMEOUT_SECONDS` (900 by default).
+- `provision_timeout_failed`: the wait for a reservation's dynamic instances was ended. `reason` says why, and the reservation's page says the same in words:
+  - `not_started`: nothing was heard from execution for `PROVISION_TIMEOUT_SECONDS` (900 by default), and it had not taken the request up. Execution is down or cannot reach the broker (`docker compose ps`, its log), or the request was lost.
+  - `stopped`: execution was at work on the instances, or about to try again, and then went silent for that long. Look at execution's log from the time of the reservation's last run.
+  - `step_overran`: a recipe call ran past `RECIPE_TIMEOUT_SECONDS` and never returned; execution logs `consumer_step_overran`. Restart execution, and check the driver and the hypervisor.
+  - `given_up`: execution ended the request with an instance not made (`dynamic_provision_abandoned` in its log; a disabled hypervisor is the usual cause, `dynamic_instance_hypervisor_disabled`), or its report of a failure was lost.
+  - `result_lost`: the instances were made and the result never arrived (`provision-result callback failed` in execution's log). Check that `INTERNAL_API_TOKEN` is the same in both services.
+  - `queue_too_long`: the request waited behind other work for `PROVISION_QUEUE_LIMIT_SECONDS` (a day by default).
+  - `window_ended`: the reservation's end time passed before its instances were made.
 - `reservation_window_elapsed` (issue #898): a `PENDING` reservation's whole window had already elapsed when the expiration sweep reached it: inventory refused its devices at every try (see "Reservation stuck in `PENDING`" below), the sweep was down, or the window was very short. Nothing was provisioned.
 
 Recover: fix the cause and create a new reservation. A `FAILED` reservation stays `FAILED`: cancelling it changes nothing.
@@ -1292,7 +1299,7 @@ deliveries (`max_deliver`; the four delays in between total about 81 seconds at 
 default `1,5,15,60,120`) dead-letters the event on `herd.reservations.dlq.execution`, and
 the best-effort failure callback is lost with reservations still down. The reservation
 then sits in `PENDING_PROVISION` until the provision timeout (`PROVISION_TIMEOUT_SECONDS`,
-default 900) fails it. No ledger row and
+default 900, counted from execution's last sign of work) fails it. No ledger row and
 no instance exist, so there is nothing to tear down. Rebook after reservations recovers,
 or replay the dead-lettered event before the timeout fires (`DLQ has messages` below).
 
