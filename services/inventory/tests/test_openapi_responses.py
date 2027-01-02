@@ -33,6 +33,11 @@ NAMED = {
     ("get", "/devices"): ("200", "PaginatedDeviceResponse", False),
     ("post", "/devices"): ("201", "DeviceResponse", False),
     ("post", "/devices/internal"): ("201", "DeviceResponse", False),
+    ("post", "/devices/internal/requests/{request_id}/close"): (
+        "200",
+        "InstanceRequestClosedResponse",
+        False,
+    ),
     ("get", "/devices/health-config"): ("200", "HealthConfigEntry", True),
     ("post", "/devices/resolve-by-name"): ("200", "ResolveByNameResponse", False),
     ("post", "/devices/batch"): ("200", "DeviceBatchResponse", False),

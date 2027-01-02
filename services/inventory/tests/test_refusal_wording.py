@@ -506,6 +506,8 @@ _UNKNOWN_ID_NOT_REFUSED = [
     ("GET", "/hypervisors/by-secret/{secret_id}/internal", {"headers": TOKEN}),
     # The hold read says a gone template in its 200 body (`template_found`), never 404.
     ("GET", "/templates/{template_id}/recipe-hold/{hypervisor_id}/internal", {"headers": TOKEN}),
+    # A request with no device is a null `device_id` in a 200 body, never 404.
+    ("POST", "/devices/internal/requests/{request_id}/close", {"headers": TOKEN}),
 ]
 
 
@@ -568,6 +570,7 @@ async def test_an_unknown_device_delete_answers_404_before_the_guard_asks_anyone
 # compares this list with the OpenAPI document.
 _INTERNAL_ROUTES = [
     ("POST", "/devices/internal", {"template_id": "{unknown}", "reservation_id": "{unknown}"}),
+    ("POST", "/devices/internal/requests/{request_id}/close", None),
     ("GET", "/devices/health-config", None),
     ("POST", "/devices/resolve-by-name", {"names": ["dev-one"]}),
     ("POST", "/internal/devices/batch", {"device_ids": ["{unknown}"]}),

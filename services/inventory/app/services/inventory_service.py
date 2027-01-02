@@ -17,6 +17,7 @@ from app.models.template import DeviceTemplate
 from app.schemas.device import DEVICE_NAME_MAX_LENGTH, DeviceCreate, DeviceUpdate
 from app.services.db_refusal import UNIQUE_VIOLATION, read_committed, sqlstate_of
 from app.services.device_group_service import add_device_to_no_pool
+from app.services.instance_request import claim_for_device, close_request
 
 logger = logging.getLogger(__name__)
 
@@ -437,7 +438,10 @@ async def _insert_dynamic_device(
 ) -> Device | None:
     """Store one RESERVED dynamic-instance device through ``_store_new_device``, or
     answer None when the name or the request_id is taken, so the caller can look for a
-    device holding the request_id and otherwise treat the name as taken (issue #275)."""
+    device holding the request_id and otherwise treat the name as taken (issue #275). A
+    closed request is refused with 410 (INV-DYN-16)."""
+    if request_id is not None:
+        await claim_for_device(db, request_id)
     return await _store_new_device(
         db,
         Device(
@@ -577,13 +581,17 @@ async def delete_dynamic_instance_device(db: AsyncSession, device_id: uuid.UUID)
 
     Returns "deleted" on success, "not_found" if absent, "not_dynamic" if the
     device's template is not dynamic (this surface only manages dynamic
-    instances). The caller maps these to 204/404/409.
+    instances). The caller maps these to 204/404/409. The device's request is closed in
+    the same transaction, before the device's row is touched: that is the order a create
+    takes the two in (INV-DYN-16).
     """
     device = await get_device(db, device_id)
     if not device:
         return "not_found"
     if device.template is None or device.template.template_type != "dynamic":
         return "not_dynamic"
+    if device.request_id is not None:
+        await close_request(db, device.request_id)
     await db.delete(device)
     await db.commit()
     return "deleted"

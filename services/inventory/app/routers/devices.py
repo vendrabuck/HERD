@@ -19,12 +19,14 @@ from app.schemas.device import (
     DeviceCreate,
     DeviceResponse,
     DeviceUpdate,
+    InstanceRequestClosedResponse,
     InternalDeviceCreate,
     PaginatedDeviceResponse,
 )
 from app.services.device_delete_guard import assert_device_deletable
 from app.services.device_visibility import _resolve_visible_device_ids
 from app.services.field_redaction import redact_row_field_data
+from app.services.instance_request import close_and_find_device
 from app.services.inventory_service import (
     create_device,
     create_dynamic_instance_device,
@@ -310,6 +312,9 @@ async def create_dynamic_device_internal(
     request_id that already materialized a device returns that same device with
     201, so a NATS redelivery converges on one device row instead of orphaning a
     duplicate. Omitting request_id preserves the prior always-create behavior.
+
+    410 for a request_id that is closed and has no device (INV-DYN-16): its instance was
+    torn down, so nothing may be stored for it any more.
     """
     if not internal_token_matches(x_internal_token, settings.internal_api_token):
         raise HTTPException(status_code=403, detail="Invalid internal token")
@@ -327,6 +332,40 @@ async def create_dynamic_device_internal(
         extra={"action": "device_create_internal", "device_id": str(device.id)},
     )
     return _device_to_response(device)
+
+
+@router.post(
+    "/devices/internal/requests/{request_id}/close",
+    response_model=InstanceRequestClosedResponse,
+)
+async def close_instance_request_internal(
+    request_id: uuid.UUID,
+    db: AsyncSession = Depends(get_db),
+    x_internal_token: str = Header(...),
+):
+    """Say that a dynamic request gets no device any more, and answer the one it has.
+    Internal token only (INV-DYN-16, issue #2674).
+
+    Execution's teardown asks this for an instance whose device its ledger does not name:
+    its create may have stopped after the device was stored and before it was told, or may
+    still be under way. A create that holds the request is waited for, and one that comes
+    later is refused, so the answer stays true. Deletes nothing, and may be asked again.
+    A request with no device is a 200 with `device_id` null, never a 404: a 404 comes from
+    a server without this route and says nothing about the device.
+    """
+    if not internal_token_matches(x_internal_token, settings.internal_api_token):
+        raise HTTPException(status_code=403, detail="Invalid internal token")
+    device_id = await close_and_find_device(db, request_id)
+    logger.info(
+        "Dynamic request closed: %s",
+        request_id,
+        extra={
+            "action": "instance_request_closed",
+            "request_id": str(request_id),
+            "device_id": str(device_id) if device_id else None,
+        },
+    )
+    return InstanceRequestClosedResponse(request_id=request_id, device_id=device_id)
 
 
 @router.get("/devices/health-config", response_model=list[HealthConfigEntry])

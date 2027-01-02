@@ -62,6 +62,14 @@ class InternalDeviceCreate(BaseModel):
     request_id: uuid.UUID | None = None
 
 
+class InstanceRequestClosedResponse(BaseModel):
+    """A dynamic request that gets no device any more, and the one it has (INV-DYN-16).
+    `device_id` null says it has none; the route never answers 404 for it."""
+
+    request_id: uuid.UUID
+    device_id: uuid.UUID | None
+
+
 class DeviceUpdate(BaseModel):
     name: DeviceName | None = None
     topology_type: TopologyType | None = None
