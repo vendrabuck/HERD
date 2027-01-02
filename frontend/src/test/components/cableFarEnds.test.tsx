@@ -32,9 +32,9 @@ const PLACES: [string, () => ReactElement, () => Promise<void>][] = [
   ],
   [
     "the reservation's Inventory tab",
-    () => <ReservationInventoryTab deviceIds={[DUT]} />,
+    () => <ReservationInventoryTab status="ACTIVE" deviceIds={[DUT]} />,
     async () => {
-      fireEvent.click(await screen.findByText(DUT_NAME));
+      fireEvent.click(await screen.findByRole("button", { name: `${DUT_NAME}, ports` }));
     },
   ],
 ];

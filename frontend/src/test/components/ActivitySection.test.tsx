@@ -308,7 +308,7 @@ describe("devices the listing does not name (issue #2075)", () => {
       await waitFor(() =>
         expect(activityDeviceCells()).toEqual(["edge-1", "client-vm-584e356a-1"]),
       );
-      expect(batchBodies).toEqual([[DEV_B]]);
+      expect(batchBodies).toEqual([[DEV_A, DEV_B]]);
     },
   );
 
@@ -324,14 +324,14 @@ describe("devices the listing does not name (issue #2075)", () => {
     setCaller("someone-else", "user");
     renderModal(BASE, {}, [batch(none)]);
     await waitFor(() => expect(devicesList()).toEqual(["edge-1", "Hidden device"]));
-    expect(batchBodies).toEqual([[DEV_B]]);
+    expect(batchBodies).toEqual([[DEV_A, DEV_B]]);
     expect(screen.queryByRole("group", { name: "Activity through HERD" })).toBeNull();
   });
 
   it("says Unknown device to an admin for an id the batch read answered without (one that no longer exists)", async () => {
     setCaller(OWNER, "admin");
     renderModal(BASE, {}, [batch(none)]);
-    await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
+    await waitFor(() => expect(batchBodies).toEqual([[DEV_A, DEV_B]]));
     await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "Unknown device"]));
     expect(devicesList()).toEqual(["edge-1", "Unknown device"]);
     expect(screen.queryByText("Hidden device")).toBeNull();
@@ -374,7 +374,7 @@ describe("devices the listing does not name (issue #2075)", () => {
     renderModal(BASE, {}, [
       batch(() => HttpResponse.json({ detail: "Auth service unavailable" }, { status: 503 })),
     ]);
-    await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
+    await waitFor(() => expect(batchBodies).toEqual([[DEV_A, DEV_B]]));
     await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "Unknown device"]));
     expect(devicesList()).toEqual(["edge-1", "Unknown device"]);
     expect(screen.queryByText("Hidden device")).toBeNull();
@@ -394,18 +394,20 @@ describe("devices the listing does not name (issue #2075)", () => {
         return named([DEV_B]);
       }),
     ]);
-    await waitFor(() => expect(batchBodies).toEqual([[DEV_B]]));
+    await waitFor(() => expect(batchBodies).toEqual([[DEV_A, DEV_B]]));
     expect(devicesList()).toEqual(["edge-1", "Loading name"]);
     expect(document.body.textContent).not.toContain(DEV_B.slice(0, 8));
     release();
     await waitFor(() => expect(devicesList()).toEqual(["edge-1", "client-vm-584e356a-1"]));
   });
 
-  it("sends no batch request when the listing names every device", async () => {
+  it("asks one batch read for every device, also when the listing names each, and shows the newer name", async () => {
     setCaller(OWNER, "user");
     renderModal(BASE, {}, [batch(named)], new Map([[DEV_A, "edge-1"], [DEV_B, "vm-b"]]));
-    await waitFor(() => expect(activityDeviceCells()).toEqual(["edge-1", "vm-b"]));
-    expect(devicesList()).toEqual(["edge-1", "vm-b"]);
-    expect(batchBodies).toEqual([]);
+    await waitFor(() =>
+      expect(activityDeviceCells()).toEqual(["edge-1", "client-vm-584e356a-1"]),
+    );
+    expect(devicesList()).toEqual(["edge-1", "client-vm-584e356a-1"]);
+    expect(batchBodies).toEqual([[DEV_A, DEV_B]]);
   });
 });
