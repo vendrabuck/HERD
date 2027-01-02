@@ -1154,11 +1154,12 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   Enforced in: `services/inventory/app/services/auth_groups.py` (`fetch_user_group_ids`, `fetch_user_group_names`) \
   Pinned by: `services/inventory/tests/test_device_groups.py` (`test_fetch_user_group_ids_missing_authorization_raises_500`); `services/inventory/tests/test_refusal_wording.py` (`test_a_visibility_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_without_an_authorization_header_answers_500`, `test_a_group_name_lookup_with_no_user_group_to_name_needs_no_header`)
 - **INV-VIS-4.** `GET /devices` for a non-admin returns only visible devices and forces
-  `dut_only` on, so a granted non-Management device is not listed. The name of a hidden
+  `dut_only` on, so a granted non-Management device is not listed, nor is an instance
+  device their own reservation holds (INV-VIS-9). The name of a hidden
   device cabled to a visible device under test (INV-LIST-3) reaches them with the cable,
   not from here (`topology.md`, TOPO-CONN-15). \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
-  Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_forced_dut_only`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_sees_only_dut_devices_in_granted_group`)
+  Pinned by: `services/inventory/tests/test_drivers.py` (`test_non_admin_forced_dut_only`); `services/inventory/tests/test_dynamic_visibility.py` (`test_who_may_read_the_page_of_each_device_of_a_reservation`, `test_the_owners_listing_leaves_out_the_instance_device_the_batch_read_names`); `tests/integration/test_device_group_visibility.py` (`test_non_admin_sees_only_dut_devices_in_granted_group`)
 - **INV-VIS-5.** `GET /devices` from a non-admin whose token subject is not a UUID
   answers 401 `invalid token subject`. \
   Enforced in: `services/inventory/app/routers/devices.py` (`get_devices`) \
@@ -1188,9 +1189,11 @@ areas call `check_device_read_visibility` for their own device-scoped reads
   visibility; a lookup that cannot be answered (no internal token, transport error,
   non-200, a body that is not an object holding a list of UUID strings) grants nothing and logs `instance_device_grant_unavailable`.
   Every read gated by `_resolve_visible_device_ids`, `GET /device-groups/visible-devices`
-  included, carries the grant (issue #1030). \
+  included, carries the grant (issue #1030); the device list then leaves the instance out
+  all the same (INV-VIS-4). In the browser the page of the instance is reached from the
+  reservation's dialog (`reservations.md`, RES-VIEW-12). \
   Enforced in: `services/inventory/app/services/device_visibility.py` (`_resolve_visible_device_ids`, `_instance_devices_held_by`, `_fetch_held_device_ids`); `services/inventory/app/routers/device_groups.py` (`get_visible_devices_endpoint`) \
-  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`); `services/inventory/tests/test_peer_body_reads.py` (`test_an_unusable_held_devices_answer_grants_nothing`)
+  Pinned by: `services/inventory/tests/test_dynamic_visibility.py` (`test_owner_sees_the_instance_device_their_live_reservation_holds`, `test_instance_device_not_held_by_the_caller_stays_hidden`, `test_physical_device_is_never_granted_through_a_reservation`, `test_unanswerable_grant_lookup_grants_nothing_and_logs`, `test_grant_lookup_without_an_internal_token_grants_nothing`, `test_reservations_is_not_asked_when_no_instance_device_is_hidden`, `test_who_may_read_the_page_of_each_device_of_a_reservation`, `test_a_destroyed_instance_has_no_page_for_anyone`); `tests/integration/test_dynamic_resources.py` (`test_non_admin_owner_sees_and_keeps_their_instance_in_a_mixed_edit`); `services/inventory/tests/test_peer_body_reads.py` (`test_an_unusable_held_devices_answer_grants_nothing`)
 - **INV-RED-1.** Every non-admin device and port read (list, batch, single device, port
   list, single port) replaces with `********` the value of each stored key treated as
   password-typed (INV-RED-4), keeping the key. Every answer that carries a stored
