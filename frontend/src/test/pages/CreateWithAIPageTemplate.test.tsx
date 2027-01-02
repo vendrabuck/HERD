@@ -33,6 +33,7 @@ import {
   PLAN_C,
   planOfBoth,
   planOfTemplate,
+  plannedGroup,
   plannedTemplate,
   proposal,
   refusedWith,
@@ -429,6 +430,58 @@ describe("Create with AI: a proposal or a plan of a template that does not come 
     expect(told.textContent).toMatch(new RegExp(`a plan was made meanwhile|${NEW_PLAN_LOST_TEXT}`));
     expect(await screen.findByRole("link", { name: "Open the plan of the new template Arista 7280" })).toBeVisible();
     expect(service.bodiesOf("template")).toHaveLength(1);
+  });
+});
+
+describe("Create with AI: a plan with a device group is not shown, whichever way it comes (AI-PLAN-29)", () => {
+  const withGroup = (made: DevicePlan): DevicePlan => ({ ...made, groups: 1, new_groups: [plannedGroup()] });
+  const expectNothingOfIt = () => {
+    expect(screen.queryByText(/Leaves/)).toBeNull();
+    expect(screen.queryByRole("heading", { name: /^Plan of/ })).toBeNull();
+    expect(screen.queryByRole("button", { name: /^Create \d/ })).toBeNull();
+  };
+
+  it("as the answer to a new template", async () => {
+    const service = fakeService();
+    service.answers.template = () => HttpResponse.json(withGroup(planOfTemplate()), { status: 201 });
+    const { user } = renderCreateWithAI(undefined, NEW);
+    await propose(user);
+    await pickDriver(user);
+    for (const label of ["IP address", "Speed"]) await answer(user, label, "No");
+    await user.click(planIt());
+    expect(await screen.findByText(new RegExp(NEW_PLAN_LOST_TEXT))).toBeVisible();
+    expectNothingOfIt();
+  });
+
+  it("as the answer to devices on a new template, from a text and from a table", async () => {
+    const tables = fakeTables(planOfTemplate());
+    const both = planOfBoth({ id: PLAN_B, from_plan_id: PLAN_A });
+    tables.service.answers.devices = () => HttpResponse.json(withGroup(both), { status: 201 });
+    tables.table = () =>
+      HttpResponse.json(withGroup({ ...both, source_table: sourceTable(), rows: [row(1, { source: rowSource(2) }), row(2, { source: rowSource(3) })] }), { status: 201 });
+    const { user } = renderCreateWithAI(undefined, `?on=${PLAN_A}`);
+    await user.click(await screen.findByLabelText("Devices"));
+    await user.paste("leaf-01 10.0.0.1");
+    await user.click(button("Draft plan"));
+    expect(await screen.findByText(new RegExp(NEW_PLAN_LOST_TEXT))).toBeVisible();
+    expectNothingOfIt();
+    await user.click(screen.getByLabelText("As a table or a CSV file"));
+    await user.click(screen.getByLabelText("Table"));
+    await user.paste(TABLE);
+    await user.click(button("Read the columns"));
+    await user.click(await screen.findByLabelText(/^Line 1, as shown/));
+    await user.click(button("Draft plan"));
+    await waitFor(() => expect(tables.sentTables).toHaveLength(1));
+    await waitFor(() => expect(button("Draft plan")).toBeEnabled());
+    expectNothingOfIt();
+  });
+
+  it("as the plan another one was made from", async () => {
+    const before = withGroup(planOfBoth({ rows: [row(1, { result: "refused", reason: "x" })] }, "created"));
+    fakeService(before, plan({ id: PLAN_B, from_plan_id: PLAN_A }));
+    renderCreateWithAI(PLAN_B);
+    expect(await screen.findByText(/Could not load the plan this one was made from/)).toBeVisible();
+    expect(screen.queryByText(/Leaves/)).toBeNull();
   });
 });
 

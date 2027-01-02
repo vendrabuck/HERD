@@ -7,7 +7,7 @@ import { AuthGuard } from "@/components/guards";
 import { createQueryClient } from "@/lib/createQueryClient";
 import { CreateWithAIPage } from "@/pages/admin/CreateWithAIPage";
 import { useAuthStore } from "@/stores/authStore";
-import type { DevicePlan, DevicePlanField, DevicePlanOutcome, DevicePlanRow, DevicePlanSummary, PlannedTemplate, ProposedTemplate } from "@/types/devicePlan.types";
+import type { DevicePlan, DevicePlanField, DevicePlanOutcome, DevicePlanRow, DevicePlanSummary, PlannedGroup, PlannedTemplate, ProposedTemplate } from "@/types/devicePlan.types";
 import { MemoryDataRouter } from "../dataRouter";
 import { server } from "../mocks/server";
 import { ALICE } from "./accountChange";
@@ -178,12 +178,24 @@ export const proposal = (over: Partial<ProposedTemplate> = {}): ProposedTemplate
   ...over,
 });
 
+/** A new device group of a plan, for its first device: no page shows one yet. */
+export const plannedGroup = (over: Partial<PlannedGroup> = {}): PlannedGroup => ({
+  name: "Leaves",
+  description: null,
+  who_sees: "Only administrators see its devices.",
+  members: [{ row: 1, result: null, reason: null }],
+  result: null,
+  reason: null,
+  group_id: null,
+  ...over,
+});
+
 export const done = (over: Partial<DevicePlan> = {}) =>
   plan({ rows: [row(1, { result: "created" }), row(2, { result: "created" })], ...over });
 
 const summaryOf = (whole: DevicePlan): DevicePlanSummary => {
-  const { fingerprint, fields, rows, explanation, masked_lines, problem, new_template, ...summary } = whole;
-  void [fingerprint, fields, rows, explanation, masked_lines, problem, new_template];
+  const { fingerprint, fields, rows, explanation, masked_lines, problem, new_template, new_groups, ...summary } = whole;
+  void [fingerprint, fields, rows, explanation, masked_lines, problem, new_template, new_groups];
   return summary;
 };
 

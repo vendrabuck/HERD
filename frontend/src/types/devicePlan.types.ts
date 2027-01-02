@@ -111,6 +111,8 @@ export interface DevicePlanSummary {
   topology_type: DevicePlanTopologyType | null;
   devices: number;
   refused: number;
+  // Only in a plan that creates device groups: how many.
+  groups?: number;
   outcomes: Partial<Record<DevicePlanOutcome, number>>;
   created_at: string;
   confirmed_by: string | null;
@@ -157,6 +159,30 @@ export interface PlannedTemplate {
   template_id: string | null;
 }
 
+// A device of the plan that is to be in a new group, by the number of its row.
+export interface PlannedGroupMember {
+  row: number;
+  // "created" once it is in the group. Null until the confirm ended.
+  result: DevicePlanOutcome | null;
+  reason: string | null;
+}
+
+// A device group a plan creates for its devices, and what became of it (issue #2622). No page
+// shows one yet, and `isDevicePlan` refuses a plan that has one.
+export interface PlannedGroup {
+  name: string;
+  description: string | null;
+  // What to say of who sees its devices.
+  who_sees: string;
+  members: PlannedGroupMember[];
+  // Null until the confirm ended.
+  result: DevicePlanOutcome | null;
+  // Beside "created": why no device was put in it. Where a device may be left out, it ends with what to do by hand.
+  reason: string | null;
+  // The stored group, once HERD knows it.
+  group_id: string | null;
+}
+
 export interface DevicePlan extends DevicePlanSummary {
   fingerprint: string;
   fields: DevicePlanField[];
@@ -170,6 +196,8 @@ export interface DevicePlan extends DevicePlanSummary {
   source_table?: DevicePlanSourceTable;
   // Only in a plan that creates a template.
   new_template?: PlannedTemplate;
+  // Only in a plan that creates device groups.
+  new_groups?: PlannedGroup[];
 }
 
 // What kind of text a cell holds. The assistant is told these and never gets a cell.

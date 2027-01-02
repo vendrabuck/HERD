@@ -261,6 +261,8 @@ class Inventory:
     requests: list[httpx.Request] = field(default_factory=list)
     # Awaited before the template is answered.
     before_template: Callable[[], Any] | None = None
+    # In the place of the answer of any template read by its id.
+    template_answer: Any = None
     # Called as each import that writes arrives, before its rows are judged.
     before_import: Callable[[], Any] | None = None
     # A function in the place of an answer: it gets the import and the honest answer.
@@ -278,6 +280,15 @@ class Inventory:
     on_template_rehearsal: Callable[[Any, httpx.Response], Any] | None = None
     on_template_import: Callable[[Any, httpx.Response], Any] | None = None
     on_templates: Callable[[httpx.Request, httpx.Response], Any] | None = None
+
+    # Of plans that create device groups: the stored groups by name, with the ids of their devices
+    # and of their user groups, and the creates and member requests with their paths.
+    groups: dict[str, dict[str, Any]] = field(default_factory=dict)
+    group_writes: list[tuple[str, Any]] = field(default_factory=list)
+    on_group: Callable[[Any, httpx.Response], Any] | None = None
+    on_members: Callable[[Any, httpx.Response], Any] | None = None
+    on_groups: Callable[[httpx.Request, httpx.Response], Any] | None = None
+    on_group_read: Callable[[httpx.Request, httpx.Response], Any] | None = None
 
     @property
     def template_writes(self) -> list[Any]:
@@ -329,6 +340,94 @@ class Inventory:
         self.templates[stored["name"]] = stored
         return stored
 
+    def store_group(
+        self,
+        name: str,
+        person: uuid.UUID | None = ADMIN,
+        at: datetime | None = None,
+        **changes: Any,
+    ) -> dict[str, Any]:
+        """A device group as inventory stores it, named letter by letter."""
+        self.groups[name] = {
+            "id": str(uuid.uuid4()),
+            "name": name,
+            "description": None,
+            "created_by": str(person) if person else None,
+            "modified_by": None,
+            "created_at": (at or datetime.now(UTC) + timedelta(seconds=1)).isoformat(),
+            "devices": [],
+            "user_groups": [],
+            **changes,
+        }
+        return self.groups[name]
+
+    @staticmethod
+    def _group_answer(group: dict[str, Any]) -> dict[str, Any]:
+        counts = {
+            "device_count": len(group["devices"]),
+            "user_group_count": len(group["user_groups"]),
+        }
+        return {k: v for k, v in group.items() if k not in ("devices", "user_groups")} | counts
+
+    async def _write_group(self, request: httpx.Request) -> Any:
+        """A group's create, and the bulk add, all or nothing (INV-GRP-2, INV-GRP-7)."""
+        self.requests.append(request)
+        path, body = request.url.path, json.loads(request.content)
+        self.group_writes.append((path, body))
+        if path == "/device-groups":
+            change = self.on_group
+            if body["name"] in self.groups:
+                taken = f"Device group '{body['name']}' already exists"
+                honest = httpx.Response(409, json={"detail": taken})
+            else:
+                claims = jwt.decode(
+                    request.headers["authorization"].split()[1],
+                    options={"verify_signature": False},
+                )
+                made = self.store_group(
+                    body["name"], uuid.UUID(claims["sub"]), description=body["description"]
+                )
+                honest = httpx.Response(201, json=self._group_answer(made))
+        else:
+            change = self.on_members
+            honest = self._add_members(path.split("/")[2], body["device_ids"])
+        end = change(body, honest) if change else honest
+        return self._end(await end if hasattr(end, "__await__") else end)
+
+    def _add_members(self, group_id: str, ids: list[str]) -> httpx.Response:
+        group = next((g for g in self.groups.values() if g["id"] == group_id), None)
+        if group is None:
+            return httpx.Response(404, json={"detail": "Device group not found"})
+        unknown = set(ids) - {d["id"] for d in self.devices.values()}
+        if unknown:
+            text = "Devices not found: " + ", ".join(sorted(unknown))
+            return httpx.Response(422, json={"detail": text})
+        new = [i for i in ids if i not in group["devices"]]
+        group["devices"] += new
+        return httpx.Response(200, json={"added": len(new), "skipped": len(ids) - len(new)})
+
+    def _read_groups(self, request: httpx.Request) -> Any:
+        """The list in the order of the names, and one group with its devices."""
+        self.requests.append(request)
+        if request.url.path == "/device-groups":
+            skip, limit = (int(request.url.params[key]) for key in ("skip", "limit"))
+            items = [self._group_answer(self.groups[name]) for name in sorted(self.groups)]
+            honest = httpx.Response(200, json={"items": items[skip : skip + limit]})
+            return self._end(self.on_groups(request, honest) if self.on_groups else honest)
+        asked = request.url.path.rsplit("/", 1)[1]
+        group = next((g for g in self.groups.values() if g["id"] == asked), None)
+        if group is None:
+            honest = httpx.Response(404, json={"detail": "Device group not found"})
+        else:
+            devices = [{"device_id": i, "device_name": None} for i in group["devices"]]
+            honest = httpx.Response(200, json=self._group_answer(group) | {"devices": devices})
+        return self._end(self.on_group_read(request, honest) if self.on_group_read else honest)
+
+    def members(self, name: str) -> list[str]:
+        """The names of a stored group's devices, as they stand in it."""
+        by_id = {d["id"]: d["name"] for d in self.devices.values()}
+        return [by_id[i] for i in self.groups[name]["devices"]]
+
     async def _get_driver(self, request: httpx.Request) -> Any:
         self.requests.append(request)
         found = self.drivers.get(request.url.path.rsplit("/", 1)[1])
@@ -376,6 +475,8 @@ class Inventory:
         self.requests.append(request)
         if self.before_template:
             await self.before_template()
+        if self.template_answer is not None:
+            return self._end(self.template_answer)
         asked = request.url.path.rsplit("/", 1)[1]
         for stored in self.templates.values():
             if stored["id"] == asked:
@@ -493,6 +594,9 @@ class Inventory:
         router.get(f"{INVENTORY}/templates").mock(side_effect=self._list_templates)
         for path in ("/templates/import", "/import/rehearsal"):
             router.post(f"{INVENTORY}{path}").mock(side_effect=self._take_templates)
+        groups = f"{INVENTORY}/device-groups"
+        router.post(url__startswith=groups).mock(side_effect=self._write_group)
+        router.get(url__startswith=groups).mock(side_effect=self._read_groups)
 
 
 @dataclass
@@ -547,8 +651,26 @@ class World:
     ):
         """A confirm that names all a plan creates, with the one password typed."""
         devices = plan["devices"] - plan["refused"]
-        writes = {"template": int("new_template" in plan), "devices": devices, "groups": 0}
+        writes = {
+            "template": int("new_template" in plan),
+            "devices": devices,
+            "groups": len(plan.get("new_groups", ())),
+        }
         return await self.confirm(plan, sent_headers, **{"writes": writes, **body})
+
+    async def group(
+        self, plan: dict[str, Any], *groups: dict[str, Any], sent_headers: dict | None = None
+    ):
+        """The groups of a plan, by default one of all its devices."""
+        body = {"groups": list(groups) or [{"name": "Leaves", "devices": "all"}]}
+        return await self.client.post(
+            f"/admin/plans/{plan['id']}/groups", json=body, headers=sent_headers or headers()
+        )
+
+    async def grouped(self, plan: dict[str, Any], *groups: dict[str, Any]) -> dict[str, Any]:
+        resp = await self.group(plan, *groups)
+        assert resp.status_code == 201, resp.text
+        return resp.json()
 
     async def again(self, plan: dict[str, Any], person: uuid.UUID = ADMIN):
         return await self.client.post(

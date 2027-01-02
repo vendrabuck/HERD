@@ -2,8 +2,9 @@
 
 Status: Accepted 2026-12-30. Slices 0 to 2 are built (sections 8.15 and
 8.17 of `docs/specs/ai-features.md`), and of slice 3 the route that proposes the structure of a
-template, the record of a confirm's steps, and plans that create a template, alone or with devices
-on it (sections 8.18 to 8.21 there), with the page for them; no plan holds a group yet. The owner decided D1 to D9 that day, all as
+template, the record of a confirm's steps, plans that create a template, alone or with devices
+on it, and new device groups for the devices of a plan (sections 8.18 to 8.22 there), with the
+page for all of it but the groups, which no page makes or shows yet. The owner decided D1 to D9 that day, all as
 recommended. "What this record adds to the decisions" lists what the owner was not asked. Two
 questions beside the nine were not answered; "Open questions" holds the working answer to
 each. No code in this document. Tracking issue: #2589.
