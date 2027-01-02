@@ -101,20 +101,31 @@ const PROGRESS_TEXT: Record<WiringLayer, { adding: string; removing: string }> =
   },
 };
 
+// An L2 row without a port is about the switch itself: the reservation's VLAN is not on it
+// yet, and no port of the reservation waits for it there (WIRE-STATUS-15).
+function isVlanOnSwitch(conn: WiringConnectionStatus): boolean {
+  return rowLayer(conn) === "l2" && conn.port == null;
+}
+
 // The row's layer-specific identity line: an L1 row names its port pair, an L2
 // row its member port and allocated VLAN (null while the allocation is parked),
-// an L3 row its pinned-route count.
+// or the VLAN alone, an L3 row its pinned-route count.
 function rowDetail(conn: WiringConnectionStatus): string {
   const layer = rowLayer(conn);
   if (layer === "l2") {
     const vlan = conn.vlan != null ? `VLAN ${conn.vlan}` : "VLAN unassigned";
-    return `port ${conn.port ?? "?"} ${vlan}`;
+    return isVlanOnSwitch(conn) ? `${vlan} on this switch` : `port ${conn.port} ${vlan}`;
   }
   if (layer === "l3") {
     const n = conn.route_count ?? 0;
     return n === 1 ? "1 route" : `${n} routes`;
   }
   return `${conn.port_a} to ${conn.port_b}`;
+}
+
+function progressText(conn: WiringConnectionStatus): string {
+  if (isVlanOnSwitch(conn)) return "Creating the VLAN on the switch.";
+  return PROGRESS_TEXT[rowLayer(conn)][conn.intended === "RELEASED" ? "removing" : "adding"];
 }
 
 // What to do about a FAILED row that a retry does not help, or null. Once the
@@ -135,7 +146,14 @@ function rowHint(conn: WiringConnectionStatus, frozen: boolean): string | null {
       "withheld field data can be driven again by an admin once that is fixed."
     );
   }
-  if (conn.retryable) return null;
+  if (conn.retryable) {
+    if (!isVlanOnSwitch(conn)) return null;
+    return (
+      "This switch is on the path between the reservation's ports, and its VLAN is not there " +
+      "yet, so devices on either side may not reach each other. HERD tries again a few times " +
+      "by itself."
+    );
+  }
   return (
     "This connection cannot be reapplied to hardware as recorded. Recovery is to re-save " +
     "the fork wiring, which re-resolves the path against current inventory, then retry."
@@ -201,7 +219,7 @@ function ConnectionRow({
       </div>
       {inProgress && (
         <p className="px-3 pb-2 text-xs text-gray-600">
-          {PROGRESS_TEXT[rowLayer(conn)][removing ? "removing" : "adding"]}
+          {progressText(conn)}
         </p>
       )}
       {isFailed && conn.last_error && (

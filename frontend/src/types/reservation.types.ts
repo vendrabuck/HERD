@@ -570,7 +570,8 @@ export interface WiringConnectionStatus {
   port_a?: string | null;
   port_b?: string | null;
   physical_connection_id?: string | null;
-  // L2 membership fields (present for layer "l2").
+  // L2 membership fields (present for layer "l2"). A row without a port is about the VLAN on
+  // the switch itself (WIRE-STATUS-15).
   port?: string | null;
   vlan_assignment_id?: string | null;
   vlan?: number | null;
