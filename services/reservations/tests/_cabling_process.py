@@ -40,8 +40,10 @@ class CablingProcess:
     """`url` is where it answers. `stop()` ends it and `start()` brings it back on the same
     port. `engine` connects to its schema, whose name is `schema_name`."""
 
-    def __init__(self, dsn: str, schema: str, engine: AsyncEngine, log_file: Path) -> None:
-        self._dsn, self._log_file = dsn, log_file
+    def __init__(
+        self, dsn: str, schema: str, engine: AsyncEngine, log_file: Path, reservations_url: str
+    ) -> None:
+        self._dsn, self._log_file, self._reservations_url = dsn, log_file, reservations_url
         self.schema_name, self.engine = schema, engine
         self._port = _free_port()
         self.url = f"http://127.0.0.1:{self._port}"
@@ -56,6 +58,7 @@ class CablingProcess:
             "SECRET_KEY": CABLING_SECRET_KEY,
             # Nothing listens there: no test here asks cabling for what inventory knows.
             "INVENTORY_SERVICE_URL": "http://127.0.0.1:9",
+            "RESERVATIONS_SERVICE_URL": self._reservations_url,
         }
         with self._log_file.open("ab") as log:
             self._process = subprocess.Popen(
@@ -74,15 +77,18 @@ class CablingProcess:
                         return
                 await asyncio.sleep(0.05)
 
-    def stop(self) -> None:
+    def stop(self, *, at_once: bool = False) -> None:
+        """End it: when its requests are answered, or `at_once`, as a crash would."""
         if self._process is not None:
-            self._process.terminate()
+            self._process.kill() if at_once else self._process.terminate()
             self._process.wait(timeout=30)
             self._process = None
 
 
 @asynccontextmanager
-async def cabling_process(dsn: str, log_file: Path) -> AsyncIterator[CablingProcess]:
+async def cabling_process(
+    dsn: str, log_file: Path, *, reservations_url: str = "http://127.0.0.1:9"
+) -> AsyncIterator[CablingProcess]:
     schema = f"{SCRATCH_PREFIX}cabling_{uuid.uuid4().hex[:12]}"
     assert re.fullmatch(r"[a-z0-9_]+", schema)
     engine = create_async_engine(
@@ -91,7 +97,7 @@ async def cabling_process(dsn: str, log_file: Path) -> AsyncIterator[CablingProc
     try:
         async with engine.begin() as conn:
             await conn.execute(text(f'CREATE SCHEMA "{schema}"'))
-        cabling = CablingProcess(dsn, schema, engine, log_file)
+        cabling = CablingProcess(dsn, schema, engine, log_file, reservations_url)
         try:
             await cabling.start()
             yield cabling
