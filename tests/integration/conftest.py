@@ -148,6 +148,37 @@ def event_loop():
     loop.close()
 
 
+@pytest.fixture(scope="session", autouse=True)
+def nothing_left_in_purpose_review():
+    """Fail a run on the AI mock that leaves a purpose suggestion no one dismissed.
+
+    Nothing classifies there by itself (`_purpose_backlog.py`), so each one left is a test's:
+    it asked for a suggestion and did not dismiss it, or restarted reservations without
+    holding the backlog. Later steps on the same stack read the Purpose Review page, and the
+    gate's purpose drain leaves a suggestion that was there before it. Compares with what the
+    run found, and does not look when the stack's database cannot be read from here."""
+    from _ai_helpers import ai_mock_active
+    from _purpose_backlog import suggestions_in_review
+
+    def read() -> "set[str] | None":
+        try:
+            return suggestions_in_review() if ai_mock_active() else None
+        except (AssertionError, pytest.skip.Exception):
+            return None
+
+    found = read()
+    yield
+    left = read()
+    if found is None or left is None:
+        return
+    new = sorted(left - found)
+    assert not new, (
+        f"{len(new)} purpose suggestion(s) left in Purpose Review by this run: {', '.join(new[:5])}"
+        "; dismiss what a test classifies, and call _purpose_backlog.hold_backlog() before a"
+        " restart of reservations"
+    )
+
+
 @pytest.fixture(scope="session")
 async def admin_tokens(base_url):
     return await _login(base_url, SEED_EMAIL, SEED_PASSWORD)
