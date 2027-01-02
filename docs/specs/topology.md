@@ -2359,12 +2359,13 @@ routes `GET` and `PUT /topologies/{id}`, `POST /pathfind/batch`,
   in another window, places nothing. \
   Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`onDrop`, `placeCanvasItem`, `isPaletteLocked`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorOwnerDeviceAccess.test.tsx` (`refuses a drop of a marked device with the reason, and takes the others`, `while %s, takes every device, and shows the line only after a failure`); `frontend/src/test/pages/TopologyEditorPage.ElementAttachAndDrop.test.tsx` (`dropping a device creates a deviceNode at the drop position`, `a device dropped onto an occupied spot still lands exactly on the pointer`, `dropping a device already on the canvas is a no-op (no duplicate node)`); `frontend/src/test/pages/TopologyEditorPage.KeyboardBuilding.test.tsx` (`a version preview withdraws Add to canvas and Connect selected and refuses a drop; Exit preview brings all three back`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`dropping a dynamic template creates one placeholder with count 1; re-dropping the same template is a no-op`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`dropping a network element creates a networkElementNode with a fresh client-minted UUID element id`, `allows multiple elements of the same type, unlike the one-placeholder-per-template rule`)
-- **TOPO-UI-5.** A line is refused with a toast when either end is a dynamic placeholder,
-  when both ends are network elements, or when two devices differ in topology type; a
-  device-to-element line opens the attach dialog instead of the wiring dialog. One
-  function holds these refusals, shared with "Connect selected" (TOPO-UI-16). \
-  Enforced in: `frontend/src/pages/TopologyEditorPage.tsx` (`isValidConnection`); `frontend/src/lib/canvasConnect.ts` (`connectionRefusal`) \
-  Pinned by: `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`refuses a connection to a placeholder with a toast and creates no edge`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`isValidConnection refuses element-to-element with the exact toast text and creates no edge`, `connecting a device to an element opens ElementAttachDialog with the right device and element props`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`refuses connecting two devices of different topology types with the exact toast text`)
+- **TOPO-UI-5.** A line is refused with a toast when either end is a dynamic placeholder or
+  a dynamic instance (TOPO-INST-6), when both ends are network elements, or when two devices
+  differ in topology type; a device-to-element line opens the attach dialog instead of the
+  wiring dialog. One function holds these refusals, shared with "Connect selected"
+  (TOPO-UI-16). \
+  Enforced in: `frontend/src/hooks/useLineRefusals.ts` (`useLineRefusals`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleConnect`); `frontend/src/lib/canvasConnect.ts` (`connectionRefusal`) \
+  Pinned by: `frontend/src/test/hooks/useLineRefusals.test.ts` (`is refused with the reason, %s to %s`, `is taken between two devices of one type and from a device to an element, in silence`); `frontend/src/test/pages/TopologyEditorDynamicPlaceholders.test.tsx` (`refuses a connection to a placeholder with a toast and creates no edge`); `frontend/src/test/pages/TopologyEditorNetworkElements.test.tsx` (`isValidConnection refuses element-to-element with the exact toast text and creates no edge`, `connecting a device to an element opens ElementAttachDialog with the right device and element props`); `frontend/src/test/pages/TopologyEditorPage.HistoryAndSave.test.tsx` (`refuses connecting two devices of different topology types with the exact toast text`)
 - **TOPO-UI-6.** A line shows red `uncabled port` when a chosen port has no cable, red
   `no path` when the batch pathfind finds none, and green with the hop count otherwise;
   pairs beyond 2000 go in sequential batches. \
@@ -3719,12 +3720,22 @@ reservation's fork opens read-only.
     save that comes before it (TOPO-INST-7). \
   Enforced in: `frontend/src/hooks/useCanvasDevicesHeld.ts` (`useCanvasDevicesHeld`); `frontend/src/hooks/useLiveEditCommit.tsx` (`devicesTakenOff`); `frontend/src/pages/TopologyEditorPage.tsx` (`staysOnCanvas`, `handleBeforeDelete`); `frontend/src/lib/instances.ts` (`withoutStaying`, `instancesStayText`, `clearCanvasText`); `frontend/src/lib/canvasNodes.ts` (`isInstanceDevice`, `isInstanceNode`); `frontend/src/hooks/useForkVersionPreview.ts` (`readRestoredDraft`); `frontend/src/lib/deviceSetAfterSave.ts` (`DEVICES_UNREAD_COMMIT_TEXT`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorInstances.test.tsx` (`leaves an instance where it is and says why, and a Commit takes nothing off`, `takes the physical devices of a selection and leaves its instances`, `Clear canvas leaves the instances, says so, and a Commit takes off the physical devices alone`, `after a restored version without them, which comes back on screen with them`, `after a restored version without them, when the draft cannot be read back`, `with a draft from an earlier visit without one the last version draws`, `when inventory %s as the page opened, and leaves it out of the Commit's read`, `sends nothing when inventory cannot be read, and the next Commit carries it out`, `a reservation that booked no instance asks inventory nothing more when a device leaves`); `frontend/src/test/lib/instances.test.ts` (`keeps the node that stays and the lines only it would have taken`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn`); `tests/e2e/test_reservation_instances_playwright.py` (`test_two_booked_instances_are_in_the_running_topology_and_stay_booked`)
-- **TOPO-INST-6.** An instance has no ports, and the editor offers no line to one: its node reads
-  `No ports`, shows no connection point, and none can be dragged from it. Connect selected with
-  an instance is refused with `Dynamic instances have no ports, so no line can be drawn to one`.
-  A line a canvas stored through the API holds is still drawn. \
-  Enforced in: `frontend/src/components/topology-editor/nodes/DeviceNode.tsx` (`KnownDeviceNode`); `frontend/src/lib/canvasConnect.ts` (`connectionRefusal`) \
-  Pinned by: `frontend/src/test/components/DeviceNode.test.tsx` (`a device whose connection type is %s: a line starts on it is %s`); `frontend/src/test/lib/instances.test.ts` (`is refused, to and from %s`, `is not offered by Connect selected, which says why`); `tests/e2e/test_reservation_instances_playwright.py` (`test_two_booked_instances_are_in_the_running_topology_and_stay_booked`)
+- **TOPO-INST-6.** The editor draws no line to an instance, and says why by its name (issue
+  #2673): `<name> has no network port HERD can connect.`, or `Unnamed device` for a name that
+  is empty or only white space. With two instances it names the source, which Connect selected
+  takes as the first in canvas order. A placeholder at the other end keeps its own sentence
+  (DYN-UI-12).
+  - Its node reads `No ports` and shows no connection point, so no line starts on it.
+  - A drag that ends on its box, or that React Flow takes to one of its hidden points, toasts
+    the sentence once, as it ends. So does a click on an instance after a click on another
+    node's connection point, the first such click only.
+  - Connect selected is off, and the live region that describes it reads the sentence, which
+    is how the keyboard and a screen reader meet it (TOPO-UI-16).
+  - None of them opens a dialog or adds a line. An AI proposal names no instance: it picks
+    from templates of type `device` only (AI-GEN-3).
+  - A line a canvas stored through the API holds is still drawn. \
+  Enforced in: `frontend/src/components/topology-editor/nodes/DeviceNode.tsx` (`KnownDeviceNode`); `frontend/src/lib/canvasConnect.ts` (`connectionRefusal`, `noPortRefusal`); `frontend/src/hooks/useLineRefusals.ts` (`useLineRefusals`) \
+  Pinned by: `frontend/src/test/components/DeviceNode.test.tsx` (`a device whose connection type is %s: a line starts on it is %s`); `frontend/src/test/lib/instances.test.ts` (`is refused by its name, to and from %s`, `names the first of two`, `leaves a placeholder its own sentence, both ways round`, `with a name that is %s never shows an id`, `is not offered by Connect selected, which names the first of two in canvas order`); `frontend/src/test/hooks/useLineRefusals.test.ts` (`from %s, near a handle it does not offer`, `anywhere on its box`, `with a finger, where the finger was lifted`, `say the sentence on an instance, and only for the first click on one`); `frontend/src/test/pages/TopologyEditorInstances.test.tsx` (`Connect selected with %s is off, described by the sentence, and draws nothing`, `a drag that ends on one, or two clicks, says the sentence and draws nothing`, `opens no dialog even when React Flow hands the page such a line`, `that the stored canvas holds is still drawn`); `tests/e2e/test_reservation_instances_playwright.py` (`test_two_booked_instances_are_in_the_running_topology_and_stay_booked`, `test_every_way_to_draw_a_line_to_an_instance_ends_with_its_name_and_no_line`)
 - **TOPO-UIFORK-13.** The port conflict dialog lists one row per conflict: `port <port>`,
   then `on <device>`, the device named through the batch device read the dialog sends
   while it is open, with no listing, so every device is named only as the viewer may

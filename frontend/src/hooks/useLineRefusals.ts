@@ -68,9 +68,7 @@ export function useLineRefusals(nodes: Node<CanvasNodeData>[]) {
 
   // A drag: the node whose handle React Flow took, else the one under the pointer.
   const onConnectEnd: OnConnectEnd = useCallback(
-    (event, { isValid, fromNode, toNode }) => {
-      if (!isValid) refuseInstance(fromNode?.id, toNode?.id ?? nodeIdUnder(event));
-    },
+    (event, { fromNode, toNode }) => refuseInstance(fromNode?.id, toNode?.id ?? nodeIdUnder(event)),
     [refuseInstance],
   );
 

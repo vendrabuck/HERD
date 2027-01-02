@@ -14,21 +14,27 @@ New Reservation, which names no topology. Then, from the reservation's own dialo
 - Clear canvas says that two stay, and leaves them.
 
 After the reservation is cancelled, View as-built names both, whose devices are gone.
+
+A second reservation holds two instances beside two physical devices (issue #2673,
+TOPO-INST-6). Each way a person can try to draw a line to an instance ends with one sentence
+that names it, and with no line and no dialog: a drag that ends on its box, or beside it, a
+click on a handle and then on the instance, and Connect selected, with the pointer and from
+the keyboard alone. A line between the two physical devices still opens the wiring dialog.
 """
 
 from __future__ import annotations
 
 import re
 import time
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 
 import pytest
 from playwright.sync_api import expect
 
 from .conftest import HOST_BASE_URL, pw_login, pw_token
-from .editor_checks import pointer_target, wait_canvas_ready
-from .editor_lab import Cleanup, Lab, StackApi
-from .test_live_edit_older_canvas_playwright import _dynamic_template, _wait_until
+from .editor_checks import pointer_drag, pointer_target, wait_canvas_ready
+from .editor_lab import Cleanup, Lab, StackApi, device_node
+from .test_live_edit_older_canvas_playwright import _dynamic_template, _open, _wait_until
 from .test_live_edit_removal_playwright import _commit
 from .test_version_view_writes_playwright import _is_draft_put, _move_node
 
@@ -180,3 +186,145 @@ def test_two_booked_instances_are_in_the_running_topology_and_stay_booked(pw_pag
         finally:
             refusals = [refusal for path in reversed(made) if (refusal := api.delete(path))]
             assert refusals == [], refusals
+
+
+def _no_port(name: str) -> str:
+    """The refusal, its name between the two characters that isolate its direction."""
+    return f"\u2068{name}\u2069 has no network port HERD can connect."
+
+
+def _before(nodes, one, two) -> bool:
+    """Whether `one` is drawn before `two`, which is their order on the canvas."""
+    ids = nodes.evaluate_all("(all) => all.map((n) => n.dataset.id)")
+    return ids.index(one.get_attribute("data-id")) < ids.index(two.get_attribute("data-id"))
+
+
+def _focus_and_select(page, node, key: str) -> None:
+    node.focus()
+    page.keyboard.press(key)
+    expect(node).to_have_class(re.compile(r"\bselected\b"))
+
+
+def test_every_way_to_draw_a_line_to_an_instance_ends_with_its_name_and_no_line(pw_page):
+    page = pw_page
+    pw_login(page)
+    token = pw_token(page)
+    assert token, "no access token in localStorage after the sign-in"
+    api = StackApi(token)
+    lab = Lab(api, "noline")
+    cleanup = Cleanup(api)
+    made: list[str] = []
+    rid = None
+    machines: list[str] = []
+    try:
+        lab.build(cables=0)
+        template_id = _dynamic_template(lab, made)
+        drawn = [device_node("n-a", lab.a, 200, 240), device_node("n-b", lab.b, 200, 480)]
+        topology = cleanup.topology(lab.name("topo"), {"nodes": drawn, "edges": []})
+        now = datetime.now(timezone.utc)
+        rid = api.call(
+            "POST",
+            "/reservations/",
+            json={
+                "device_ids": [lab.a.id, lab.b.id],
+                "dynamic_requests": [{"template_id": template_id}] * 2,
+                "topology_id": topology,
+                "purpose": lab.name("res"),
+                "start_time": now.isoformat(),
+                "end_time": (now + timedelta(hours=1)).isoformat(),
+            },
+        ).json()["id"]
+        cleanup.reservation_ids.append(rid)
+
+        def reservation() -> dict:
+            return api.call("GET", f"/reservations/{rid}").json()
+
+        _wait_until(lambda: reservation()["status"] == "ACTIVE", "never became ACTIVE")
+        machines = [d for d in reservation()["device_ids"] if d not in (lab.a.id, lab.b.id)]
+        assert len(machines) == 2
+        names = [api.call("GET", f"/inventory/devices/{d}").json()["name"] for d in machines]
+
+        _open(page, f"{HOST_BASE_URL}/topology/{topology}?reservationId={rid}", 4)
+        nodes = page.locator(".react-flow__node")
+        one, two = (nodes.filter(has_text=name) for name in names)
+        node_a, node_b = (page.locator(f'.react-flow__node[data-id="n-{x}"]') for x in "ab")
+        handle = node_a.locator('.react-flow__handle[data-handleid="right"]')
+        toasts = page.get_by_role("status")
+        dialog = page.locator("dialog[open]")
+
+        def refused(name: str) -> None:
+            expect(toasts).to_have_text([_no_port(name)], timeout=WAIT_MS)
+            expect(page.locator(".react-flow__edge")).to_have_count(0)
+            expect(page.locator(".react-flow__connection")).to_have_count(0)
+            expect(dialog).to_have_count(0)
+            expect(toasts).to_have_count(0, timeout=WAIT_MS)
+
+        # A drag to the middle of its box, where no connection point is near.
+        pointer_drag(page, handle, one)
+        refused(names[0])
+
+        # A drag that stops just outside the box, beside a point the node does not show.
+        box = two.bounding_box()
+        assert box
+        page.mouse.move(*pointer_target(handle))
+        page.mouse.down()
+        page.mouse.move(box["x"] - 4, box["y"] + box["height"] / 2, steps=8)
+        page.mouse.up()
+        refused(names[1])
+
+        # A click on a connection point starts a line too; the next click ends it.
+        page.mouse.click(*pointer_target(handle))
+        page.mouse.click(*pointer_target(one))
+        refused(names[0])
+
+        # No line starts on an instance: a drag from it moves it.
+        expect(nodes.locator(".react-flow__handle.connectable")).to_have_count(8)
+        expect(one.locator(".react-flow__handle.connectable")).to_have_count(0)
+
+        # Connect selected, with the pointer: an instance and a physical device.
+        button = page.get_by_role("button", name="Connect selected", exact=True)
+        page.mouse.click(*pointer_target(node_a))
+        page.keyboard.down("Control")
+        page.mouse.click(*pointer_target(one))
+        page.keyboard.up("Control")
+        expect(button).to_have_accessible_description(_no_port(names[0]))
+        expect(button).to_have_attribute("aria-disabled", "true")
+
+        # And from the keyboard alone: two instances, then the button itself.
+        _focus_and_select(page, two, "Enter")
+        _focus_and_select(page, one, "Control+Enter")
+        first = names[0] if _before(nodes, one, two) else names[1]
+        expect(button).to_have_accessible_description(_no_port(first))
+        button.focus()
+        page.keyboard.press("Enter")
+        expect(dialog).to_have_count(0)
+        expect(page.locator(".react-flow__edge")).to_have_count(0)
+        expect(toasts).to_have_count(0)
+
+        # The other direction: two physical devices are connected as ever.
+        pointer_drag(
+            page,
+            node_a.locator('.react-flow__handle[data-handleid="bottom"]'),
+            node_b.locator('.react-flow__handle[data-handleid="top"]'),
+        )
+        expect(dialog).to_contain_text(lab.b.name)
+        expect(toasts).to_have_count(0)
+    finally:
+        try:
+            cleanup.close()
+            if machines:
+                _wait_until(
+                    lambda: (
+                        api.call(
+                            "POST", "/inventory/devices/batch", json={"device_ids": machines}
+                        ).json()["items"]
+                        == []
+                    ),
+                    "the instances' devices were not deleted",
+                )
+        finally:
+            try:
+                refusals = [refusal for path in reversed(made) if (refusal := api.delete(path))]
+                assert refusals == [], refusals
+            finally:
+                lab.teardown()
