@@ -11,6 +11,8 @@ transaction:
   once it commits, or stores its device when it rolls back;
 - a create whose generated name is taken rolls back, gives the request up, and claims it
   again before the next name: a close that got in between refuses it;
+- a delete of a request's device takes the request before the device, as a create does, so
+  the two cannot wait for each other;
 - creates of one request, closes of it, and internal deletes of its device, all at once:
   nobody deadlocks, and after the last close and delete no device is left.
 
@@ -245,6 +247,32 @@ async def test_a_create_claims_the_request_again_for_its_next_name(lab):
     else:
         assert created == found
         assert await lab.devices(request_id) == [found]
+
+
+async def test_a_delete_takes_the_request_before_the_device(lab):
+    """A create has claimed the request and waits to store its name, and the request has a
+    device meanwhile. The delete of that device waits for the create before it touches the
+    device's row: the other way round, the create would wait for that row in its turn."""
+    request_id, reservation_id = lab.request(), uuid.uuid4()
+    name = generated_device_name(f"pg-live-request-{lab.tag}", reservation_id, 1)
+    async with lab.sessions() as holder:
+        holder.add(_instance(name, lab.template_id, None))
+        await holder.flush()
+        create, create_pid = lab.start(lab.create(request_id, None, reservation_id))
+        await lab.blocked(create_pid)
+        async with lab.sessions() as s:
+            there = _instance(f"pg-live-request-{lab.tag}-there", lab.template_id, request_id)
+            s.add(there)
+            await s.commit()
+        remove, remove_pid = lab.start(lambda s: delete_dynamic_instance_device(s, there.id))
+        await lab.blocked(remove_pid)
+        await holder.rollback()
+    created, removed = await asyncio.gather(create, remove, return_exceptions=True)
+    assert removed == "deleted"
+    # The create's insert is refused, since the request has a device; it then finds that
+    # device, or the request closed if the delete was quicker.
+    assert created == there.id or getattr(created, "status_code", None) == 410, created
+    assert await lab.devices(request_id) == []
 
 
 # Two deletes that read the device before either deleted it: the second changes no row, and

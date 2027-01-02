@@ -140,6 +140,9 @@ LISTED: dict[str, dict[str, str]] = {
         _CABLING + "test_topology_save_precondition_live_pg.py": (
             "topologies; nothing reads them on a timer"
         ),
+        _EXECUTION + "test_an_instances_device_goes_with_its_teardown_live_pg.py": (
+            "instance rows and runs; no loop selects either"
+        ),
         _EXECUTION + "test_dynamic_instance_hypervisor_live_pg.py": (
             "instance rows and runs; no loop selects either"
         ),
@@ -158,6 +161,7 @@ LISTED: dict[str, dict[str, str]] = {
         _INVENTORY + "test_device_status_batch_live_pg.py": "no apply job and no event",
         _INVENTORY + "test_driver_archive_races_live_pg.py": "no apply job and no event",
         _INVENTORY + "test_dynamic_template_instance_lock_live_pg.py": "no apply job and no event",
+        _INVENTORY + "test_instance_requests_live_pg.py": "no apply job and no event",
         _INVENTORY + "test_live_ledger_hold_live_pg.py": "no apply job and no event",
         _INVENTORY + "test_unnamed_template_fields_live_pg.py": "no apply job and no event",
         "services/notifications/tests/test_notification_title_width_live_pg.py": (
