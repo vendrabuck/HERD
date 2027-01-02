@@ -38,6 +38,7 @@ from sqlalchemy import func, select, update
 
 from tests._plan_world import (
     ADMIN,
+    CHANGED_SINCE,
     OTHER_ADMIN,
     TEMPLATE_ID,
     TYPED,
@@ -1062,6 +1063,40 @@ class TestTheTemplateAfterTheDevices:
         assert _ends(done)[0][0] == ("not_tried", groups.NO_DEVICE_CREATED_TEXT)
         assert done["problem"] == (TEMPLATE_CHANGED_MEANWHILE_TEXT if creates_template else None)
         assert _sent(world)[-1] == "devices" and (await world.get(made)).json() == done
+
+    @pytest.mark.parametrize("creates_template", [False, True])
+    async def test_a_template_changed_between_two_devices_refuses_the_rest(
+        self, world, creates_template
+    ):
+        """The import of a plan with groups names the template as it was read, so the rows after
+        the change are refused. The groups of a stored template get the devices before it."""
+        made = await world.grouped(await _plan(world, creates_template=creates_template))
+        read, refusal = [], CHANGED_SINCE.format(name="Leaf")
+
+        def meanwhile(_sent, honest):
+            on = [*world.inventory.templates.values(), world.inventory.template][0]
+            read.append((on["id"], on["updated_at"]))
+            on |= {"updated_at": "2030-01-01T00:00:00Z", "modified_by": str(OTHER_ADMIN)}
+            del world.inventory.devices["leaf-02"]
+            rows = honest.json()["rows"]
+            rows[1] |= {"action": "reject", "reason": refusal}
+            return httpx.Response(200, json={"dry_run": False, "rows": rows})
+
+        world.inventory.on_import = meanwhile
+        done = (await world.confirm_all(made)).json()
+        [sent] = [sent for sent in world.inventory.imports if not sent.dry_run]
+        assert [sent.template] == read
+        assert outcomes(done) == [CREATED, ("refused", refusal)]
+        not_created = ("not_tried", groups.DEVICE_NOT_CREATED_TEXT)
+        if creates_template:
+            [(group, members)] = _ends(done)
+            assert group == ("not_tried", groups.TEMPLATE_CHANGED_NO_GROUP_TEXT)
+            assert done["problem"] == TEMPLATE_CHANGED_MEANWHILE_TEXT
+            assert members == [("not_tried", groups.NO_GROUP_TEXT), not_created]
+        else:
+            assert _ends(done) == [(CREATED, [CREATED, not_created])] and done["problem"] is None
+            assert world.inventory.members("Leaves") == ["leaf-01"]
+        assert (await world.get(made)).json() == done
 
     async def test_a_stored_template_changed_after_its_devices_stops_no_group(self, world):
         made = await world.grouped(await _plan(world))
