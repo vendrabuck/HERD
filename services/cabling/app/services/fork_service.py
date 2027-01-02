@@ -216,7 +216,28 @@ async def create_fork(
     existing = await _fork_of(db, reservation_id)
     if existing is not None:
         return existing
+    return await _make_fork(
+        db,
+        reservation_id,
+        parent_topology_id,
+        parent_version_id,
+        member_device_ids,
+        created_by,
+        device_set_number,
+    )
 
+
+async def _make_fork(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    parent_topology_id: uuid.UUID | None,
+    parent_version_id: uuid.UUID | None,
+    member_device_ids: set[uuid.UUID],
+    created_by: str,
+    device_set_number: int | None,
+) -> ReservationFork:
+    """The fork of a reservation that had none when ``create_fork`` looked, or the one
+    another create made meanwhile."""
     parent_canvas, pinned_version_id = await _resolve_parent_canvas(
         db, parent_topology_id, parent_version_id
     )
