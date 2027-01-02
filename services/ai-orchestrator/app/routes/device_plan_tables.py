@@ -2,7 +2,8 @@
 
 Both take the table as a file part, read it, and store none of it; `POST /table/columns`
 answers its columns and asks nobody, `POST /table` makes the plan of a table whose header line
-the request names. The model, the provider, and the caller's daily tokens are needed only when
+the request names. The devices go on a stored template, or on the one an open plan creates
+(issue #2622). The model, the provider, and the caller's daily tokens are needed only when
 it brings no `mapping`.
 """
 

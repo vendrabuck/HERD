@@ -1176,6 +1176,14 @@ AGAIN = {
         "refused",
         "template_name_taken",
     ),
+    # Judged for what it is, and not for whether a device could be made on it.
+    "refused, a dynamic one there": (
+        _no,
+        _clear,
+        _theirs(template_type="dynamic"),
+        "refused",
+        "template_name_taken",
+    ),
     "lost, none there": (
         lambda *_: httpx.ReadTimeout("x"),
         _clear,

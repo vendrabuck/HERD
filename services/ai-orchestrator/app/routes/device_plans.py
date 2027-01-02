@@ -1,6 +1,6 @@
-"""The administrator's assistant: plans of devices, and drafting one from a description
-(ADR 0020, #2592). Drafting one from a table is in `device_plan_tables.py`, and planning a
-new template in `device_plan_templates.py`.
+"""The administrator's assistant: plans of devices, and drafting one from a description, on a
+stored template or on the one a plan creates (ADR 0020, #2592, #2622). Drafting one from a table
+is in `device_plan_tables.py`, and planning a new template in `device_plan_templates.py`.
 
 Every route is refused while `ai_admin_assistant_enabled` is off, then needs the admin
 role. Drafting and refining ask the model, so they need a configured provider and count

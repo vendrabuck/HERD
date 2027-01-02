@@ -239,7 +239,8 @@ async def refine(
     await end_read_transaction(db)
     earlier = plan.rows
     if plan.new_template is None:
-        basis = await _basis_of(person, plan, plan.template_id)
+        template = await _template_of(person, plan, plan.template_id)
+        basis = _on_a_stored_template(plan, plan.template_id, template)
     else:
         basis = _on_its_own_template(plan, plan.topology_type)
     shown, cut = masked_text(remark)
@@ -298,9 +299,10 @@ async def again(db: AsyncSession, person: Person, plan_id: uuid.UUID) -> DeviceP
     return await rehearse_and_store(db, person, basis, rows, "", [])
 
 
-async def _basis_of(person: Person, plan: DevicePlan, template_id: uuid.UUID) -> Basis:
-    """The stored template as it is now, and the rest as the plan has it."""
-    template = await _template_of(person, plan, template_id)
+def _on_a_stored_template(
+    plan: DevicePlan, template_id: uuid.UUID, template: Mapping[str, Any]
+) -> Basis:
+    """A stored template as inventory answered it now, and the rest as the plan has it."""
     return Basis(
         template_id,
         template,
@@ -317,13 +319,14 @@ async def _basis_to_plan_again(person: Person, plan: DevicePlan) -> Basis:
     planned again only where inventory has none of the name and never said that it created it."""
     template_id = stored_template_id(plan)
     if template_id is not None:
-        return await _basis_of(person, plan, template_id)
+        template = await _template_of(person, plan, template_id)
+        return _on_a_stored_template(plan, template_id, template)
     planned = PlannedTemplate.read(plan.new_template)
     found = await _template_named(person, planned.name)
     if found is not None:
-        basis = await _basis_of(person, plan, found.id)
-        if is_as_planned(planned, basis.template):
-            return basis
+        template = await _template_of(person, plan, found.id)
+        if is_as_planned(planned, template):
+            return _on_a_stored_template(plan, found.id, template)
         raise PlanRefused(
             409,
             "template_name_taken",
