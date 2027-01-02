@@ -29,6 +29,11 @@ selector = 'role=dialog[name="Reservation" s] >> text="ACTIVE"'
 action = "expect"
 selector = 'role=group[name="Activity through HERD" s] >> role=table'
 
+# The names under Devices are links once the dialog's batch read has answered (RES-VIEW-12).
+[[steps]]
+action = "expect"
+selector = 'role=listitem >> role=link[name=/^client-vm/] >> nth=1'
+
 # No pin names its mark: the size rule gives the tabs and the drop-down plain pins, the
 # two tall full-width groups (8, 9) brackets on their right edge, and the dynamic
 # instances group (10), whose 40 px height is under a bracket's 64, a plain pin.
