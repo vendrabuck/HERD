@@ -67,7 +67,7 @@ from herd_common.upstream_body import (
     is_uuid_text,
     read_json_body,
 )
-from sqlalchemy import and_, not_, or_, select, update
+from sqlalchemy import not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -253,9 +253,8 @@ def _keeps_its_number_in_use():
 
 def number_held(model=VlanAssignment):
     """SQL: a RELEASED allocation whose number still counts as in use, because its VLAN is being
-    deleted from a switch (WIRE-VLAN-14)."""
-    now = datetime.now(timezone.utc)
-    return and_(model.status == "RELEASED", model.number_held_until > now)
+    deleted from a switch (WIRE-VLAN-14). An ACTIVE one never has the time."""
+    return model.number_held_until > datetime.now(timezone.utc)
 
 
 def delete_targets(row: VlanAssignment) -> list[str]:

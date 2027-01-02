@@ -72,6 +72,24 @@ async def test_a_delete_that_is_given_up_frees_the_number(stage, how):
     await a_delete_given_up_frees_the_number(stage, how)
 
 
+@pytest.mark.parametrize("how", ["a_delete_refused", "the_number_is_in_use_there"])
+async def test_an_undo_that_is_given_up_ends_its_hold(stage, how):
+    """The create's switch stays listed on the released allocation."""
+    drive, change = await CALLERS["an_undo"](stage), GIVEN_UP[how][0]
+
+    async def _at(step):
+        if step == "released":
+            await change(stage)
+        else:
+            assert claim_is_live(await stage.held_until())
+
+    with stage.stopped(_at):
+        await drive()
+    assert await stage.held_until() is None
+    assert await stage.listed() == ([stage.s1], [stage.s1])
+    assert stage.vlans == {(stage.s1, stage.vlan)}
+
+
 @pytest.mark.parametrize("caller", ["a_save", "the_check_of_ended_reservations", "an_undo"])
 async def test_a_pass_that_is_cut_off_frees_the_number_by_its_time(caller):
     first = index = 1 if caller == "an_undo" else 0  # from the first step that holds the number
