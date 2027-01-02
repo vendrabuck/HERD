@@ -1616,6 +1616,21 @@ async def _reattempt_l3_rows(
     return outcomes
 
 
+def _set_aside(rows: list, outcome_of, frozen: bool, results: list[dict]) -> list:
+    """The rows of one ledger a manual retry may drive. Each other one is reported in `results`
+    without a driver call: a build cannot be reattempted for a dead reservation, while its
+    release-direction rows are still processed, and a pinned reason is not retryable."""
+    retryable = []
+    for row in rows:
+        if frozen and row.intended != "RELEASED":
+            results.append(outcome_of(row, "frozen"))
+        elif is_retryable_failure(row.last_error):
+            retryable.append(row)
+        else:
+            results.append(outcome_of(row, "not_retryable"))
+    return retryable
+
+
 async def reattempt_reservation(
     reservation_id: uuid.UUID | str,
     get_db_session,
@@ -1670,34 +1685,9 @@ async def reattempt_reservation(
         raise WiringReservationFrozen(res_str)
 
     results: list[dict] = []
-    retryable: list[L1ConnectionAssignment] = []
-    for row in failed:
-        if frozen and row.intended != "RELEASED":
-            # A build cannot be reattempted for a dead reservation; report it without
-            # a driver call while the release-direction rows below are still processed.
-            results.append(_outcome(row, "frozen"))
-        elif is_retryable_failure(row.last_error):
-            retryable.append(row)
-        else:
-            results.append(_outcome(row, "not_retryable"))
-
-    retryable_l2: list[L2PortAssignment] = []
-    for row in failed_l2:
-        if frozen and row.intended != "RELEASED":
-            results.append(_l2_outcome(row, "frozen"))
-        elif is_retryable_failure(row.last_error):
-            retryable_l2.append(row)
-        else:
-            results.append(_l2_outcome(row, "not_retryable"))
-
-    retryable_l3: list[RouteAssignment] = []
-    for row in failed_l3:
-        if frozen and row.intended != "RELEASED":
-            results.append(_l3_outcome(row, "frozen"))
-        elif is_retryable_failure(row.last_error):
-            retryable_l3.append(row)
-        else:
-            results.append(_l3_outcome(row, "not_retryable"))
+    retryable = _set_aside(failed, _outcome, frozen, results)
+    retryable_l2 = _set_aside(failed_l2, _l2_outcome, frozen, results)
+    retryable_l3 = _set_aside(failed_l3, _l3_outcome, frozen, results)
 
     # Per-row drive claim (issue #817): a row the background tick is already driving is
     # reported "in_progress" without a driver call. The unfiltered per-reservation
@@ -2043,42 +2033,29 @@ async def run_wiring_retry_tick(
             frozen_cache[res_id] = bool(state is not None and state.frozen)
         return frozen_cache[res_id]
 
-    to_retry: list[L1ConnectionAssignment] = []
-    to_retry_l2: list[L2PortAssignment] = []
-    to_retry_l3: list[RouteAssignment] = []
-    # The second line behind the selects (issue #1190). The selects already apply both
-    # rules below, so the frozen check fires only for a reservation frozen after the
-    # select ran, and the reason check only if the select and is_retryable_failure ever
-    # disagree. A row skipped here is not changed by the skip. A freeze is never
-    # undone, so the next tick's select excludes a frozen-check skip and it takes a
-    # batch slot at most once. A reason-check skip would mean the select is wrong, and
-    # the select would return that row again; the parity tests pin that it cannot.
-    for row in due:
-        if not is_retryable_failure(row.last_error):
-            stats["skipped_not_retryable"] += 1
-            continue
-        # Direction-scoped freeze: only a BUILD-direction row is skipped on a frozen
-        # reservation; a RELEASE-direction row is still retried (issue #369).
-        if row.intended != "RELEASED" and await _is_frozen(row.reservation_id):
-            stats["skipped_frozen"] += 1
-            continue
-        to_retry.append(row)
-    for row in due_l2:
-        if not is_retryable_failure(row.last_error):
-            stats["skipped_not_retryable"] += 1
-            continue
-        if row.intended != "RELEASED" and await _is_frozen(row.reservation_id):
-            stats["skipped_frozen"] += 1
-            continue
-        to_retry_l2.append(row)
-    for row in due_l3:
-        if not is_retryable_failure(row.last_error):
-            stats["skipped_not_retryable"] += 1
-            continue
-        if row.intended != "RELEASED" and await _is_frozen(row.reservation_id):
-            stats["skipped_frozen"] += 1
-            continue
-        to_retry_l3.append(row)
+    async def _second_line(rows: list) -> list:
+        # The second line behind the selects (issue #1190). The selects already apply both
+        # rules below, so the frozen check fires only for a reservation frozen after the
+        # select ran, and the reason check only if the select and is_retryable_failure ever
+        # disagree. A row skipped here is not changed by the skip. A freeze is never
+        # undone, so the next tick's select excludes a frozen-check skip and it takes a
+        # batch slot at most once. A reason-check skip would mean the select is wrong, and
+        # the select would return that row again; the parity tests pin that it cannot.
+        kept = []
+        for row in rows:
+            if not is_retryable_failure(row.last_error):
+                stats["skipped_not_retryable"] += 1
+            # Direction-scoped freeze: only a BUILD-direction row is skipped on a frozen
+            # reservation; a RELEASE-direction row is still retried (issue #369).
+            elif row.intended != "RELEASED" and await _is_frozen(row.reservation_id):
+                stats["skipped_frozen"] += 1
+            else:
+                kept.append(row)
+        return kept
+
+    to_retry = await _second_line(due)
+    to_retry_l2 = await _second_line(due_l2)
+    to_retry_l3 = await _second_line(due_l3)
 
     if to_retry:
         try:

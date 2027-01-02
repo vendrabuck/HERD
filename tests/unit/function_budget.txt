@@ -96,11 +96,9 @@ services/execution/app/services/wiring_retry_service.py::_reattempt_l3_rows 174 
 
 services/execution/app/services/wiring_retry_service.py::_reattempt_rows 130 36 2537e5cd
 
-services/execution/app/services/wiring_retry_service.py::reattempt_reservation 72 39 fba30d44
+services/execution/app/services/wiring_retry_service.py::reattempt_reservation 51 27 a56285b2
 
 services/execution/app/services/wiring_retry_service.py::redrive_pinned_releases 52 32 f76caeb8
-
-services/execution/app/services/wiring_retry_service.py::run_wiring_retry_tick 110 23 70010c07
 
 services/integration/app/services/delivery.py::deliver_one 129 7 176448d7
 
