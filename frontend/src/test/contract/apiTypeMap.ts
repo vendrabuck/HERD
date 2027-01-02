@@ -387,6 +387,7 @@ export const API_TYPE_MAP: ApiTypeMap = {
       "acl.CheckRequest",
       "ai.Body_draft_plan_from_table_admin_plans_table_post",
       "ai.Body_read_table_columns_admin_plans_table_columns_post",
+      "ai.DraftDevicesRequest",
       "ai.InternalClassifyRequest",
       "auth.AddMemberRequest",
       "auth.BulkUserGroupsRequest",
