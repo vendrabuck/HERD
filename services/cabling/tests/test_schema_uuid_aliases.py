@@ -138,15 +138,23 @@ def test_connection_response_round_trips_from_uuid_and_string():
 def test_fabric_response_round_trips_from_uuid_and_string():
     device_id = uuid.uuid4()
     fabric_id = uuid.uuid4()
-    from_uuid = FabricResponse(device_id=device_id, fabric_id=fabric_id, component_size=3)
+    from_uuid = FabricResponse(
+        device_id=device_id, fabric_id=fabric_id, component_size=1, device_ids=[device_id]
+    )
     assert from_uuid.model_dump() == {
         "device_id": str(device_id),
         "fabric_id": str(fabric_id),
-        "component_size": 3,
+        "component_size": 1,
+        "device_ids": [str(device_id)],
     }
 
     from_str = FabricResponse.model_validate(
-        {"device_id": str(device_id), "fabric_id": str(fabric_id), "component_size": 3}
+        {
+            "device_id": str(device_id),
+            "fabric_id": str(fabric_id),
+            "component_size": 1,
+            "device_ids": [str(device_id)],
+        }
     )
     assert from_str.device_id == device_id
     assert from_str.model_dump()["device_id"] == str(device_id)

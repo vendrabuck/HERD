@@ -54,7 +54,7 @@ TABLE = [
     ("ACTIVE", False, "joined", S3, False, False),
     ("ACTIVE", False, "owes_its_removal", S1, True, True),
     ("ACTIVE", False, "owes_its_removal", S3, False, False),
-    ("ACTIVE", False, "pending_join", S1, False, False),
+    ("ACTIVE", False, "pending_join", S1, True, True),
     ("ACTIVE", False, "pending_join", S3, False, False),
     ("ACTIVE", False, "settled", S1, False, False),
     ("ACTIVE", False, "settled", S3, False, False),
