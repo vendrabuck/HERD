@@ -440,12 +440,12 @@ neither changing storage, the eligibility marker, or any response shape.
 
    Amended by issue #2648: a 429 or a 502 does not say whose it is, so the
    orchestrator now sends a fixed word, `reason`, beside the detail. A row's own
-   refusal (an answer that cannot be used, a model that ran out of time, the
-   owner's spent quota) is counted like a timeout and the tick goes on; only a
-   provider that could not be asked is still `transient`. The price is point 2's
-   sustained 429: a row whose owner stays over the quota uses up its attempts and
-   waits for the backfill, where before it stopped every other owner's rows until
-   the day ended. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
+   refusal (an answer that cannot be used, a model that ran out of time) is
+   counted like a timeout and the tick goes on; only a provider that could not be
+   asked is still `transient`. The owner's spent quota is a third kind: point 2's
+   sustained 429 still costs no row an attempt, and it no longer stops the rows of
+   other owners until the day ends, since the tick leaves out the rows of an owner
+   it has just seen refused. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
    `_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES`.
 
    Owner-based metering of the internal pass (phase 2 amendment, unchanged

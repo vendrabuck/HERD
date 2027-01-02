@@ -89,8 +89,9 @@ OUTCOME_WORDS = frozenset(
 
 # The outcomes RES-PURPOSE-6 says end the tick.
 TICK_ENDING = frozenset({"feature_off", "transient", "forbidden"})
-# The outcomes RES-PURPOSE-7 says count one attempt on the row.
-COUNTS_AN_ATTEMPT = frozenset({"timeout", "failed", "unusable", "model_timeout", "owner_quota"})
+# The outcomes RES-PURPOSE-7 says count one attempt on the row. `owner_quota` is in neither
+# set: the row waits, and the rows of other owners are asked for.
+COUNTS_AN_ATTEMPT = frozenset({"timeout", "failed", "unusable", "model_timeout"})
 
 # Every (reason, status) ai-orchestrator's internal route refuses with, and the outcome.
 REFUSALS_WITH_A_REASON = (

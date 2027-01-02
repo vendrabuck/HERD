@@ -137,15 +137,17 @@ The reconciler's outcome taxonomy, all documented in
   (a mixed-version deployment where reservations was upgraded first and the
   running orchestrator does not expose this route yet). Ends the tick; no
   attempt counted.
-- `unusable`, `model_timeout`, `owner_quota` (issue #2648): a 429, 502, or 503
-  whose `reason` says that the refusal is this row's own or its owner's: the
-  model answered and the answer cannot be used (`answer_unusable`,
-  `answer_cut`), its request ran out of time (`model_timeout`), or the owner's
-  daily quota is spent (`owner_quota`). Increments `purpose_classify_attempts`
-  and the tick continues: each can come back at every tick, and before, the
-  first such row stopped the classification of every row behind it. A row
-  whose owner's quota stays spent for `purpose_classify_max_attempts` ticks is
-  left alone, and needs Classify now or the backfill once the quota is back.
+- `unusable`, `model_timeout` (issue #2648): a 502 or 503 whose `reason` says
+  that the refusal is this row's own: the model answered and the answer cannot
+  be used (`answer_unusable`, `answer_cut`), or its request ran out of time
+  (`model_timeout`). Increments `purpose_classify_attempts` and the tick
+  continues: each can come back at every tick, and before, the first such row
+  stopped the classification of every row behind it.
+- `owner_quota` (issues #706 and #2648): a 429 whose `reason` is `owner_quota`,
+  the owner's spent daily quota. No attempt is counted, since the refusal comes
+  before any model is asked and ends with the day, and the tick continues with
+  the rows of other owners. The owner's rows are classified by the first ticks
+  after the quota is back.
 - `transient`: 429/502/503/504 with any other `reason` or none (the
   provider's own error or rate limit, an outage, no provider configured), or
   any transport error OTHER than a timeout. Ends the tick; no attempt counted,

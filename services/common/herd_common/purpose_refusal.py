@@ -13,10 +13,11 @@ from enum import StrEnum
 
 
 class PurposeRefusal(StrEnum):
-    # A model request of this ask was answered, or the ask is the owner's to pay for.
+    # A model request of this ask was answered, or ran out of time.
     ANSWER_UNUSABLE = "answer_unusable"
     ANSWER_CUT = "answer_cut"
     MODEL_TIMEOUT = "model_timeout"
+    # The owner's daily quota is spent: no model was asked, and it ends with the day.
     OWNER_QUOTA = "owner_quota"
     # No model request of this ask was answered, for a reason no reservation has a part in.
     NOT_CONFIGURED = "not_configured"

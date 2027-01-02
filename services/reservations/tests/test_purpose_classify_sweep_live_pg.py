@@ -195,7 +195,7 @@ async def test_another_writer_between_the_question_and_the_count_loses_nothing(s
         async with sessions() as s:
             await s.execute(write.where(Reservation.id == rid))
             await s.commit()
-        return _refused("owner_quota", 429)
+        return _refused("answer_unusable", 502)
 
     with _orchestrator(answer):
         await _run_purpose_classify_reconcile()

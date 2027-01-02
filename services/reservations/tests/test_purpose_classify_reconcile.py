@@ -694,12 +694,15 @@ async def test_classify_one_maps_each_answer_to_its_outcome(answer):
 @pytest.mark.parametrize("answer", ANSWERS, ids=ANSWER_IDS)
 async def test_reconcile_ends_or_continues_the_tick_by_answer(answer):
     """RES-PURPOSE-6 and RES-PURPOSE-7 at the sweep: two eligible rows, the older one
-    answered with the case's answer and the newer one with a suggestion. An answer
+    answered with the case's answer and the newer one, of another owner, with a
+    suggestion. An answer
     that ends the tick leaves one call made and both rows as they were; any other
     answer is applied to the older row only, and the newer row is classified in the
     same tick."""
     first = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10))
-    second = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=5))
+    second = await _insert(
+        purpose_classify_requested_at=NOW - timedelta(minutes=5), user_id=uuid.uuid4()
+    )
     first_before, second_before = await _snapshot(first), await _snapshot(second)
 
     sent: list[str] = []
@@ -944,7 +947,7 @@ def test_a_body_too_deep_with_another_problem_is_refused_too_deep(other, where):
 # --- Issue #2648: one row never stands in the way of the rows behind it -----------------
 
 OF_THE_ROW = [r for r in REFUSALS_WITH_A_REASON if r[2] in PURPOSE_CLASSIFY_ROW_OUTCOMES]
-OF_NOBODY = [r for r in REFUSALS_WITH_A_REASON if r[2] not in PURPOSE_CLASSIFY_ROW_OUTCOMES]
+OF_NOBODY = [r for r in REFUSALS_WITH_A_REASON if r[2] == "transient"]
 
 
 def _refused(reason: str, status: int) -> httpx.Response:
@@ -1049,6 +1052,80 @@ async def test_an_hour_of_outage_costs_no_row_an_attempt(reason, status, _outcom
         assert (await _get(rid)).purpose_suggestion is not None
 
 
+def _over_quota(owners: set[uuid.UUID], asked: list[tuple[uuid.UUID, uuid.UUID]]):
+    """A stand-in whose gate refuses every row of `owners` and classifies every other."""
+
+    async def _call(*args, **kwargs):
+        body = kwargs["json_body"]
+        owner = uuid.UUID(body["user_id"])
+        asked.append((uuid.UUID(body["reservation_id"]), owner))
+        return _refused("owner_quota", 429) if owner in owners else _suggestion_response()
+
+    return patch("app.services.purpose_service.call_service", AsyncMock(side_effect=_call))
+
+
+@pytest.mark.asyncio
+async def test_an_owner_over_the_quota_waits_and_nobody_waits_for_them(monkeypatch):
+    """Issues #706 and #2648. Two owners over the quota for a day, one with more waiting rows
+    than a tick takes, in front of a third owner's rows: the third's are classified in the
+    first tick, each refused owner is asked for once a tick, and no column of their rows
+    moves. The first tick after the quota is back classifies them like any other."""
+    monkeypatch.setattr(settings, "purpose_classify_batch_size", 3)
+    many, one, free = uuid.uuid4(), uuid.uuid4(), uuid.uuid4()
+    owners = [many] * 5 + [one] + [free] * 3
+    rids = [
+        await _insert(
+            purpose_classify_requested_at=NOW - timedelta(minutes=60 - i),
+            user_id=owner,
+            purpose_classify_attempts=i % 3,
+        )
+        for i, owner in enumerate(owners)
+    ]
+    waiting, behind = rids[:6], rids[6:]
+    before = [await _snapshot(rid) for rid in waiting]
+    asked: list[tuple[uuid.UUID, uuid.UUID]] = []
+    with _over_quota({many, one}, asked):
+        await _run_purpose_classify_reconcile()
+        assert asked == [(rids[0], many), (rids[5], one), *((rid, free) for rid in behind)]
+        for rid in behind:
+            assert (await _get(rid)).purpose_suggestion is not None
+        asked.clear()
+        for _ in range(60):
+            await _run_purpose_classify_reconcile()
+        assert asked == [(rids[0], many), (rids[5], one)] * 60
+    assert [await _snapshot(rid) for rid in waiting] == before
+
+    with _over_quota(set(), asked):
+        await _run_purpose_classify_reconcile()
+        await _run_purpose_classify_reconcile()
+    for i, rid in enumerate(waiting):
+        row = await _get(rid)
+        assert row.purpose_suggestion is not None
+        assert row.purpose_classify_attempts == i % 3
+
+
+@pytest.mark.asyncio
+async def test_more_owners_over_the_quota_than_a_tick_takes_rows_stop_nobody(monkeypatch):
+    """A refused row takes none of the tick's places."""
+    monkeypatch.setattr(settings, "purpose_classify_batch_size", 2)
+    over = [uuid.uuid4() for _ in range(5)]
+    for i, owner in enumerate(over):
+        await _insert(
+            purpose_classify_requested_at=NOW - timedelta(hours=2, minutes=i), user_id=owner
+        )
+    free = [
+        await _insert(
+            purpose_classify_requested_at=NOW - timedelta(minutes=9 - i), user_id=uuid.uuid4()
+        )
+        for i in range(3)
+    ]
+    asked: list[tuple[uuid.UUID, uuid.UUID]] = []
+    with _over_quota(set(over), asked):
+        await _run_purpose_classify_reconcile()
+    assert len(asked) == 7
+    assert [rid for rid, _ in asked[5:]] == free[:2]
+
+
 @pytest.mark.asyncio
 async def test_an_outage_that_begins_after_a_refused_row_costs_only_that_row():
     """Both kinds in one tick: the refused row's attempt is counted, the row that meets the
@@ -1080,9 +1157,9 @@ async def test_a_refusal_is_logged_once_with_its_word_and_nothing_of_the_body(
         assert await classify_purpose_one(rid) == outcome
     [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
     counted = outcome in PURPOSE_CLASSIFY_ROW_OUTCOMES
-    assert record.action == (
-        "purpose_classify_row_refused" if counted else "purpose_classify_transient"
-    )
+    actions = {"owner_quota": "purpose_classify_owner_waits"}
+    actions["transient"] = "purpose_classify_transient"
+    assert record.action == actions.get(outcome, "purpose_classify_row_refused")
     assert (record.reason, record.status_code) == (reason, status)
     assert record.reservation_id == str(rid)
     assert ("counts an attempt" in record.getMessage()) is counted

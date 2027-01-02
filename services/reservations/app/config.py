@@ -129,11 +129,11 @@ class Settings(HerdBaseSettings):
     # fails every tick). Below 1 stops the service at startup.
     purpose_classify_interval_seconds: int = Field(default=60, ge=1)
     purpose_classify_batch_size: int = Field(default=20, ge=1)
-    # Per-row cap on sweep attempts. Every outcome that belongs to the row or to its
-    # owner counts one (PURPOSE_CLASSIFY_ROW_OUTCOMES in
-    # app/services/purpose_service.py): a timeout, an answer the model gave that
-    # cannot be used, the owner's spent daily quota, and any other failure. What says
-    # nothing about the row (the provider's own error or rate limit, an outage, the
+    # Per-row cap on sweep attempts. Every outcome that belongs to the row counts one
+    # (PURPOSE_CLASSIFY_ROW_OUTCOMES in app/services/purpose_service.py): a timeout, an
+    # answer the model gave that cannot be used, and any other failure. The owner's
+    # spent daily quota counts none, and the tick goes on with other owners' rows. What
+    # says nothing about the row (the provider's own error or rate limit, an outage, the
     # feature off, a refused internal token) ends the tick and counts none. A row
     # at the cap is skipped until an admin backfill or a taxonomy/config
     # change makes it worth retrying by hand; there is no automatic reset. At

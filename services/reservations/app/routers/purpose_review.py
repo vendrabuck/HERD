@@ -200,7 +200,7 @@ async def trigger_purpose_classify(
     "forbidden") is still a 200: the call itself succeeded, the
     classification attempt did or did not, and the response's outcome field
     says which. Attempt bookkeeping is exactly the sweep's own: the outcomes of
-    purpose_service.PURPOSE_CLASSIFY_ROW_OUTCOMES count one. Two of them, a model
+    purpose_service.PURPOSE_CLASSIFY_ROW_OUTCOMES count one. Two outcomes, a model
     request that ran out of time in the orchestrator and the owner's spent quota,
     are answered "transient" (outcome_for_classify_now).
 

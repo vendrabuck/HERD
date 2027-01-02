@@ -163,15 +163,18 @@ def _dynamic_requests_classify_payload(
 
 
 # The outcomes that belong to the row: each counts an attempt of that row, and the sweep
-# goes on to the next one. Every other outcome but "ok" says nothing about the row, so it
-# ends the tick and counts no attempt. This one set decides both.
-PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset(
-    {"timeout", "failed", "unusable", "model_timeout", "owner_quota"}
-)
+# goes on to the next one. Every other outcome but "ok" and OWNER_QUOTA_SPENT says nothing
+# about the row, so it ends the tick and counts no attempt. This one set decides both.
+PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset({"timeout", "failed", "unusable", "model_timeout"})
+
+# The outcome that belongs to the row's owner: refused before any model is asked, and over by
+# itself when the day ends. It counts no attempt, and the sweep goes on with the rows of other
+# owners (issues #706 and #2648).
+OWNER_QUOTA_SPENT = "owner_quota"
 
 # The outcomes Classify now answers by another word: to the admin who asks for one
 # reservation, both are a request the orchestrator could not take right now.
-_ANSWERED_AS = {"model_timeout": "transient", "owner_quota": "transient"}
+_ANSWERED_AS = {"model_timeout": "transient", OWNER_QUOTA_SPENT: "transient"}
 
 
 def outcome_for_classify_now(outcome: str) -> str:
@@ -327,6 +330,26 @@ async def _classify_payload(reservation_id: uuid.UUID) -> dict | None:
         }
 
 
+# What the log line of a refusal says of it, by outcome: the action, and what follows.
+_ROW_REFUSED = (
+    "purpose_classify_row_refused",
+    "this counts an attempt of this row and the reconciler continues to the next row",
+)
+_WHAT_FOLLOWS = {
+    "unusable": _ROW_REFUSED,
+    "model_timeout": _ROW_REFUSED,
+    OWNER_QUOTA_SPENT: (
+        "purpose_classify_owner_waits",
+        "the owner's daily quota is spent, no attempt counted, and the reconciler continues "
+        "with the rows of other owners",
+    ),
+    "transient": (
+        "purpose_classify_transient",
+        "treating this as transient for this tick, no attempt counted",
+    ),
+}
+
+
 def _refusal_reason(resp: httpx.Response) -> PurposeRefusal | None:
     """The word a refusal carries, or None when it carries none of ours."""
     body, _unreadable = _read_classify_body(resp)
@@ -342,19 +365,15 @@ def _outcome_of_refusal(reservation_id: uuid.UUID, resp: httpx.Response) -> str:
     if resp.status_code in _STATUSES_WITH_A_REASON:
         reason = _refusal_reason(resp)
         outcome = _OUTCOME_OF_REASON[reason] if reason else "transient"
-        of_the_row = outcome in PURPOSE_CLASSIFY_ROW_OUTCOMES
+        action, what_follows = _WHAT_FOLLOWS[outcome]
         logger.warning(
             "Purpose classify reconcile: orchestrator returned %s for %s (%s); %s",
             resp.status_code,
             reservation_id,
             reason or "no reason given",
-            "this counts an attempt of this row and the reconciler continues to the next row"
-            if of_the_row
-            else "treating this as transient for this tick, no attempt counted",
+            what_follows,
             extra={
-                "action": "purpose_classify_row_refused"
-                if of_the_row
-                else "purpose_classify_transient",
+                "action": action,
                 "reservation_id": str(reservation_id),
                 "status_code": resp.status_code,
                 "reason": reason,
@@ -546,11 +565,13 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
       recovers from; the alternative (the pre-fix behavior, treating a
       timeout as tick-ending) instead let one slow row stall the whole queue
       behind it forever, which is worse.
-    - "unusable", "model_timeout", "owner_quota" (issue #2648): the orchestrator answered
-      429, 502, or 503 with a `reason` that makes the refusal this row's own or its
-      owner's (_OUTCOME_OF_REASON): the model answered and the answer cannot be used, its
-      request ran out of time, or the owner's daily quota is spent. Each can come back at
-      every tick, so each counts an attempt, as a timeout does.
+    - "unusable", "model_timeout" (issue #2648): the orchestrator answered 502 or 503 with
+      a `reason` that makes the refusal this row's own (_OUTCOME_OF_REASON): the model
+      answered and the answer cannot be used, or its request ran out of time. Each can
+      come back at every tick, so each counts an attempt, as a timeout does.
+    - "owner_quota" (issues #706 and #2648): the owner's daily quota is spent. The refusal
+      comes before any model is asked and ends with the day, so no attempt is counted:
+      the row waits, and the sweep goes on with the rows of other owners.
     - "transient" (issue #706): the orchestrator answered 429, 502, 503, or
       504 with any other `reason` or none (the provider's own error or rate limit, an
       outage, no provider configured), or the call raised a transport

@@ -8,7 +8,7 @@ from collections.abc import Sequence
 from datetime import datetime, timedelta, timezone
 
 from herd_common.outbox import enqueue_event
-from sqlalchemy import and_, exists, func, select
+from sqlalchemy import Row, and_, exists, func, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.config import settings
@@ -23,6 +23,7 @@ from app.models.reservation import (
 )
 from app.services import owed_release
 from app.services.purpose_service import (
+    OWNER_QUOTA_SPENT,
     PURPOSE_CLASSIFY_ROW_OUTCOMES,
     classify_purpose_one,
     stamp_purpose_classify_requested,
@@ -1195,26 +1196,50 @@ async def _run_pending_prune_reconcile() -> None:
         await _prune_removed_devices_from_fork_best_effort(row.id, device_ids, attempts=1)
 
 
+async def _next_to_classify(asked: set[uuid.UUID], over_quota: set[uuid.UUID]) -> Row | None:
+    """The id and owner of the row the purpose sweep asks for next, or None: the oldest
+    eligible one this tick has not `asked` for, of no owner it has just seen `over_quota`."""
+    async with AsyncSessionLocal() as db:
+        result = await db.execute(
+            select(Reservation.id, Reservation.user_id)
+            .where(
+                and_(
+                    Reservation.purpose_classify_requested_at.is_not(None),
+                    Reservation.purpose_suggestion.is_(None),
+                    Reservation.purpose_classify_attempts < settings.purpose_classify_max_attempts,
+                    Reservation.id.not_in(asked),
+                    Reservation.user_id.not_in(over_quota),
+                )
+            )
+            .order_by(Reservation.purpose_classify_requested_at)
+            .limit(1)
+        )
+        return result.one_or_none()
+
+
 async def _run_purpose_classify_reconcile() -> None:
     """End-of-reservation background purpose classification (issue #646 phase 2,
     ADR 0013 point 8's second pass; issue #706 amendment).
 
-    Each tick selects up to `purpose_classify_batch_size` rows where
+    Each tick takes, one after the other, up to `purpose_classify_batch_size` rows where
     purpose_classify_requested_at is set, purpose_suggestion is still null, and
     purpose_classify_attempts is under the cap, oldest requested first (so a
     backfill of old rows drains before newer terminal reservations queue
     behind it), and classifies each in turn via
     app.services.purpose_service.classify_purpose_one. The attempt cap is
-    enforced HERE, in this function's SELECT, not inside classify_purpose_one
+    enforced HERE, in `_next_to_classify`'s SELECT, not inside classify_purpose_one
     itself (issue #808): the admin per-reservation trigger
     (POST /admin/purpose-review/{id}/classify) calls classify_purpose_one
     directly and deliberately bypasses this cap, since it is the operator's
     way to retry one exhausted row without running the global backfill.
 
     One row never stands in the way of the rows behind it (issue #2648). An
-    outcome of PURPOSE_CLASSIFY_ROW_OUTCOMES belongs to the row or to its
-    owner: it has counted an attempt of that row, and the loop goes on, so a
-    row has at most purpose_classify_max_attempts of them. Any other outcome
+    outcome of PURPOSE_CLASSIFY_ROW_OUTCOMES belongs to the row: it has
+    counted an attempt of that row, and the loop goes on, so a row has at most
+    purpose_classify_max_attempts of them. OWNER_QUOTA_SPENT belongs to the
+    owner: no attempt is counted, the tick asks for no other row of that owner,
+    and the refused row takes none of the tick's places, so however many rows an
+    owner over the quota has waiting, the others' are reached. Any other outcome
     but "ok" says that nothing could be asked: it ends the WHOLE tick without
     touching any row, including ones later in the batch, since N more round
     trips would only confirm it, and an outage must not burn the attempts of
@@ -1230,23 +1255,17 @@ async def _run_purpose_classify_reconcile() -> None:
     evidence: it ends the tick at purpose_classify_loop's catch, counts no attempt,
     and the rows after it wait for the next tick.
     """
-    async with AsyncSessionLocal() as db:
-        result = await db.execute(
-            select(Reservation.id)
-            .where(
-                and_(
-                    Reservation.purpose_classify_requested_at.is_not(None),
-                    Reservation.purpose_suggestion.is_(None),
-                    Reservation.purpose_classify_attempts < settings.purpose_classify_max_attempts,
-                )
-            )
-            .order_by(Reservation.purpose_classify_requested_at)
-            .limit(settings.purpose_classify_batch_size)
-        )
-        reservation_ids = [row[0] for row in result.all()]
-
-    for reservation_id in reservation_ids:
-        outcome = await classify_purpose_one(reservation_id)
+    asked: set[uuid.UUID] = set()
+    over_quota: set[uuid.UUID] = set()
+    while len(asked) < settings.purpose_classify_batch_size:
+        row = await _next_to_classify(asked, over_quota)
+        if row is None:
+            break
+        outcome = await classify_purpose_one(row.id)
+        if outcome == OWNER_QUOTA_SPENT:
+            over_quota.add(row.user_id)
+            continue
+        asked.add(row.id)
         if outcome != "ok" and outcome not in PURPOSE_CLASSIFY_ROW_OUTCOMES:
             # classify_purpose_one already logged the specific reason; this
             # is just the tick-level "stopped here" note.
