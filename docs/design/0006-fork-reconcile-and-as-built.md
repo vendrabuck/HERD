@@ -387,7 +387,8 @@ prune-devices. The two GET routes stay unlocked. Canvas overwrites remain
 last-writer-wins by design; the lock's job is only to stop the marker field
 from being lost mid-flight, not to change that. A writer is one editing
 session. Within a session the newest canvas wins, whatever order its writes
-arrive in.
+arrive in. (Since 2027-01-02 this holds for a draft; a Commit is judged by the version it was
+made from, see the last amendment.)
 
 Tests: `services/cabling/tests/test_fork_restore_save_race_live_pg.py`
 proves the lock genuinely serializes two independent Postgres sessions in
@@ -807,3 +808,44 @@ the set and cabling owns the fork. A number says which set a call was made for.
 
 **Rules.** `docs/specs/reservations.md` RES-FORK-17, RES-FORK-27, and the new RES-FORK-28;
 `docs/specs/topology.md` TOPO-PRUNE-5 and the new TOPO-ORDER-3.
+
+## Amendment: a Commit names the version it was made from (2027-01-02, issue #2387)
+
+Decision 3 lets two saves of one fork take turns: the second one's set arithmetic runs against
+the first one's committed rows. So the second releases each line it does not draw, also one
+the first had wired a moment before. The follow-up of issue #626 kept that on purpose for the
+canvas: "Canvas overwrites remain last-writer-wins by design". For a draft this replaces a
+drawing. For a Commit it took live wiring down with no word to either person, when two editors
+were open on one reservation. A plain topology had been protected from the same since issue
+#1813.
+
+- **Decided then.** The last save stored wins, whatever it was made from.
+- **Decided now.** A Commit names the version its canvas was made from, and cabling refuses it,
+  under the fork's lock and in the save's own transaction, when a newer version changed what is
+  wired. The editor then offers Reload, which takes the newer version, and Overwrite, which
+  lists by name everything it releases before it can be chosen. Overwrite names the version
+  that was shown, so a still newer one is refused again.
+- **Only a change of the wiring refuses.** A version that moved a node, one whose new line got
+  no cable, and one a prune appended when a device left the reservation ask nobody anything. The
+  prune needs this: a person alone who takes a device off with Edit Resources and then commits
+  from the editor would otherwise be told of a version that nobody committed. A newer version
+  that took a line off does refuse, although nothing would be released: the older canvas would
+  wire the line again.
+- **The person's own versions do not count as newer.** A Commit can be stored and its answer
+  lost. Each version keeps the random id of the page canvas it was saved from, and the next
+  Commit from that canvas is taken.
+- **The fork says what its draft was made from.** The draft stays last-writer-wins: it wires
+  nothing, and refusing one would stop the autosave of a person who is still drawing. But an
+  editor opens on the draft there is, whoever drew it, so the draft carries the version it was
+  made from, and a Commit of it is judged by that.
+- **A caller that names no version is stored as before.** The reservations route is open to
+  scripts, and a refusal would break each one that does not send the field yet. In the
+  repository that is the seed of the manual (`seedtools/manual.py`), which saves the fork of a
+  reservation it made, and the test suites. No service saves a fork for a person: not the
+  integration facade, and not the assistant.
+- **Not taken.** Refusing on any newer version number alone is simpler, and refuses the person
+  alone in the case above. Merging the two canvases would release nothing and ask nothing, but
+  it commits a drawing neither person has seen.
+
+**Rules.** `docs/specs/topology.md` TOPO-ORDER-4 and TOPO-UIFORK-20, and the changed
+TOPO-ORDER-1, TOPO-UIFORK-16, and TOPO-INST-7; `docs/specs/reservations.md` RES-FORK-26.

@@ -51,7 +51,8 @@ each route.
 | Topology template | A reusable canvas whose device nodes carry role labels instead of devices | cabling | `topology_templates` (`TopologyTemplate` in `services/cabling/app/models/template.py`) |
 | Fork | One reservation's editable copy of its topology, keyed by a bare reservation id, with a draft canvas, a status, and a pin to the parent version | cabling | `reservation_fork` (`ReservationFork` in `services/cabling/app/models/fork.py`) |
 | Fork connection | One physical hop of the wiring the fork's last save asks for (its intended set), with the key of the line it serves (`edge_key`, TOPO-FORK-27) and the backing connection id | cabling | `fork_connections` (`ForkConnection`) |
-| Fork version | An immutable snapshot of a fork canvas at create, save, or prune | cabling | `fork_versions` (`ForkVersion`) |
+| Fork version | An immutable snapshot of a fork canvas at create, save, or prune, with the id of the page canvas it was saved from, when one was named (`canvas_id`, TOPO-ORDER-4) | cabling | `fork_versions` (`ForkVersion`) |
+| Draft's version | `draft_from_version`: the newest version whose wiring the person who drew the current draft had seen (TOPO-ORDER-4). It names no person | cabling | `reservation_fork.draft_from_version` (migration 0021) |
 | Canvas mark | The number of the newest canvas a fork has stored from one page session (TOPO-ORDER-1): a random session id, the number, and when it was last raised. It names no person | cabling | `fork_canvas_marks` (`ForkCanvasMark`, migration 0018) |
 | Told device set number | The highest number of a reservation's device set that cabling was told (TOPO-ORDER-3), kept by reservation, also before it has a fork | cabling | `fork_device_sets` (`ForkDeviceSet`, migration 0019) |
 | Fork instance | A device one of the reservation's dynamic requests made, as its node stores it, and whether the reservation still holds it (TOPO-INST-1) | cabling | `fork_instances` (`ForkInstance`, migration 0020) |
@@ -246,11 +247,11 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 | GET | `/internal/forks?skip&limit` | `X-Internal-Token` | reservations (archive reconcile, wiring heal) | `{reservation_ids, forks, total, skip, limit}` | TOPO-LISTF-1 |
 | GET | `/internal/forks/by-device/{device_id}` | `X-Internal-Token` | inventory (device delete guard) | `{reservation_ids, connection_count, connection_ids}` | TOPO-BYDEV-1, TOPO-BYDEV-2 |
 | POST | `/internal/forks/devices/batch` | `X-Internal-Token` | reservations (utilization report) | `{devices: {reservation_id: [device_id]}}` | TOPO-DEVB-1 |
-| GET | `/internal/forks/{reservation_id}` | `X-Internal-Token` | reservations (fork read), execution (intended wiring), ai-orchestrator (purpose signals) | fork detail | TOPO-FORK-9, TOPO-FORK-25, TOPO-SHAPE-8 |
+| GET | `/internal/forks/{reservation_id}` | `X-Internal-Token` | reservations (fork read), execution (intended wiring), ai-orchestrator (purpose signals) | fork detail | TOPO-FORK-9, TOPO-FORK-25, TOPO-ORDER-4, TOPO-SHAPE-8 |
 | GET | `/internal/forks/{reservation_id}/versions/{version_id}` | `X-Internal-Token` | reservations | one fork version with its canvas | TOPO-FORK-10, TOPO-SHAPE-8 |
-| POST | `/internal/forks/{reservation_id}/versions/{version_id}/restore` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges, draft_restored_from_id}` | TOPO-FORK-12, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-MARKER-1, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-8, TOPO-INST-2, TOPO-INST-3 |
-| PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-INST-2, TOPO-INST-3 |
-| POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-INST-2, TOPO-INST-7 |
+| POST | `/internal/forks/{reservation_id}/versions/{version_id}/restore` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges, draft_restored_from_id}` | TOPO-FORK-12, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-ORDER-4, TOPO-MARKER-1, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-8, TOPO-INST-2, TOPO-INST-3 |
+| PUT | `/internal/forks/{reservation_id}/canvas` | `X-Internal-Token` | reservations | `{id, valid, invalid_edges}` | TOPO-FORK-11, TOPO-ORDER-1, TOPO-ORDER-2, TOPO-ORDER-4, TOPO-FVER-3, TOPO-FSTATE-3, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-INST-2, TOPO-INST-3 |
+| POST | `/internal/forks/{reservation_id}/save` | `X-Internal-Token` | reservations | `ForkSaveResponse` | TOPO-FORK-13 to TOPO-FORK-24, TOPO-ORDER-1 to TOPO-ORDER-4, TOPO-CLAIM-1 to TOPO-CLAIM-4, TOPO-PCHOICE-1 to TOPO-PCHOICE-5, TOPO-FVER-2, TOPO-MARKER-2, TOPO-FSTATE-4, TOPO-SHAPE-5, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-INST-2, TOPO-INST-7 |
 | POST | `/internal/forks/{reservation_id}/validate` | `X-Internal-Token` | reservations (device-set PATCH of an `ACTIVE` reservation) | `TopologyValidationResponse` | TOPO-FORK-26 |
 | PUT | `/internal/forks/{reservation_id}/device-set` | `X-Internal-Token` | reservations (an edit of an `ACTIVE` reservation's devices, before it commits) | 204 | TOPO-ORDER-3 |
 | POST | `/internal/forks/{reservation_id}/prune-devices` | `X-Internal-Token` | reservations (device removal) | `{fork_id, version_number, changed, released}` | TOPO-PRUNE-1 to TOPO-PRUNE-5, TOPO-ORDER-3, TOPO-FVER-4, TOPO-SHAPE-8, TOPO-INST-3 |
@@ -1211,7 +1212,8 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
 - **TOPO-FORK-9.** The fork read answers its metadata, stripped draft canvas, restore
   marker, connections in creation order, each with its line's present key (TOPO-FORK-27)
   and `wires_keyed_by_line` always true, which says so (execution applies no answer without
-  it, WIRE-ORDER-6), versions newest first, and routes sorted by device then route identity; no fork is 404 `Fork not found`. Any fork status is
+  it, WIRE-ORDER-6), the version the draft was made from (`draft_from_version`, TOPO-ORDER-4),
+  versions newest first, and routes sorted by device then route identity; no fork is 404 `Fork not found`. Any fork status is
   readable. \
   Enforced in: `services/cabling/app/routes/forks.py` (`get_fork_internal`) \
   Pinned by: `services/cabling/tests/test_forks.py` (`test_get_fork_returns_metadata_canvas_connections_versions`, `test_get_fork_404_when_absent`); `services/cabling/tests/test_fork_l3_routes.py` (`test_internal_get_carries_l3_routes`); `services/cabling/tests/test_fork_versions.py` (`test_get_fork_detail_exposes_draft_restored_from_id`); `services/cabling/tests/test_fork_lines.py` (`test_the_fork_read_says_its_wires_are_keyed_by_line`)
@@ -1364,7 +1366,7 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   nothing: no draft, restore marker, wiring, route, or version, and no mark.
   Numbers of two sessions are never compared, and a write that carries no `write_order` is
   compared with nothing and leaves no mark: between these the write stored last stays
-  (ADR 0006). The order grants nothing and is no part of any permission: whoever may write
+  (ADR 0006), unless it is a save that TOPO-ORDER-4 refuses. The order grants nothing and is no part of any permission: whoever may write
   the fork may send any session id and number, and the most that does is to refuse later
   writes sent under the same session id, or to make the fork forget another session's mark.
   A fork keeps the marks of the 32 sessions that wrote last, and none once it is archived; a
@@ -1410,6 +1412,51 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
     422, and so is a `PUT .../device-set` with none. \
   Enforced in: `services/cabling/app/services/fork_device_set.py` (`take_device_set`); `services/cabling/app/models/fork.py` (`ForkDeviceSet`); `services/cabling/app/schemas/fork.py` (`NamesDeviceSet`, `DeviceSetTold`); `services/cabling/app/services/fork_save_service.py` (`assert_endpoints_are_members_of_the_newest_set`, `save_fork`, `prune_fork_devices`); `services/cabling/app/services/fork_service.py` (`create_fork`); `services/cabling/app/routes/forks.py` (`save_fork_internal`, `tell_device_set_internal`); `services/common/herd_common/fork_device_set.py` (`FORK_DEVICE_SET_CHANGED_ERROR`, `MAX_DEVICE_SET_NUMBER`); `services/cabling/migrations/versions/0019_fork_device_sets.py` (`upgrade`) \
   Pinned by: `services/cabling/tests/test_fork_device_set.py` (`test_the_highest_number_is_kept`, `test_a_lower_number_is_refused_and_the_highest_named`, `test_the_numbers_come_in_any_order_and_the_highest_stays`, `test_a_number_belongs_to_the_transaction_that_took_it`, `test_an_edit_tells_the_number_with_or_without_a_fork`, `test_an_edits_call_needs_the_token`, `test_an_edits_call_that_names_no_number_is_refused`, `test_a_save_for_an_older_device_set_stores_nothing`, `test_a_save_for_the_newest_device_set_or_that_names_none_is_stored`, `test_a_save_that_fails_leaves_the_number_as_it_was`, `test_the_first_fork_is_judged_by_a_number_told_before_there_was_one`, `test_a_create_that_chooses_its_paths_again_takes_the_number_again`, `test_a_number_is_judged_before_the_devices_and_both_before_the_write`, `test_a_create_asked_for_again_answers_the_fork_there_is`, `test_every_body_that_is_judged_by_the_device_set_carries_its_number`, `test_a_number_no_column_holds_is_refused`); `services/cabling/tests/test_fork_device_set_live_pg.py` (`test_a_write_waits_for_a_higher_number_and_is_refused_once_it_is_told`, `test_a_write_that_waited_for_a_number_given_up_is_carried_out`, `test_a_higher_number_waits_for_a_write_under_way`, `test_a_write_that_lost_its_version_number_takes_the_number_again`, `test_a_save_and_a_create_take_the_number_before_the_ports`, `test_of_twenty_numbers_at_once_the_highest_stays`); `services/cabling/tests/test_fork_prune.py` (`test_a_prune_for_an_older_device_set_changes_nothing`, `test_a_prune_for_the_newest_device_set_is_carried_out_each_time_it_comes`, `test_a_prune_that_finds_nothing_leaves_its_number`, `test_a_prune_that_carries_no_number_is_carried_out`); `services/cabling/tests/test_migration_chain.py` (`test_head_is_0020_fork_instances`)
+- **TOPO-ORDER-4.** A save releases a line only when the person could see it on the version
+  their canvas was made from, or was told of a newer one and named it (issue #2387).
+  - A canvas PUT, a save, and a restore may each carry `made_from`: `version`, a whole number
+    from 1 to 2,147,483,647, the newest version whose wiring the person has seen; and
+    `canvas_id`, a UUID the page gives each canvas it reads from the server, which may be left
+    out. Anything else there is 422.
+  - Cabling keeps `canvas_id` with the version a save stores. The version a canvas counts as
+    made from is the higher of the one it names and the newest one of the fork saved under its
+    `canvas_id`. So a Commit whose answer was lost does not refuse the person's next one.
+  - A save is refused when the fork's newest version is another one than that and changed what
+    is wired: it wired a line the canvas's version does not draw, it no longer draws a line that
+    one wired, or its routes are not the same. A line is its two devices and its chosen ports
+    (TOPO-FORK-27), and one that got no cable counts as not wired. Lines and routes of a device
+    outside `member_device_ids` count on neither side, so the version a prune appends
+    (TOPO-FVER-4) refuses nobody. A version that does not exist, and one of the two whose canvas
+    fails the shape check, count as changed. Any other newer version is replaced with no
+    question: it changed the drawing alone.
+  - The refusal is 409 `{"error": "fork_version_changed", "message": "A newer version of this
+    reservation's wiring was committed after this canvas was made, so nothing was stored. Read
+    the newer version, or save again naming it to replace it.", "current_version",
+    "current_version_id", "released_lines": [{"device_a_id", "port_a", "device_b_id",
+    "port_b"}], "released_routes": [{"device_id", "destination"}]}`. The two lists are what the
+    save would release of the newest version: each line it wired and each route it holds that
+    the canvas sent does not draw. A port nobody chose is null. Nothing is stored: no draft,
+    marker, wiring, route, version, or mark.
+  - It is judged under the fork's row lock in the save's own transaction, and again on each
+    version-race retry, after the device set's number (TOPO-ORDER-3) and before everything else
+    that is judged there: membership, the order and the time of the write, the instances
+    (TOPO-INST-7), and the port claims. So of two saves made from one version, each wiring
+    something else, exactly one is stored. What a save is refused for before the lock (an archived
+    fork, a device outside the set, malformed or refused routes, a line with no path) is said
+    first.
+  - A save that names no version is not judged, by decision: it is stored as before the rule, and
+    can release what somebody else committed since its canvas was read. The editor always names
+    one (TOPO-UIFORK-20).
+  - A draft and a restore are never refused for it: they wire nothing. The fork keeps what its
+    draft was made from, and the fork read answers it as `draft_from_version`: the version the
+    draft counts as made from; for a restored one the higher of that and the restored version;
+    after a save the version it stored; for the version answered in place of an unreadable draft
+    (TOPO-SHAPE-8) that version; and 1 for a new fork and for a write that named none, since no
+    canvas of a fork is older than its first version.
+  - Migration 0021 gives the draft of each `ACTIVE` fork the version it names itself
+    (`draftOfVersion`), else the newest one it is an exact copy of, else 1. \
+  Enforced in: `services/cabling/app/services/fork_canvas_origin.py` (`version_seen`, `refuse_unseen_wiring`, `drawn_by`, `Wiring`, `FORK_VERSION_CHANGED_MESSAGE`); `services/common/herd_common/fork_canvas_origin.py` (`CanvasOrigin`, `MAX_FORK_VERSION`, `FORK_VERSION_CHANGED_ERROR`); `services/cabling/app/services/fork_save_service.py` (`save_fork`); `services/cabling/app/services/version_service.py` (`commit_fork_with_new_version`); `services/cabling/app/routes/forks.py` (`update_fork_canvas_internal`, `restore_fork_version_internal`, `save_fork_internal`, `get_fork_internal`, `_answered_draft`); `services/cabling/app/schemas/fork.py` (`ForkWriteLimits`, `ForkDetailResponse`); `services/cabling/app/models/fork.py` (`ReservationFork`, `ForkVersion`); `services/cabling/migrations/versions/0021_fork_canvas_origin.py` (`upgrade`) \
+  Pinned by: `services/cabling/tests/test_fork_canvas_origin.py` (`test_a_save_from_an_older_version_is_refused_when_the_wiring_changed`, `test_the_version_a_save_names`, `test_naming_the_newer_version_releases_exactly_what_the_refusal_listed`, `test_a_newer_version_than_the_refusal_named_is_refused_again`, `test_the_ports_of_a_released_line_are_named_and_a_free_choice_is_null`, `test_a_line_that_got_no_cable_is_not_a_change_of_the_wiring`, `test_a_route_committed_since_is_listed_too`, `test_a_route_that_stands_is_not_a_change`, `test_a_version_that_cannot_be_read_is_taken_for_a_change`, `test_a_version_from_before_paths_were_stored_counts_each_line_it_draws`, `test_an_origin_out_of_shape_is_422`, `test_a_lone_editor_commits_again_and_again`, `test_a_commit_whose_answer_was_lost_does_not_refuse_the_next_one`, `test_a_version_saved_from_another_canvas_is_not_the_persons_own`, `test_an_own_version_does_not_hide_a_later_one_of_somebody_else`, `test_an_own_version_of_another_fork_is_no_reason`, `test_a_device_given_up_with_edit_resources_refuses_no_save`, `test_a_line_committed_before_the_device_was_given_up_still_refuses`, `test_a_new_fork_is_made_from_its_first_version`, `test_a_draft_says_what_it_was_made_from_and_is_taken_all_the_same`, `test_a_draft_that_arrives_after_its_own_commit_keeps_the_new_version`, `test_a_restored_draft_says_the_newest_version_the_person_saw`, `test_a_draft_that_cannot_be_read_is_answered_as_the_newest_version`, `test_the_newer_version_is_said_before_a_missing_instance`, `test_a_save_that_tries_again_is_judged_again`, `test_the_draft_keeps_the_number_the_second_try_got`, `test_what_the_comparison_costs`); `services/cabling/tests/test_fork_canvas_origin_live_pg.py` (`test_of_two_commits_at_once_exactly_one_is_stored`, `test_a_commit_queued_behind_another_is_judged_once_it_ended`, `test_a_version_stored_before_the_row_lock_refuses_the_save`, `test_the_release_of_a_device_beside_a_commit_refuses_nothing`, `test_an_own_first_try_stored_late_does_not_refuse_the_second`, `test_the_draft_always_says_what_it_was_made_from`, `test_the_migration_says_what_each_draft_was_made_from`); `tests/integration/test_a_commit_names_its_version.py` (`test_after_reload_nothing_of_the_first_commit_was_released`, `test_overwrite_releases_the_lines_that_were_listed_and_execution_follows`, `test_of_two_commits_sent_at_once_from_one_version_one_is_stored`, `test_a_commit_that_names_no_version_is_stored_whatever_came_before`, `test_a_lone_editor_gives_a_device_up_with_edit_resources_and_commits_on`)
 - **TOPO-INST-1.** A reservation's instances, the devices its dynamic requests made (ADR 0004),
   are drawn in its fork, each exactly once, since no topology draws them (issue #2652). A
   fork create names them in `instances`, each with its name, types, and template name.
@@ -1449,7 +1496,7 @@ RES-FORK-17). Fork status, versions, and the restore marker are section 4.
   editor sends its device change only after its save was stored, so the page of a release from
   before instances were drawn can destroy none with a Commit. The editor of today meets it on a
   page that could not read its canvas back after a restore, or that was opened before an
-  instance was drawn: its draft is stored with them, so a reload shows them. As with any
+  instance was drawn, and only when no newer version refuses the save first (TOPO-ORDER-4): its draft is stored with them, so a reload shows them. As with any
   reload, an edit whose draft was not sent yet (TOPO-UIFORK-4) is lost. \
   Enforced in: `services/cabling/app/services/fork_instances.py` (`require_instances_drawn`); `services/cabling/app/services/fork_save_service.py` (`save_fork`) \
   Pinned by: `services/cabling/tests/test_fork_instances.py` (`test_a_canvas_is_stored_with_every_instance`, `test_a_save_that_draws_an_instance_twice_is_stored_with_it_once`, `test_a_save_for_the_set_without_it_does_not_draw_it_before_the_prune`); `services/cabling/tests/test_fork_instances_live_pg.py` (`test_a_canvas_without_them_never_undoes_the_drawing`); `tests/integration/test_reservation_instances_in_the_fork.py` (`test_each_instance_is_drawn_once_and_no_save_loses_one`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn`)
@@ -3625,8 +3672,9 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/pages/TopologyEditorVersionViewWrites.test.tsx` (`a restore %s, from %s: the restore ends, and no draft and no Commit carries the canvas from before it`, `after a restore with no answer, restoring again brings editing and Commit back on the restored canvas`, `a proposal under review does not hide why the canvas is held`); `frontend/src/test/components/LiveEditBar.test.tsx` (`disables commit and says why, with no word on the draft, after a restore no answer settled (issue #2241)`); `tests/e2e/test_version_view_writes_playwright.py` (`test_after_a_restore_whose_answer_is_lost_nothing_replaces_the_restored_draft`)
 - **TOPO-UIFORK-16.** The live editor never lets a person edit, autosave, or Commit from a
   copy of the fork that this mount of the page did not read from the server (issue #2241).
-  A draft PUT and a Commit do not say which stored draft they were made from, so an edit of
-  an older copy would replace the stored draft with no refusal. Each mount reads the fork under a query key of its own, so
+  A draft PUT and a Commit do not say which stored draft they were made from, only which
+  version (TOPO-UIFORK-20), so an edit of an older copy would replace the stored draft with no
+  refusal. Each mount reads the fork under a query key of its own, so
   an answer cached by an earlier visit, or a read that visit left under way, is never
   used. Until the read has answered the canvas is empty, covered, and not editable, and
   Commit reads `Loading fork...`; when it fails, the page shows the load error of
@@ -3640,8 +3688,9 @@ reservation's fork opens read-only.
   sign-out or a change of account counts for 15 seconds more at most, since an answer that
   arrives while its account is not signed in is dropped (IAM-UI-2 in
   `identity-and-access.md`); after that an editor opens without waiting for it. Another tab's or
-  another person's writes are not waited for: drafts and Commits of one fork from two
-  editors stay last-writer-wins (ADR 0006), and only the writes of one page load have an
+  another person's writes are not waited for: of the drafts of two editors the last one stored
+  stays (ADR 0006), and an editor opened then shows that one, whoever drew it; a Commit made
+  from an older version is refused (TOPO-UIFORK-20). Only the writes of one page load have an
   order (TOPO-ORDER-1). A plain topology may open on a cached copy,
   since its Save names the revision that copy was read at and is refused when the
   topology was stored again since (TOPO-UI-37). \
@@ -3698,6 +3747,47 @@ reservation's fork opens read-only.
   seen: the PATCH names no version of the set. \
   Enforced in: `frontend/src/hooks/useCanvasDevicesHeld.ts` (`useCanvasDevicesHeld`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleDraftReplaced`); `frontend/src/hooks/useLiveEditCommit.tsx` (`devicesTakenOff`, `addDevices`, `removeDevices`); `frontend/src/hooks/useForkVersionPreview.ts` (`onDraftReplaced`); `frontend/src/api/reservations.ts` (`readReservationDeviceIds`, `readReservationAgain`); `frontend/src/lib/deviceSetAfterSave.ts` (`COMMITTED_CANVAS_UNREAD_TEXT`, `RESERVATION_UNREAD_COMMIT_TEXT`) \
   Pinned by: `frontend/src/test/pages/TopologyEditorCommitDeviceSet.test.tsx` (`%s, which the canvas does not hold (issue #2320)`, `a device the person took off the canvas leaves the reservation (issue #2320)`, `a device the person did not take off stays (issue #2320)`, `a Commit that would leave no device is refused before anything is sent`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_joined_after_the_version_that_draws_it`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn`); `tests/e2e/test_live_edit_removal_playwright.py` (`test_a_booked_device_the_canvas_never_drew_stays_through_a_commit`); `tests/e2e/test_live_edit_older_canvas_playwright.py` (`test_an_instance_committed_in_another_tab_stays_when_an_older_canvas_is_committed`)
+- **TOPO-UIFORK-20.** A Commit names the version its canvas was made from, and one that is
+  refused because a newer version changed the wiring offers the way out (issue #2387).
+  - Each draft PUT, Commit, and restore the page sends carries `made_from` (TOPO-ORDER-4). Its
+    version is the fork read's `draft_from_version` when the page opened the fork, and goes up,
+    never down, to each version a Commit of this page stored and each one restored here. Its
+    `canvas_id` is made anew each time the editor opens. A browser with no `crypto.randomUUID`
+    sends the version alone.
+  - The 409 `fork_version_changed` shows no toast. A dialog titled `A newer version was
+    committed` reads `vN of this reservation's wiring was committed after the canvas on this
+    screen was made, so this Commit stored nothing. Reload puts vN on the canvas and drops the
+    changes on this screen. Overwrite commits this canvas in place of vN.`, with `Keep editing`,
+    `Reload`, and `Overwrite`. Under `Overwrite releases:` it lists everything Overwrite would
+    release: `Line <device> <port> to <device> <port>` (`any port` for one nobody chose), `Route
+    to <destination> on <device>`, and `Device <device>, from the reservation` for each device
+    the Commit takes off (TOPO-UIFORK-17); or it reads `Overwrite releases no line, route, or
+    device.` A device reads as the canvas draws it, else by the batch read of TOPO-UIFORK-13.
+    The list scrolls in place and takes the focus, so the arrow keys scroll it. Devices the
+    Commit had added before its save are named after `Added to the reservation before this
+    Commit was refused, and still on it until your next Commit:`. A body that is not in shape is
+    a toast with its message. A version's preview or a diff opened while the Commit was out ends
+    as the dialog opens, and the History panel is read again.
+  - Overwrite sends the same canvas once more, naming the version the dialog shows, and then
+    takes off the devices it listed and no other. When a still newer version refuses it, the
+    dialog shows that one and its list. Any other end closes the dialog and is told as for any
+    Commit. Only a stored Overwrite counts that version as seen, so after another end the next
+    Commit asks again.
+  - Reload restores that version onto the draft (TOPO-UIFORK-6), whose holds, time limits, and
+    messages apply, so the canvas draws every instance (TOPO-INST-2), the restored-draft chip
+    shows, and the version the next Commit stores carries the restore marker. The toast is `vN
+    is on the canvas. The changes that were on this screen were dropped.` The next Commit takes
+    off no device only because an earlier canvas of this page drew it; one this page added with
+    a refused Commit, or owes the reservation from an earlier one, it does. A Reload that
+    changed nothing keeps the dialog, and one with no usable answer closes it over the read-only
+    canvas of TOPO-UIFORK-15.
+  - Keep editing, the cross, and Escape close the dialog and send nothing. While Overwrite or
+    Reload is out its three buttons are disabled, and the cross and Escape do nothing. Overwrite
+    pressed while the browser reports no network sends nothing and keeps the dialog.
+  - It is another refusal than TOPO-INST-7's, which is a toast with its own sentence and comes
+    after it. \
+  Enforced in: `frontend/src/lib/forkCanvasOrigin.ts` (`forkCanvasOpened`, `forkVersionSeen`, `forkCanvasOrigin`); `frontend/src/api/reservations.ts` (`putForkCanvas`, `saveReservationFork`, `restoreForkVersion`, `forkVersionChangedDetail`); `frontend/src/lib/forkSaveRefusal.ts` (`forkSaveRefusal`); `frontend/src/hooks/useLiveEditCommit.tsx` (`useLiveEditCommit`, `storeCanvas`, `ON_REFUSAL`, `recordSaved`); `frontend/src/hooks/useForkVersionPreview.ts` (`runRestore`, `restoreVersion`); `frontend/src/hooks/useCanvasDevicesHeld.ts` (`useCanvasDevicesHeld`); `frontend/src/pages/TopologyEditorPage.tsx` (`handleVersionReload`); `frontend/src/components/topology-editor/ForkVersionChangedDialog.tsx` (`ForkVersionChangedDialog`); `frontend/src/lib/forkVersionConflict.ts` (`NEWER_VERSION_TITLE`, `newerVersionText`, `OVERWRITE_RELEASES_LABEL`, `OVERWRITE_RELEASES_NOTHING_TEXT`, `ALREADY_ADDED_LABEL`, `reloadedText`) \
+  Pinned by: `frontend/src/test/pages/TopologyEditorForkNewerVersion.test.tsx` (`is refused, keeps the drawing, says so in a dialog and in no toast`, `lists each line, route, and device Overwrite would release, by name`, `names a port nobody chose as any port, and a device only the newer version draws`, `says so when Overwrite would release nothing`, `%s sends nothing, and the next Commit asks again`, `the newer version is in the History panel once the Commit was refused`, `sends the same canvas naming the version it was shown, and the next Commit names its own`, `is refused again for a still newer version, and then shows that one's list`, `takes off the devices it listed, after the save, and no other`, `that ends with %s closes the dialog, says why, and the next Commit asks again`, `sends nothing while the browser is offline, and the dialog stays`, `holds the dialog while it is out`, `puts the newer version on the canvas and the next Commit of it is taken and releases nothing`, `draws an instance the newer version lacks`, `drops what the person took off: a device the newer version does not draw stays booked`, `names the devices the refused Commit had added, and the next Commit takes them off again`, `that fails keeps the dialog and the drawing`, `with no usable answer closes the dialog over a canvas that cannot be sent`, `edit, Commit, edit, Commit: each names the version the one before it stored`, `a Commit whose answer was lost does not refuse the next one`, `a draft of an earlier visit names the version it was made from, and its canvas is a new one`, `a restored version is committed over the newest one the page holds`, `the draft another editor left is committed as made from its own version, and is refused`, `a refusal that arrives over a version's preview ends it: the person decides on their own canvas`, `a fork answered without the version it was made from is committed as made from the first`); `frontend/src/test/lib/forkCanvasOrigin.test.ts` (`is nothing for a fork no editor opened, and seeing a version does not open it`, `goes up with each version the person has in view, and never down`, `names the version the person chose to replace for that one Commit alone`, `gives a canvas that is opened again an id of its own, and may name an older version`, `is kept for each fork on its own`, `names the version alone in a browser that makes no random id`); `frontend/src/test/lib/forkSaveRefusal.test.ts` (`%s answers its own body`, `a newer version that is not in shape is told by its message: %j`); `tests/e2e/test_live_edit_newer_version_playwright.py` (`test_reload_takes_the_newer_version_and_releases_nothing`, `test_overwrite_releases_what_it_listed_and_the_first_is_told_in_its_turn`, `test_keep_editing_and_a_reload_of_the_page_do_not_get_around_the_question`, `test_a_lone_editor_is_never_asked`)
 - **TOPO-INST-4.** In live edit no Commit takes a dynamic instance off the reservation, since
   that destroys the machine; only Edit Resources does (issue #2652).
   - Delete leaves the node of an instance the reservation booked and holds where it is, with the lines only
@@ -4353,6 +4443,7 @@ other error carries `detail` as a string or the object shown.
 | 409 | `{"error": "fork_canvas_superseded", "message"}` | a fork save, canvas PUT, or version restore older than the newest canvas the fork has stored from the same page session | TOPO-ORDER-1 |
 | 409 | `{"error": "fork_write_expired", "message"}` | one of these past the `apply_by` it carries | TOPO-ORDER-2 |
 | 409 | `Other dry runs are still running, so this one was not started and nothing was stored. Send it again in a minute.` | an import dry run whose turn did not come within 60 seconds | TOPO-BULK-27 |
+| 409 | `{"error": "fork_version_changed", "message", "current_version", "current_version_id", "released_lines", "released_routes"}` | a fork save that names an older version than the newest, which changed the wiring | TOPO-ORDER-4 |
 | 409 | `{"error": "fork_device_set_changed", "message", "number"}` | a fork save, create, prune, or told number lower than the highest cabling was told for the reservation | TOPO-ORDER-3 |
 | 503 | `Could not read device types from inventory to choose the wiring paths; nothing was changed. Retry the request.`, for a save as the `message` of `{"error": "device_types_unavailable", "message"}` | a fork save or activation whose links of two device pairs meet on one cable, with inventory unable to answer | TOPO-PCHOICE-4 |
 | 503 | `Could not read device types from inventory to check the wiring paths. Retry the request.` | a validation or import whose edges of two device pairs meet on one cable, with inventory unable to answer | TOPO-VAL-15 |
@@ -4539,9 +4630,17 @@ TOPO-BULK-4.
   unchanged intent does not re-check that each switch is still attached (TOPO-FORK-21).
   Recorded in ADR 0014's phase 1 review-fixes amendment and the docstrings of
   `fork_service.py` and `l3_intent_changed`.
-- Between two page sessions the fork canvas is last-writer-wins (TOPO-ORDER-1). Recorded in
-  ADR 0006, [ARCHITECTURE.md](../ARCHITECTURE.md) and the
+- Between two page sessions the fork's draft is last-writer-wins (TOPO-ORDER-1): each of two
+  editors sees the other's draft only when it is opened again, and its own may be replaced
+  meanwhile. Recorded in ADR 0006, [ARCHITECTURE.md](../ARCHITECTURE.md) and the
   docstring of `update_fork_canvas_internal` (issue #626).
+- A fork save that names no version is stored whatever was committed since its canvas was read,
+  and can release it (TOPO-ORDER-4). Recorded in ADR 0006's amendment of 2027-01-02 (issue
+  #2387). The editor always names one; the seed of the manual (`seedtools/manual.py`), which
+  saves the fork of a reservation it made, names none.
+- A person who takes a device off with Edit Resources and adds it again, while the editor is
+  open on a line to it, is asked at the next Commit (TOPO-ORDER-4): the newest version no longer
+  draws that line, and the Commit would wire it again.
 - Deleting a cable that live fork wiring references is not refused (TOPO-CONN-11).
   Recorded in ADR 0007 (Decision 5): a graph change under a live reservation is an
   accepted failure mode, and the recovery is a re-save.
