@@ -197,20 +197,21 @@ def configure_push_timeout() -> httpx.Timeout:
 
 def booking_bound_seconds() -> float:
     """The longest reservations' own requests of one create may take together, each counted
-    once at its timeout: 133 seconds.
+    once at its timeout: 143 seconds.
 
     Before its commit: the devices the caller may see, the devices, and the topology check.
-    After it, for a window that starts now: the devices marked reserved and the copy of the
-    topology, each with its attempts and waits, and the devices read again: the batch, and
-    then each device the batch left out (one the caller can no longer see, or one deleted).
-    Those are asked for at once, up to 200 of them, so one may wait for a connection as long
-    as a request may take, and then takes that long itself.
+    After it, whether the topology is still stored, and for a window that starts now: the
+    devices marked reserved and the copy of the topology, each with its attempts and waits,
+    and the devices read again: the batch, and then each device the batch left out (one the
+    caller can no longer see, or one deleted). Those are asked for at once, up to 200 of them,
+    so one may wait for a connection as long as a request may take, and then takes that long
+    itself.
     """
     before = 2 * BOOKING_REQUEST_SECONDS + BOOKING_TOPOLOGY_CHECK_SECONDS
     attempts = len(BOOKING_RETRY_WAITS_SECONDS) + 1
     retried = attempts * BOOKING_REQUEST_SECONDS + sum(BOOKING_RETRY_WAITS_SECONDS)
     again = BOOKING_REQUEST_SECONDS + 2 * BOOKING_REQUEST_SECONDS
-    return before + 2 * retried + again
+    return before + BOOKING_REQUEST_SECONDS + 2 * retried + again
 
 
 def booking_timeout() -> httpx.Timeout:

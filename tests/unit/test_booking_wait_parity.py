@@ -67,7 +67,8 @@ Limits, what it does not see:
   exclude each other, and the code of `retry_with_backoff` beyond its defaults;
 - the way through a create that fails to mark the devices reserved: it makes the same attempts
   and then one release, a read of the devices and one write, less than the copy of the
-  topology and the read again it leaves out;
+  topology and the read again it leaves out; so does a create refused for its topology, which
+  makes none of those attempts;
 - any other wait: the locks and the database, for which the margin is. Each request is counted
   once at its timeout, though httpx gives the connect, the write, and each read that long. The
   margin is for a slow connect; an answer that comes in pieces, each within the timeout, has no
@@ -99,6 +100,7 @@ BOOKING_REQUESTS = {
     "_fetch_visible_device_ids_strict": "BOOKING_REQUEST_SECONDS",
     "_fetch_devices": "BOOKING_REQUEST_SECONDS",
     "_validate_topology_connectivity": "BOOKING_TOPOLOGY_CHECK_SECONDS",
+    "require_stored_topology": "BOOKING_REQUEST_SECONDS",
     "_update_device_statuses": "BOOKING_REQUEST_SECONDS",
     "_create_reservation_fork": "BOOKING_REQUEST_SECONDS",
     # Each device the read again's batch left out, one hidden from the caller or deleted since
@@ -121,6 +123,7 @@ CALLS = {
         "_fetch_devices": 1,
         "_judge_booked_topology": 1,
         "_validate_dynamic_requests": 1,
+        "_keep_if_its_topology_stays": 1,
         "reserve_devices": 1,
         "_fail_create_after_its_flip": 1,
         "_make_fork_of_started_booking": 1,
@@ -128,6 +131,8 @@ CALLS = {
         "_report_overlaps_after_exclusive_flip": 2,
     },
     "_judge_booked_topology": {"_validate_topology_connectivity": 1},
+    # A booking it refuses ends there, and its devices are released.
+    "_keep_if_its_topology_stays": {"require_stored_topology": 1, "fail_before_its_start": 1},
     "_make_fork_of_started_booking": {"_create_reservation_fork_best_effort": 1},
     "_validate_dynamic_requests": {
         "_fetch_dynamic_templates": 1,
@@ -137,7 +142,8 @@ CALLS = {
     "reserve_devices": {"attempt": 1, "write_device_statuses": 1},
     # Its two writes, of different devices, are started together.
     "write_device_statuses": {"_update_device_statuses": 2},
-    "_fail_create_after_its_flip": {"_release_exclusive_devices_best_effort": 1},
+    "_fail_create_after_its_flip": {"fail_before_its_start": 1},
+    "fail_before_its_start": {"_release_exclusive_devices_best_effort": 1},
     "_release_exclusive_devices_best_effort": {"release_owed_devices": 1},
     "release_owed_devices": {"_judge_owed_devices": 1, "write_device_statuses": 1},
     "_judge_owed_devices": {"_fetch_devices_best_effort": 1},
@@ -714,9 +720,10 @@ def test_the_commit_sends_no_dynamic_request():
 
 
 def test_the_wait_is_the_sum_of_the_steps_of_the_longest_way_through_the_create():
-    """The visible devices, the devices, the check; the two retried steps; the devices again,
-    and then each one that read left out. `CALLS` counts the read again twice, on two ways
-    through the create that exclude each other (a later start returns after its own).
+    """The visible devices, the devices, the check; whether the topology is still stored; the
+    two retried steps; the devices again, and then each one that read left out. `CALLS` counts
+    the read again twice, on two ways through the create that exclude each other (a later
+    start returns after its own).
 
     The devices left out are asked for at once, up to 200 of them, on a client that opens 100
     connections: a request waits for a connection as long as its timeout at most, and then has
@@ -729,6 +736,7 @@ def test_the_wait_is_the_sum_of_the_steps_of_the_longest_way_through_the_create(
         request  # the devices the caller may see
         + request  # the devices
         + committer["BOOKING_TOPOLOGY_CHECK_SECONDS"]
+        + request  # whether the topology is still stored
         + retried  # the devices marked reserved
         + retried  # the copy of the topology
         + request  # the devices again

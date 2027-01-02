@@ -1395,14 +1395,14 @@ route `POST /commit` (body `CommitRequest`); the flow in
   the delete did not succeed; the exception is logged. A commit
   that is cut off, by a cancellation or because its process ends, sends nothing more, so
   a topology it had made is left, unless its delete was already sent. \
-  The commit waits for the booking's answer for 163 seconds (`booking_timeout`; issue #2358,
+  The commit waits for the booking's answer for 173 seconds (`booking_timeout`; issue #2358,
   before which it gave up after 15 while a create may take longer), and 15 to connect,
-  write, and get a connection. That is `booking_bound_seconds`, the 133 seconds
+  write, and get a connection. That is `booking_bound_seconds`, the 143 seconds
   reservations' own requests of one create may take together, each counted once at its
   timeout but for the last below, and `BOOKING_MARGIN_SECONDS` (30) for the locks on the
   devices, the database, and a slow connect: before its commit the devices the caller may see (10), the devices (10),
-  and cabling's check (20); after it, for a window that starts within
-  `RESERVATION_START_GRACE_SECONDS`, the devices marked reserved (three attempts of 10 with
+  and cabling's check (20); after it, whether the topology is still stored (10), and for a
+  window that starts within `RESERVATION_START_GRACE_SECONDS`, the devices marked reserved (three attempts of 10 with
   waits of 0.5 and 1), the copy of the topology (the same), the devices again (10), and
   each device that read left out, because the caller can no longer see it or it was deleted
   (RES-CONFLICT-10; 20). Those are asked for all at once, up to 200 of them, on a client that
@@ -1413,9 +1413,9 @@ route `POST /commit` (body `CommitRequest`); the flow in
   later start takes fewer steps and is given the same wait, since reservations decides which
   it is. A create that takes longer than the wait is still told as one that may have been
   booked. With every step at its own bound and each request counted once at its timeout, as
-  above, a commit that pushes no configuration takes 258 seconds: the device read (15), the
-  port reads (20), the topology's create, save, and check (15 each), the booking (163), and
-  the delete (15). One with pushes takes 543, the pushes' `AI_COMMIT_CONFIG_DEADLINE_S`
+  above, a commit that pushes no configuration takes 268 seconds: the device read (15), the
+  port reads (20), the topology's create, save, and check (15 each), the booking (173), and
+  the delete (15). One with pushes takes 553, the pushes' `AI_COMMIT_CONFIG_DEADLINE_S`
   (300, AI-COMMIT-20) in place of the delete. The judgment of the configurations
   (AI-COMMIT-22), processor time before the first write, is in neither. The gateway sets no bound on an answer (its `readTimeout` bounds the request,
   OPS-GUARD-20), and the page gives up after 1,900 s (`MODEL_LIMIT_MS`), more than three
@@ -4465,7 +4465,7 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | inventory | `POST /devices/batch` (JWT, one per commit carrying a configuration) | the commit's devices exist and are visible to the caller | Fail closed before anything is judged or written: 503 for any error of the request, a 5xx, or an unreadable 200; another refusal is relayed (AI-COMMIT-22) |
 | Out | inventory | `GET /devices/{id}/ports` (JWT) | element attachment port at commit | 404 and other 4xx: no ports, attachment dropped. 5xx, an unreadable 200, and transport: fail closed, 503 before anything is written (AI-COMMIT-6) |
 | Out | cabling | `POST /topologies`, `PUT /topologies/{id}`, `POST /topologies/{id}/validate`, `DELETE /topologies/{id}` (JWT) | commit and rollback | Create and save: relayed status. Validate: fail closed, 503. Delete: logged, never raised, and the answer names a topology it did not delete (AI-COMMIT-13) |
-| Out | reservations | `POST /` (JWT) | commit's reservation, awaited for 163 seconds | Relayed status; topology rolled back. An unreadable 2xx answer or a 500: 502, worded by the outcome of the topology's delete (AI-COMMIT-11). No answer: 502, topology kept, no delete sent (AI-COMMIT-12). Never sent: 502, delete sent; it is refused while reservations is down, and the answer says so (AI-COMMIT-12) |
+| Out | reservations | `POST /` (JWT) | commit's reservation, awaited for 173 seconds | Relayed status; topology rolled back. An unreadable 2xx answer or a 500: 502, worded by the outcome of the topology's delete (AI-COMMIT-11). No answer: 502, topology kept, no delete sent (AI-COMMIT-12). Never sent: 502, delete sent; it is refused while reservations is down, and the answer says so (AI-COMMIT-12) |
 | Out | execution | `POST /execute` (JWT) | optional config push | Recorded per device as `failed`, or `unknown` when the outcome is not known; commit stands (AI-COMMIT-16, AI-COMMIT-17) |
 | Out | reservations | `GET /{id}` (JWT) | assistant seed | 404: 404. Deadline: 504. Other: 503 (AI-CONV-3) |
 | Out | reservations | `GET /internal/{id}` (internal token, 10 s) | idle-conversation sweeper retention | Fail closed: the conversation is kept; a 404 releases it (AI-CONV-13) |
