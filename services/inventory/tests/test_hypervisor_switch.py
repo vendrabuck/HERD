@@ -23,7 +23,7 @@ from app.services.hypervisor_switch import (
 )
 from app.services.live_ledger import HYPERVISOR_SWITCH_LIVE_ROWS_DETAIL, LIVE_ROWS_UNKNOWN_DETAIL
 from fastapi import HTTPException
-from sqlalchemy import event, select
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from tests._machine_lab import INTERNAL, L2, OTHER_TYPES, USER, open_lab
@@ -32,13 +32,6 @@ from tests._machine_lab import INTERNAL, L2, OTHER_TYPES, USER, open_lab
 @pytest.fixture
 async def lab():
     engine = create_async_engine("sqlite+aiosqlite:///:memory:")
-
-    @event.listens_for(engine.sync_engine, "connect")
-    def _enforce_foreign_keys(dbapi_connection, _record):
-        cursor = dbapi_connection.cursor()
-        cursor.execute("PRAGMA foreign_keys=ON")
-        cursor.close()
-
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
     with patch("app.services.hypervisor_service.validate_secret_exists", AsyncMock()):
@@ -204,10 +197,6 @@ async def test_a_named_device_is_not_deleted_until_it_is_taken_off(lab):
             "Cannot delete device: hypervisor 'h' names it as its switch"
         )
         unused.assert_not_awaited()
-        # The same when the naming comes between the question and the delete.
-        with patch("app.routers.devices.refuse_delete_of_a_switch", AsyncMock()):
-            resp = await lab.send("DELETE", f"/devices/{device}", 409)
-        assert "hypervisor 'h' names it" in resp.json()["detail"]
         await lab.send("PUT", f"/hypervisors/{hypervisor}", 200, json={"switch_device_id": None})
         await lab.send("DELETE", f"/devices/{device}", 204)
 

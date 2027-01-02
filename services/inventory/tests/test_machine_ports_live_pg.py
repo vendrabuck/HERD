@@ -246,6 +246,20 @@ async def test_a_naming_beside_a_change_of_the_device(lab, beside):
     assert seen
 
 
+async def test_a_naming_after_the_deletes_question_is_still_an_answer_in_words(lab):
+    """The foreign key refuses the delete then, and the hypervisor is named as before. Here
+    and not on SQLite, whose tables may lack this key: SQLAlchemy leaves a constraint it
+    once added with ALTER out of every later CREATE TABLE of the process."""
+    device = (await lab.device("d"))["id"]
+    await lab.hypervisor("h", switch_device_id=uuid.UUID(device))
+    with patch("app.routers.devices.refuse_delete_of_a_switch", AsyncMock()):
+        resp = await lab.send("DELETE", f"/devices/{device}", 409)
+    assert resp.json()["detail"] == (
+        f"Cannot delete device: hypervisor '{lab.name('h')}' names it as its switch"
+    )
+    await lab.send("GET", f"/devices/{device}", 200)
+
+
 async def test_a_port_templates_delete_beside_a_template_that_names_it(lab):
     template = await lab.dynamic()
     path = f"/templates/{template['id']}"
