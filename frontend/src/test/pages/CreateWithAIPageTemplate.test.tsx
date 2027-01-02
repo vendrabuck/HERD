@@ -589,6 +589,24 @@ describe("Create with AI: changing the template of a plan (AI-PLAN-28)", () => {
     for (const radio of questions().flatMap((each) => within(each).getAllByRole("radio"))) expect(radio).not.toBeChecked();
     expect(planIt()).toBeDisabled();
   });
+
+  it("drops a proposal that was still out, which would replace the template gone back to", async () => {
+    const service = fakeService(planOfTemplate());
+    let open = () => {};
+    service.answers.propose = () => new Promise<Response>((resolve) => (open = () => resolve(HttpResponse.json(proposal({ name: "Too late" })))));
+    const { user } = renderCreateWithAI(undefined, NEW);
+    await user.type(await screen.findByLabelText("Device model"), "x");
+    await user.click(button("Propose the fields"));
+    await waitFor(() => expect(service.bodiesOf("propose")).toHaveLength(1));
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await user.click(await screen.findByRole("link", { name: "New template Arista 7280" }));
+    await user.click(await screen.findByRole("button", { name: "Change the template" }));
+    await act(async () => open());
+    await flushPending();
+    expect(screen.getByLabelText("Name")).toHaveValue("Arista 7280");
+    expect(screen.getByLabelText("Name")).toBeEnabled();
+    expect(toastCalls).toEqual([]);
+  });
 });
 
 describe("Create with AI: every end of a plan with a new template (AI-PLAN-31)", () => {

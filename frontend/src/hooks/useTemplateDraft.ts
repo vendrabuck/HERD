@@ -80,6 +80,10 @@ export function useTemplateDraft() {
     }, []),
     /** The form of a plan's template: as the person left it while it is still that one, else filled from the plan with every question open. */
     reopen: (template: PlannedTemplate) => {
+      // A proposal still out was asked for the form as it was, and would replace this one.
+      out.current?.abort();
+      out.current = null;
+      setIsProposing(false);
       if (isFormOf(draft, template)) return;
       setDraft((before) => formOfPlan(before, template));
       setNotes(null);
