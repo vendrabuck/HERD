@@ -38,6 +38,8 @@ import json
 import logging
 import uuid
 from collections.abc import Callable, Collection, Mapping
+from dataclasses import dataclass
+from datetime import datetime
 from typing import Any
 
 from fastapi import HTTPException
@@ -46,6 +48,7 @@ from herd_common.csv_import import read_csv_rows
 from herd_common.csv_safety import csv_safe_cell, csv_unsafe_cell
 from herd_common.json_depth import JSON_OBJECT_MAX_DEPTH, nested_deeper_than
 from herd_common.rehearsal import rehearsal_session
+from herd_common.timeutil import to_utc_instant
 from herd_common.validation_errors import holds_lone_surrogate
 from pydantic import BaseModel, ValidationError
 from sqlalchemy import select
@@ -192,6 +195,22 @@ DEVICE_ON_ANOTHER_TEMPLATE_REASON = (
     "an import cannot move a device to another template"
 )
 
+# The rows of a device import that names the template it was made from (`TemplateRead`),
+# where that template is not the one the row would be written on. `{name!r}` is the row's
+# `template_name`. Each ends with what to do: a page shows the reason as it is.
+TEMPLATE_CHANGED_REASON = (
+    "template {name!r} was changed after it was read for this row; plan the row again on the "
+    "template as it is now"
+)
+TEMPLATE_GONE_REASON = (
+    "the template that was read for this row, {name!r}, does not exist any more; plan the row "
+    "again on another template"
+)
+ANOTHER_TEMPLATE_READ_REASON = (
+    "the row names template {name!r}, which is not the template that was read for it; plan the "
+    "row again on the template it names"
+)
+
 # A row for an existing template that carries another type (issue #2397): the type cannot
 # change after the create, so the row is refused as the device row above is. Both types
 # are one of `TemplateType`: any other cell is the schema's to refuse.
@@ -240,6 +259,15 @@ class _RowReasonError(ValueError):
     """A row failure whose text is a reason this module chose: one of the fixed
     reasons above, or a JSON decoder's message (`_json_syntax_reason`). Never built
     from a cell's value or from another exception's text."""
+
+
+@dataclass(frozen=True)
+class TemplateRead:
+    """The template a device import was made from, as its sender read it. Every write of a
+    template moves its `updated_at` (INV-BULK-34), so the two name one state of it."""
+
+    id: uuid.UUID
+    updated_at: datetime
 
 
 def _json_syntax_reason(exc: json.JSONDecodeError) -> str:
@@ -779,15 +807,22 @@ async def import_devices(
     actor_id: uuid.UUID | None,
     actor_name: str | None,
     create_only: bool = False,
+    template_read: TemplateRead | None = None,
 ) -> BulkImportReport:
     """Import a device file. With `create_only` a row whose name a stored device has is
-    rejected and changes nothing, where it would otherwise update that device."""
+    rejected and changes nothing, where it would otherwise update that device. With
+    `template_read` a row is written only on that template, and only while it is as its
+    sender read it."""
     rows = await run_bulk_work(_read_device_import, raw, fmt)
     if dry_run:
         async with rehearsal_session(db, REHEARSAL_TURN) as rehearsal:
-            report = await _import_device_rows(rehearsal, rows, actor_id, actor_name, create_only)
+            report = await _import_device_rows(
+                rehearsal, rows, actor_id, actor_name, create_only, template_read=template_read
+            )
     else:
-        report = await _import_device_rows(db, rows, actor_id, actor_name, create_only)
+        report = await _import_device_rows(
+            db, rows, actor_id, actor_name, create_only, template_read=template_read
+        )
     report.dry_run = dry_run
     return report
 
@@ -841,6 +876,35 @@ def _no_template_reason(name: str, template_ids_by_name: Mapping[str, uuid.UUID 
     return f"template not found by name: {name!r}"
 
 
+async def _hold_template_as_read(
+    db: AsyncSession, read: TemplateRead, name: str, named_id: uuid.UUID | None
+) -> uuid.UUID:
+    """The id of the template the import was made from, when a row that names `name`, the
+    template `named_id`, may be written on it; else the row's refusal is raised. THE one
+    judgment of it.
+
+    It is made in the row's own transaction, on the row of the template read `FOR SHARE`,
+    which waits for a change that is under way and then reads what it left; the next change
+    waits until the row's transaction has ended. `populate_existing` puts what was read in the
+    place of what this session loaded for an earlier row, so the create or the update that
+    follows reads the fields that were judged. SQLite has no row locks and ignores the
+    clause."""
+    result = await db.execute(
+        select(DeviceTemplate)
+        .where(DeviceTemplate.id == read.id)
+        .with_for_update(read=True, of=DeviceTemplate)
+        .execution_options(populate_existing=True)
+    )
+    template = result.scalar_one_or_none()
+    if template is None:
+        raise _RowReasonError(TEMPLATE_GONE_REASON.format(name=name))
+    if to_utc_instant(template.updated_at) != read.updated_at:
+        raise _RowReasonError(TEMPLATE_CHANGED_REASON.format(name=name))
+    if template.id != named_id:
+        raise _RowReasonError(ANOTHER_TEMPLATE_READ_REASON.format(name=name))
+    return template.id
+
+
 async def _import_device_row(
     db: AsyncSession,
     index: int,
@@ -850,9 +914,11 @@ async def _import_device_row(
     actor_id: uuid.UUID | None,
     actor_name: str | None,
     create_only: bool,
+    template_read: TemplateRead | None,
 ) -> RowResult:
     """One device row's outcome. A row that fails in the schema, in the create or update
-    function, or in the database raises, and the row loop rolls it back and names it. A
+    function, or in the database raises, and the row loop rolls it back and names it. So does
+    every refusal after `_hold_template_as_read`, which lets go of the template at once. A
     name `template_ids_by_name` holds without an id is a template the same file refused."""
     refused = await _refused_for_its_name(
         db, index, name, Device, "device", device_name_taken_detail, create_only
@@ -864,6 +930,8 @@ async def _import_device_row(
     if not template_name:
         return _rejected(index, name, "missing required field: template_name")
     template_id = template_ids_by_name.get(template_name)
+    if template_read is not None:
+        template_id = await _hold_template_as_read(db, template_read, template_name, template_id)
     if template_id is None:
         return _rejected(index, name, _no_template_reason(template_name, template_ids_by_name))
 
@@ -879,7 +947,7 @@ async def _import_device_row(
         # the missing column rather than let the schema report an enum mismatch on None
         # (issue #1016).
         if raw_row.get("topology_type") in (None, ""):
-            return _rejected(index, name, "missing required field: topology_type")
+            raise _RowReasonError("missing required field: topology_type")
         create = _device_create(raw_row, name, template_id, field_data, poll)
         await create_device(db, create, created_by=actor_id, created_by_name=actor_name)
         return RowResult(row=index, action="create", identity=name)
@@ -888,7 +956,7 @@ async def _import_device_row(
         reason = DEVICE_ON_ANOTHER_TEMPLATE_REASON.format(
             stored=existing.template.name, named=template_name
         )
-        return _rejected(index, name, reason)
+        raise _RowReasonError(reason)
 
     update = _device_update(raw_row, field_data, poll)
     updated = await update_device(
@@ -908,6 +976,7 @@ async def _import_device_rows(
     actor_name: str | None,
     create_only: bool,
     refused_templates: Collection[str] = (),
+    template_read: TemplateRead | None = None,
 ) -> BulkImportReport:
     """Run every device row through the real create/update path on `db`
     (the request session, or a rehearsal session for a dry run). A row that names one of
@@ -933,7 +1002,15 @@ async def _import_device_rows(
         name = raw_row.get("name") or ""
         try:
             result = await _import_device_row(
-                db, index, raw_row, name, template_ids_by_name, actor_id, actor_name, create_only
+                db,
+                index,
+                raw_row,
+                name,
+                template_ids_by_name,
+                actor_id,
+                actor_name,
+                create_only,
+                template_read,
             )
         except HTTPException as exc:
             await db.rollback()
