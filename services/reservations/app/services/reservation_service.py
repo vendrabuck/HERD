@@ -4105,17 +4105,17 @@ async def _fail_create_after_its_flip(
     return True
 
 
-async def _keep_if_its_topology_stays(db: AsyncSession, reservation: Reservation) -> bool:
+async def _keep_if_its_topology_stays(db: AsyncSession, reservation: Reservation) -> None:
     """Ask cabling whether the topology of a booking just stored is still there, and refuse the
     booking when it is not or cabling does not say: the row is taken back and TopologyGone or
     UpstreamUnavailable raised (RES-TOPO-10). A booking without a topology asks nothing.
 
-    False when cabling did not say and another writer has moved the row to a live status
-    meanwhile, which is the sweep: it asks for itself (`_activate_pending_reservation`), and
-    the booking is its to start or to end.
+    The booking is kept as well when cabling did not say and another writer has moved the row
+    to a live status meanwhile. That is the sweep, which began to start it and asks for itself
+    (`_activate_pending_reservation`).
     """
     if reservation.topology_id is None:
-        return True
+        return
     topology_id = reservation.topology_id
     await _end_read_transaction(db)
     if not db.is_active:
@@ -4154,8 +4154,6 @@ async def _keep_if_its_topology_stays(db: AsyncSession, reservation: Reservation
         await db.refresh(reservation)
         if reservation.status in _TERMINAL_STATUSES:
             raise
-        return False
-    return True
 
 
 async def _make_fork_of_started_booking(db: AsyncSession, reservation: Reservation) -> None:
@@ -4331,8 +4329,7 @@ async def create_reservation(
         },
     )
     # Nothing is done for a booking before its topology is known to stay.
-    if not await _keep_if_its_topology_stays(db, reservation):
-        return reservation
+    await _keep_if_its_topology_stays(db, reservation)
 
     # Scheduled-future booking: stop here. No inventory flip, no fork, no
     # reservation.created. The expiration task's activation cycle runs all of

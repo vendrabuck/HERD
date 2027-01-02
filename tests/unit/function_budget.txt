@@ -120,7 +120,7 @@ services/reservations/app/services/reservation_service.py::_record_wiring_refusa
 
 services/reservations/app/services/reservation_service.py::apply_provision_result 116 17 44f3a02c
 
-services/reservations/app/services/reservation_service.py::create_reservation 97 26 b839776d
+services/reservations/app/services/reservation_service.py::create_reservation 96 25 767d5051
 
 services/reservations/app/services/reservation_service.py::update_reservation 155 38 1242bc0d
 
