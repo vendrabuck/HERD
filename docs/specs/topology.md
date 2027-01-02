@@ -238,7 +238,7 @@ Every row is guarded by `X-Internal-Token` (TOPO-FORK-1).
 |---|---|---|---|---|---|
 | GET | `/connections/internal` | `X-Internal-Token` | no caller in `services/` today | the unfiltered connection page | TOPO-CONNINT-1 |
 | GET | `/connections/internal/by-port?device_id&port_name` | `X-Internal-Token` | inventory (port delete and rename guard) | `{connection_count, connection_ids}` | TOPO-CONNINT-2 |
-| GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size}` | TOPO-FABRIC-1 |
+| GET | `/fabric/internal?device_id` | `X-Internal-Token` | execution (VLAN allocation scope) | `{device_id, fabric_id, component_size, device_ids}` | TOPO-FABRIC-1 |
 | GET | `/internal/protected-ports?device_id&device_id` | `X-Internal-Token` | execution (protected-port check, ADR 0019; not yet called on main) | `{devices: [{device_id, ports}]}` | TOPO-SHARE-10 |
 | POST | `/topologies/{id}/validate/internal?l3` | `X-Internal-Token` | reservations (create, and a device-set PATCH while there is no fork) | `StoredTopologyValidationResponse` | TOPO-VAL-12, TOPO-VAL-14, TOPO-VAL-16, TOPO-SHAPE-6 |
 | POST | `/internal/forks` | `X-Internal-Token` | reservations (activation, sweep backstop, lazy read) | `{fork_id, version_number}` (201) | TOPO-FSTATE-1, TOPO-FVER-1, TOPO-FORK-2 to TOPO-FORK-8, TOPO-ORDER-3, TOPO-SHAPE-8, TOPO-SHAPE-11, TOPO-PCHOICE-1 to TOPO-PCHOICE-5 |

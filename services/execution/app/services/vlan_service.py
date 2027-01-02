@@ -137,13 +137,23 @@ def _derive_vlan_id(reservation_id: str) -> int:
     return (uuid.UUID(reservation_id).int % (VLAN_MAX - VLAN_MIN + 1)) + VLAN_MIN
 
 
-async def fetch_fabric_id(device_id: str) -> uuid.UUID:
-    """Fetch a device's CURRENT fabric id (connected-component key) from cabling.
+@dataclass(frozen=True)
+class Fabric:
+    """One answer of cabling: the id of a connected component, and its member devices."""
+
+    id: uuid.UUID
+    members: frozenset[str] = frozenset()
+
+
+async def fetch_fabric_id(device_id: str) -> Fabric:
+    """Fetch a device's CURRENT fabric id (connected-component key) from cabling, with the
+    component's members as the same read found them (none from a cabling that does not say them).
 
     Raises TransientUpstreamError on any non-200 answer, a transport error, or a body
-    that is not a JSON object with a UUID `fabric_id` (issue #1003, fail closed; its
-    text ends with `read_json_body`'s reason): there is no stand-in fabric, so an
-    unanswerable lookup defers the allocation instead of guessing a scope.
+    that is not a JSON object with a UUID `fabric_id`, and UUIDs in `device_ids` when it has
+    that (issue #1003, fail closed; its text ends with `read_json_body`'s reason): there is
+    no stand-in fabric, so an unanswerable lookup defers the allocation instead of guessing
+    a scope.
     """
     url = f"{settings.cabling_service_url}/fabric/internal"
     what = f"cabling fabric lookup for device {device_id}"
@@ -160,23 +170,28 @@ async def fetch_fabric_id(device_id: str) -> uuid.UUID:
     if resp.status_code != 200:
         raise TransientUpstreamError(f"{what}: upstream {resp.status_code}")
     try:
-        fabric_id = read_json_body(resp, expect=dict).get("fabric_id")
-        if not is_uuid_text(fabric_id):
+        answer = read_json_body(resp, expect=dict)
+        fabric_id, members = answer.get("fabric_id"), answer.get("device_ids", [])
+        if not isinstance(members, list) or not all(map(is_uuid_text, [fabric_id, *members])):
             raise UpstreamBodyUnusable(WRONG_FIELD)
     except UpstreamBodyUnusable as exc:
         raise TransientUpstreamError(f"{what}: unparseable answer ({exc.reason})") from None
-    return uuid.UUID(fabric_id)
+    return Fabric(uuid.UUID(fabric_id), frozenset(members))
 
 
 class FabricResolver:
     """Memoized CURRENT-fabric lookup for one allocation pass (issue #1003).
 
-    Each switch is looked up at most once per pass. The default fetch is the
-    module-level fetch_fabric_id, resolved at call time. A failed lookup raises
-    TransientUpstreamError and is not cached.
+    Each component is looked up at most once per pass: an answer stands for every member it
+    names. An id is derived from the whole member set, so a cable made or removed anywhere in
+    the component between two lookups would give two switches that stay joined two ids.
+
+    The default fetch is the module-level fetch_fabric_id, resolved at call time; a fetch that
+    answers an id alone stands for its one switch. A failed lookup raises TransientUpstreamError
+    and is not cached.
     """
 
-    def __init__(self, fetch: Callable[[str], Awaitable[uuid.UUID]] | None = None) -> None:
+    def __init__(self, fetch: Callable[[str], Awaitable[Fabric | uuid.UUID]] | None = None) -> None:
         self._fetch = fetch
         self._cache: dict[str, uuid.UUID] = {}
 
@@ -184,7 +199,11 @@ class FabricResolver:
         key = str(switch_id)
         if key not in self._cache:
             fetch = self._fetch if self._fetch is not None else fetch_fabric_id
-            self._cache[key] = await fetch(key)
+            answer = await fetch(key)
+            fabric = answer if isinstance(answer, Fabric) else Fabric(answer)
+            self._cache[key] = fabric.id
+            for member in fabric.members:
+                self._cache.setdefault(member, fabric.id)
         return self._cache[key]
 
 
