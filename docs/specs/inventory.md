@@ -6,7 +6,7 @@
 | Last full review | 2026-10-06 |
 | Owning services | inventory (`services/inventory/`) |
 | Other services involved | auth (user group membership and names), reservations (device delete guard, device holds), cabling (device delete guard, device-group boundary and visibility lookups), secrets (hypervisor secret reference), execution (reads devices, templates, drivers, and hypervisors; creates and deletes dynamic-instance devices; health polling) |
-| Design records | [ADR 0002](../design/0002-driver-published-config-schemas.md), [ADR 0004](../design/0004-dynamic-resources.md), [ADR 0014](../design/0014-first-class-layer-3-routing.md) |
+| Design records | [ADR 0002](../design/0002-driver-published-config-schemas.md), [ADR 0004](../design/0004-dynamic-resources.md), [ADR 0014](../design/0014-first-class-layer-3-routing.md), [ADR 0021](../design/0021-dynamic-instances-in-the-wiring.md) |
 | Related guides | [ADMIN_HANDBOOK.md](../ADMIN_HANDBOOK.md), [USER_GUIDE.md](../USER_GUIDE.md), [ROLES.md](../ROLES.md), [BULK_IMPORT_EXPORT.md](../BULK_IMPORT_EXPORT.md), [DRIVERS.md](../DRIVERS.md), [ENV_VARS.md](../ENV_VARS.md) |
 
 All API paths below are the inventory service's own paths. Through the gateway they are
