@@ -171,7 +171,14 @@ def _parse_driver_metadata(filename: str, file_data: bytes) -> dict:
     except TarCeilingError as exc:
         raise HTTPException(status_code=422, detail=tar_ceiling_detail(exc))
     except Exception as exc:
-        logger.info("driver upload: could not parse driver_metadata.json (%s)", exc)
+        # The class and the message's length, as execution tells a package it cannot
+        # read (CFG-SBX-13).
+        logger.info(
+            "driver upload: could not parse driver_metadata.json "
+            "(%s, its message has %d characters)",
+            type(exc).__name__,
+            len(str(exc)),
+        )
         return {}
     if not isinstance(meta, dict):
         return {}

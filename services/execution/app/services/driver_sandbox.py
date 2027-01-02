@@ -21,6 +21,7 @@ from herd_common.field_masking import any_case_match, folded_key
 from sqlalchemy import Integer, String
 
 from app.config import settings
+from app.services.driver_text import length_told
 
 logger = logging.getLogger(__name__)
 
@@ -57,7 +58,7 @@ UNRECORDED_CLASS_NAME_ERROR = "driver raised an exception whose class name is no
 # a process (CFG-SBX-10, issue #1747): fixed text, in place of `driver raised
 # <ClassName>`, naming the settings that set those limits. The runner marks the
 # failure answer (`_runner._refused_by_a_limit`); the class and the message still go
-# to the caller for the log only, as for any raise.
+# to the caller, as for any raise.
 LIMIT_REFUSED_ERROR = (
     "driver could not start a thread or process: a limit refused it "
     "(EXECUTION_PIDS_LIMIT, DRIVER_RLIMIT_NPROC, DRIVER_RLIMIT_AS_BYTES)"
@@ -83,9 +84,6 @@ FAILURE_ANSWER_MARKER = "#driver-raised "
 # The whitespace JSON allows around a value (RFC 8259): space, tab, line feed,
 # carriage return. The only whitespace the answer channel's reader skips.
 _JSON_WHITESPACE = " \t\n\r"
-
-# How much of an unparsable answer the log line keeps.
-_LOGGED_ANSWER_CHARS = 1000
 
 
 def _kill_group(pgid: int) -> None:
@@ -183,12 +181,25 @@ def _collect(
 def _decode(data: bytes, stream, errors: str | None = None) -> str:
     """Decode a pipe's bytes exactly as `subprocess.run(text=True)` does: the
     pipe's own encoding and error handler, then universal newlines. `errors`,
-    when given, replaces the pipe's error handler."""
-    return (
-        data.decode(stream.encoding, errors or stream.errors)
-        .replace("\r\n", "\n")
-        .replace("\r", "\n")
-    )
+    when given, replaces the pipe's error handler.
+
+    Bytes that do not decode raise a `UnicodeDecodeError` that names the place, the
+    reason, and how many bytes there were, and holds none of them (CFG-SBX-13). It is
+    raised after the `except` block, so it has no context that does.
+    """
+    try:
+        text = data.decode(stream.encoding, errors or stream.errors)
+    except UnicodeDecodeError as exc:
+        refused = UnicodeDecodeError(
+            exc.encoding,
+            b"",
+            exc.start,
+            exc.end,
+            f"{exc.reason} ({len(data)} bytes in all)",
+        )
+    else:
+        return text.replace("\r\n", "\n").replace("\r", "\n")
+    raise refused
 
 
 def _run_child(
@@ -677,18 +688,19 @@ def execute_driver_method(
         text). `error` is then already the safe, class-name-only string
         (f"driver raised {exception_class}"), or the fixed LIMIT_REFUSED_ERROR
         when the runner found that a limit refused the driver a thread or a
-        process (CFG-SBX-10); exception_message is for the
-        caller to LOG ONLY, since it can carry hosts, paths, or
-        credential-adjacent text, and must never be stored on a row or
-        returned to an API caller. A raise whose class name
+        process (CFG-SBX-10); exception_message is for the package
+        validator's report (`package_validator._validation_error_text`), and a
+        log line holds its length only (CFG-SBX-13). It must never be stored on
+        a row or returned to any other API caller. A raise whose class name
         `is_recordable_class_name` refuses fails with UNRECORDED_CLASS_NAME_ERROR
         and carries neither extra key. `output` on success is the value the
         driver method returned, decoded from the child's stdout, which carries
         nothing else (issue #1701). A `stderr` key, when present, holds the
         child's stderr, where any text the driver wrote to stdout or stderr
-        lands; it is for the caller to LOG (on a run, never stored or
-        returned; the package validator's report on a failed call is the one
-        reader that shows it, `package_validator._validation_error_text`).
+        lands, or the child's stdout when it exited above 0 and wrote no stderr.
+        On a run it is never stored or returned, and a log line holds its length
+        only; the package validator's report on a failed call is the one
+        reader that shows it, `package_validator._validation_error_text`.
         An exit 0 whose stdout is empty or only JSON whitespace fails with
         ANSWER_MISSING_ERROR, one whose stdout is not one JSON document, or is one
         this process cannot read (an integer past the digit limit, nesting past
@@ -835,9 +847,9 @@ def execute_driver_method(
             # process between the write and that exit (a thread calling
             # os._exit(0)), and the run is still the raise it reports, never a
             # success. Surface only the exception CLASS as 'error' (what a
-            # caller may store or return); the full exception_message rides
-            # along for the caller to LOG, never to persist or return, since it
-            # can carry hosts, paths, or credential-adjacent text. A class name
+            # caller may store or return); the exception_message rides along
+            # for the package validator's report and for its length in a log
+            # line (CFG-SBX-13). A class name
             # that is not an ASCII Python identifier of at most
             # RECORDED_CLASS_NAME_MAX_CHARS characters is not recorded: the
             # error is UNRECORDED_CLASS_NAME_ERROR, and neither the name nor the
@@ -847,7 +859,7 @@ def execute_driver_method(
             # A failure answer the runner marked `limit_refused` (a limit refused
             # the driver a thread or a process, CFG-SBX-10) records the fixed
             # LIMIT_REFUSED_ERROR in place of the class name, and keeps the class
-            # and the message for the log like any other raise.
+            # and the message like any other raise.
             failure_answer = (
                 _parse_failure_answer(result.stdout) if result.returncode in (0, 1) else None
             )
@@ -876,9 +888,9 @@ def execute_driver_method(
                     "transcript": transcript,
                 }
             if result.returncode == 0:
-                # A failed answer's stderr rides on the 'stderr' key for the caller to
-                # log, as on the unstructured failure below.
-                output, answer_error = _read_answer(result.stdout)
+                # A failed answer's stderr rides on the 'stderr' key, as on the
+                # unstructured failure below.
+                output, answer_error = _read_answer(result.stdout, action, context)
                 if answer_error is not None:
                     return {
                         "success": False,
@@ -917,10 +929,8 @@ def execute_driver_method(
                 # runner could not write (the driver closed the answer
                 # channel). The raw stderr is NOT
                 # stored as 'error' (issue #840): a caller may persist or return
-                # 'error', and unstructured child output can carry the same
-                # hosts, paths, and credential-adjacent text an exception
-                # message can. It rides on the separate 'stderr' key, exactly
-                # as it does on a clean exit (issue #394), for callers to LOG.
+                # 'error'. It rides on the separate 'stderr' key, exactly as it
+                # does on a clean exit (issue #394); a log line holds its length.
                 return {
                     "success": False,
                     "output": None,
@@ -957,7 +967,22 @@ def execute_driver_method(
         _remove_call_files(call_files)
 
 
-def _read_answer(stdout: str) -> tuple[object, str | None]:
+def _call_ids(action: str, context: dict) -> dict[str, str]:
+    """The driver method and the ids of a sandbox call, for a log line's `extra`.
+
+    The ids are the ones the context's builder wrote (`DriverContext.written`), never a
+    field's value under the same key.
+    """
+    ids = {"driver_action": action}
+    written = written_context_keys(context)
+    for name in ("device_id", "request_id", "reservation_id"):
+        key = f"HERD_{name}"
+        if key in written and context.get(key):
+            ids[name] = str(context[key])
+    return ids
+
+
+def _read_answer(stdout: str, action: str, context: dict) -> tuple[object, str | None]:
     """The value a child that exited 0 answered with, and the fixed error of an answer
     that is missing or cannot be read (None when it is read).
 
@@ -966,21 +991,29 @@ def _read_answer(stdout: str) -> tuple[object, str | None]:
     (`_runner._claim_answer_channel`). An exit 0 whose stdout is empty (a driver that
     called sys.exit(0) or os._exit(0) before the runner answered) or is not one JSON
     document (something other than the runner wrote to the answer channel, or a failure
-    answer that is not whole) is a failed run with a fixed error. The answer text goes
-    to this function's log line only.
+    answer that is not whole) is a failed run with a fixed error. The log line of an
+    answer that cannot be read names the class of the failure, the answer's length, and
+    the call's ids (`_call_ids`).
     """
     if not stdout.strip(_JSON_WHITESPACE):
         return None, ANSWER_MISSING_ERROR
     try:
         return json.loads(stdout), None
-    except (ValueError, RecursionError):
+    except (ValueError, RecursionError) as exc:
         # Not one JSON document, or one this process cannot read: an integer past the
         # digit limit (a driver can lift its own with sys.set_int_max_str_digits(0)) or
         # nesting past the recursion limit. Either way the answer is unusable, never a
         # raise here.
         logger.error(
-            "Driver child exited 0 with an answer that is not JSON: %r",
-            stdout[:_LOGGED_ANSWER_CHARS],
+            "Driver child exited 0 with an answer that is not JSON (%s, %s), from %s",
+            type(exc).__name__,
+            length_told(stdout),
+            action,
+            extra={
+                "action": "driver_answer_not_read",
+                "error_class": type(exc).__name__,
+                **_call_ids(action, context),
+            },
         )
         return None, ANSWER_UNPARSABLE_ERROR
 
@@ -1178,7 +1211,7 @@ def driver_raised_text(exception_class: str) -> str:
     The one wording, used by `execute_driver_method` for a driver that raised in its
     child and by the wiring retry (`nats_consumer._run_driver_with_retry`) for a
     sandbox call that raised in the service. Only the class name is stored or
-    returned (issue #840); the exception's message goes to the log.
+    returned (issue #840).
     """
     return f"driver raised {exception_class}"
 

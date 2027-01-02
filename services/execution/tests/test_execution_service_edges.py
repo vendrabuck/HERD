@@ -413,11 +413,9 @@ async def test_run_driver_action_raised_exception_stores_class_name_only(db, mon
 
 
 @pytest.mark.asyncio
-async def test_run_driver_action_raised_exception_logs_full_text_with_run_id(
-    db, monkeypatch, caplog
-):
-    """The full exception text goes to the service log, tagged with run_id,
-    even though it never reaches the stored/returned error."""
+async def test_a_raise_is_logged_by_class_and_length_with_the_run_id(db, monkeypatch, caplog):
+    """The service's log line names the run, the device, the method, the exception's class,
+    and its message's length, and no field of it holds the message (CFG-SBX-13)."""
     monkeypatch.setattr(ex_service, "load_driver", AsyncMock(return_value="/tmp/driver"))
     monkeypatch.setattr(ex_service, "get_driver_metadata", AsyncMock(return_value={}))
     monkeypatch.setattr(
@@ -444,18 +442,14 @@ async def test_run_driver_action_raised_exception_logs_full_text_with_run_id(
     matching = [r for r in caplog.records if getattr(r, "run_id", None) == str(run.id)]
     assert len(matching) == 1
     assert matching[0].exception_class == "RuntimeError"
-    assert matching[0].exception_message == "connection refused to 10.9.9.9"
+    assert (matching[0].device_id, matching[0].driver_action) == (str(run.device_id), "status")
 
-    # What an operator actually reads is the line herd_common's JSONFormatter
-    # emits, and that formatter keeps only a fixed allowlist of extra keys, so
-    # the asserts above would pass even if the diagnosis never reached the
-    # container log. Format the record for real and check the text survived.
+    # The line herd_common's JSONFormatter emits, which is the whole record.
     from herd_common.logging import JSONFormatter
 
     line = JSONFormatter("execution").format(matching[0])
-    assert "connection refused to 10.9.9.9" in line
-    assert "RuntimeError" in line
-    assert str(run.id) in line
+    assert "10.9.9.9" not in line + repr(vars(matching[0]))
+    assert f"Driver call raised RuntimeError on run {run.id}; its message has 30 characters" in line
 
 
 @pytest.mark.asyncio
@@ -1063,12 +1057,12 @@ async def test_configure_refusal_names_the_device_on_both_validation_paths(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("structured", [False, True], ids=["unstructured", "raised"])
-async def test_child_failure_stderr_is_logged_only_without_a_structured_line(
+async def test_a_childs_output_is_told_by_length_only_without_a_failure_answer(
     db, monkeypatch, caplog, structured
 ):
-    """Issue #840: a child that failed without a structured exception line has its
-    stderr logged in one line with the run id; a child whose driver call raised is
-    logged through the exception line instead, and its stderr is not logged."""
+    """Issue #840: a child that failed without a failure answer has one line with the run
+    id and the length of what it wrote; a child whose driver call raised is told by the
+    exception's line instead. Neither line holds the text (CFG-SBX-13)."""
     result = {
         "success": False,
         "output": None,
@@ -1085,13 +1079,14 @@ async def test_child_failure_stderr_is_logged_only_without_a_structured_line(
             db, _device_data(), _template_data(), "status", USER_ID, initiator="user"
         )
 
-    lines = [r.getMessage() for r in caplog.records if "stderr-marker-61" in r.getMessage()]
+    lines = [r.getMessage() for r in caplog.records]
     if structured:
-        assert lines == []
+        assert lines == [
+            f"Driver call raised RuntimeError on run {run.id}; its message has 4 characters"
+        ]
     else:
         assert lines == [
-            f"Driver process failed on run {run.id} (driver process failed): "
-            "Traceback: stderr-marker-61"
+            f"Driver process failed on run {run.id} (driver process failed); it wrote 27 characters"
         ]
     assert (run.status, run.error) == ("FAILED", "driver process failed")
 

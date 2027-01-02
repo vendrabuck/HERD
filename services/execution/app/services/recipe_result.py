@@ -157,7 +157,21 @@ def json_type_name(value: object) -> str:
     return f"a {type(value).__name__}"
 
 
-def field_data_problem(result: dict) -> str | None:
+class FieldDataProblem(str):
+    """Why a create's `field_data` cannot be sent: as a text, the report's own sentence,
+    which names the key path. `told` is the same problem for a log line and for an
+    exception's message: a key or a value, and what is wrong with it, with no key
+    (CFG-SBX-13)."""
+
+    told: str
+
+    def __new__(cls, where: str, what: str, *, told: str):
+        problem = super().__new__(cls, f"{where} {what}")
+        problem.told = f"{told} {what}"
+        return problem
+
+
+def field_data_problem(result: dict) -> FieldDataProblem | None:
     """Why the `field_data` of a create_instance result cannot be sent to inventory, or
     None when it can (issue #1835).
 
@@ -184,11 +198,11 @@ def field_data_problem(result: dict) -> str | None:
     The answer is fixed text naming the first problem in document order by the JSON
     type or the key path (`field_data["vm"]["disks"][0]`, each key as its JSON text,
     so a key's own NUL or surrogate is an escape), never the value; the path is cut as
-    `_field_data_path` says. Iterative, so a value as deep as the JSON decoder allows
-    never meets the recursion limit here. It measures depth in this walk rather than
-    with `herd_common.json_depth.nested_deeper_than`, by decision: the problems of
-    every kind are judged in one pass in document order, and the depth problem names
-    the path of the first container past the bound (docs/specs/CONVENTIONS.md).
+    `_field_data_path` says. Its `told` names no key. Iterative, so a value as deep as the
+    JSON decoder allows never meets the recursion limit here. It measures depth in this walk
+    rather than with `herd_common.json_depth.nested_deeper_than`, by decision: the problems
+    of every kind are judged in one pass in document order, and the depth problem names the
+    path of the first container past the bound (docs/specs/CONVENTIONS.md).
     """
     output = result.get("output")
     if not isinstance(output, dict):
@@ -197,21 +211,25 @@ def field_data_problem(result: dict) -> str | None:
     if not field_data:
         return None
     if not isinstance(field_data, dict):
-        return f"field_data is {json_type_name(field_data)}, not an object"
+        what = f"is {json_type_name(field_data)}, not an object"
+        return FieldDataProblem("field_data", what, told="field_data")
     # (value, path, is_key, level); a path is a chain of (parent path, key or index),
     # and the level is the nesting level a container there would have.
     pending: list[tuple[object, tuple | None, bool, int]] = [(field_data, None, False, 1)]
     while pending:
         value, path, is_key, level = pending.pop()
         if isinstance(value, (dict, list)) and level > FIELD_DATA_MAX_DEPTH:
-            return f"{_field_data_path(path)} is nested deeper than {FIELD_DATA_MAX_DEPTH} levels"
+            what = f"is nested deeper than {FIELD_DATA_MAX_DEPTH} levels"
+            return FieldDataProblem(_field_data_path(path), what, told="a value in field_data")
         if isinstance(value, str):
             if _SURROGATE.search(value):
                 where = f"the key {_field_data_path(path)}" if is_key else _field_data_path(path)
-                return f"{where} holds a surrogate code point"
+                told = "a key in field_data" if is_key else "a value in field_data"
+                return FieldDataProblem(where, "holds a surrogate code point", told=told)
         elif isinstance(value, float):
             if not math.isfinite(value):
-                return f"{_field_data_path(path)} is a number that is not finite (NaN or Infinity)"
+                what = "is a number that is not finite (NaN or Infinity)"
+                return FieldDataProblem(_field_data_path(path), what, told="a value in field_data")
         elif isinstance(value, dict):
             children: list[tuple[object, tuple | None, bool, int]] = []
             for key, item in value.items():

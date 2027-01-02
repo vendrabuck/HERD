@@ -293,7 +293,7 @@ def test_metadata_that_cannot_be_read_is_reported_by_class_name(files, class_nam
     assert text not in serialized
     assert tempfile.gettempdir() not in serialized
     (logged,) = [r.getMessage() for r in caplog.records if class_name in r.getMessage()]
-    assert text in logged
+    assert logged.endswith(" characters)") and text not in logged
 
 
 @pytest.mark.parametrize(
@@ -317,7 +317,7 @@ def test_a_python_file_that_cannot_be_read_is_reported_by_class_name(
     files, structural, policy, caplog
 ):
     """A `.py` path that is a directory fails its read with an OSError: both sections
-    report the class name, and the text goes to one log message per file."""
+    report the class name, and one log line per file tells the failure by class and errno."""
     package = make_package_b64({**files, "driver_metadata.json": json.dumps(GOOD_METADATA)})
     with caplog.at_level("WARNING", logger="app.services.package_validator"):
         report = run(package)
@@ -329,7 +329,8 @@ def test_a_python_file_that_cannot_be_read_is_reported_by_class_name(
     assert "Is a directory" not in serialized
     assert tempfile.gettempdir() not in serialized
     (logged,) = [r.getMessage() for r in caplog.records if "IsADirectoryError" in r.getMessage()]
-    assert "Is a directory" in logged
+    assert ".py file " in logged and "(IsADirectoryError EISDIR, " in logged
+    assert "Is a directory" not in logged
 
 
 def test_supports_dry_run_false_fails_policy():
@@ -812,7 +813,7 @@ def test_corrupt_archive_reports_extraction_failure():
 
 def test_extraction_failure_reports_the_class_name_only(caplog):
     """A tar filter error's text carries a path on the execution host; the
-    report keeps only the class name and the text goes to the log (issue #1180).
+    report keeps only the class name and the log line adds the text's length (issue #1180).
     Before, the report read `Failed to extract package: '../escape.py' would be
     extracted to '/tmp/escape.py', which is outside the destination`."""
     buf = io.BytesIO()
@@ -831,8 +832,8 @@ def test_extraction_failure_reports_the_class_name_only(caplog):
     serialized = json.dumps(report)
     assert tempfile.gettempdir() not in serialized
     assert "escape.py" not in serialized
-    leaked = [r.getMessage() for r in caplog.records if "escape.py" in r.getMessage()]
-    assert leaked and tempfile.gettempdir() in leaked[0]
+    (logged,) = [r.getMessage() for r in caplog.records]
+    assert "(OutsideDestinationError, " in logged and "escape.py" not in logged
 
 
 def test_no_temp_dirs_left_behind():

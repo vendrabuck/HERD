@@ -56,7 +56,7 @@ services/common/herd_common/outbox.py::run_outbox_relay 95 25 43f66b70
 
 services/execution/app/services/driver_sandbox.py::execute_driver_method 154 28 e9704c2c
 
-services/execution/app/services/execution_service.py::_drive_run 145 22 2a40087c
+services/execution/app/services/execution_service.py::_drive_run 143 21 c5034caf
 
 services/execution/app/services/health_scheduler.py::fire_poll 146 27 95cc6667
 
@@ -82,7 +82,7 @@ services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 146 36 122041ab
 
-services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 104 21 6b776684
+services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 103 21 97d5ac1b
 
 services/execution/app/services/nats_consumer.py::_teardown_attempt 145 18 fa71e9dd
 

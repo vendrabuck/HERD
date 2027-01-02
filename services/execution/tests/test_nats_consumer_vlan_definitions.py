@@ -49,6 +49,7 @@ from tests._driver_audit import (
     run_input_params,
     utc,
 )
+from tests._driver_text_cases import MARKER, ServiceLog
 from tests._upstream_stub import StubUpstreamReader, always
 
 test_engine = create_async_engine(
@@ -380,6 +381,66 @@ async def test_delete_failure_logs_and_continues(caplog):
     rows = await _membership_rows()
     assert {r.status for r in rows} == {"RELEASED"}, "no FAILED row is parked for a delete failure"
     assert any("lingers" in rec.message for rec in caplog.records), "the loud log line fired"
+
+
+def _returning(action, output):
+    """An execute_driver_method stub whose `action` ran and returned `output`."""
+    _recorded, calls = _recorder()
+
+    def execute_fn(driver_path, called, context, **kwargs):
+        answer = _recorded(driver_path, called, context, **kwargs)
+        return {**SUCCESS_RESULT, "output": output} if called == action else answer
+
+    return execute_fn, calls
+
+
+@pytest.mark.parametrize("step", ["login", "create_vlan"])
+async def test_a_failed_create_vlan_is_told_by_its_run_and_the_length_of_its_error(step):
+    """CFG-SBX-13: the error the driver returned is on the run and on the parked row, and
+    the log line of the failed definition names the run and the error's length."""
+    execute_fn, calls = _returning(step, {"success": False, "error": MARKER})
+    with ServiceLog() as log:
+        await _reconcile([_wire(DUT1, "eth0", SW_L2, "0/0/1")], execute_fn=execute_fn, calls=calls)
+    [row] = await _membership_rows()
+    assert MARKER in row.last_error
+    async with TestSessionLocal() as db:
+        runs = (await db.execute(select(ExecutionRun))).scalars().all()
+    [run] = [r for r in runs if r.action == "create_vlan"]
+    assert MARKER in run.error
+    assert log.holding(MARKER) == []
+    told = ("its error has 12 characters", "vlan_definition_failed", "create_vlan")
+    [line] = log.telling(*told, level=logging.ERROR)
+    assert str(run.id) in line and SW_L2 in line
+    assert ("driver login failed" in line) is (step == "login")
+    assert log.telling("parked FAILED and retryable", SW_L2, level=logging.ERROR)
+
+
+@pytest.mark.parametrize("error", [MARKER, None], ids=["its-own-error", "no-error"])
+async def test_a_failed_delete_vlan_is_told_by_its_run_and_the_length_of_its_error(error):
+    await _reconcile([_wire(DUT1, "eth0", SW_L2, "0/0/1")], fork_version=1)
+    execute_fn, calls = _returning("delete_vlan", {"success": False, "error": error})
+    with ServiceLog() as log:
+        await _reconcile([], fork_version=2, execute_fn=execute_fn, calls=calls)
+    async with TestSessionLocal() as db:
+        runs = (await db.execute(select(ExecutionRun))).scalars().all()
+    [run] = [r for r in runs if r.action == "delete_vlan"]
+    assert run.error == (error or "driver reported failure")
+    assert log.holding(MARKER) == []
+    told = "its error has 12 characters" if error else "driver reported failure"
+    [line] = log.telling(told, "vlan_definition_failed", level=logging.ERROR)
+    assert str(run.id) in line and SW_L2 in line
+    assert log.telling("lingers on the switch", SW_L2, level=logging.ERROR)
+
+
+async def test_a_definition_that_starts_no_run_is_told_by_the_services_own_reason():
+    """A switch that cannot be read as it is: the pinned reason is the service's text, so
+    the line holds it whole, and names no run."""
+    with ServiceLog() as log:
+        await _reconcile([_wire(DUT1, "eth0", SW_L2, "0/0/1")], template=None)
+    [row] = await _membership_rows()
+    [line] = log.telling("vlan_definition_failed", SW_L2, level=logging.ERROR)
+    assert "template" in row.last_error and row.last_error in line
+    assert "run none" in line
 
 
 async def test_delete_skipped_when_vlan_reallocated_on_fabric(caplog):

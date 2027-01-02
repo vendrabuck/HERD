@@ -40,6 +40,7 @@ from app.services.driver_loader import (
     get_driver_config_schema,
     get_driver_metadata,
     load_driver,
+    load_failure_class,
 )
 from app.services.driver_sandbox import (
     DriverContext,
@@ -50,6 +51,7 @@ from app.services.driver_sandbox import (
     withheld_context_keys,
     written_context_keys,
 )
+from app.services.driver_text import length_told
 from app.services.protected_ports import (
     PORT_ACTIONS,
     PORT_BUILD_ACTIONS,
@@ -1099,7 +1101,8 @@ async def _fail_run_unexpected(db: AsyncSession, run_id: uuid.UUID, exc: Excepti
     """Finish a run that an unexpected exception interrupted as FAILED.
 
     The stored error is the fixed `execution failed: <ClassName>` (issue #840's
-    class-name-only rule); the exception text goes to the log MESSAGE only. The
+    class-name-only rule); the log line also holds the exception's text, which is the
+    service's own: a driver's raise is a result and never comes here (CFG-SBX-13). The
     write is a compare-and-swap on PENDING or RUNNING, so a run that already
     reached a final status keeps it. The session is rolled back first, since the
     exception may have left its transaction unusable (an IntegrityError does).
@@ -1154,26 +1157,38 @@ async def _store_transcript(db: AsyncSession, run: ExecutionRun, transcript: lis
 
 
 def _log_failed_call(run: ExecutionRun, result: dict, error_msg: str) -> None:
-    """Log what a driver call that failed in its child left behind, with the run's id."""
+    """Log a driver call that failed in its child: the run, its device and method, the
+    class of the failure, and the length of what the driver left behind (CFG-SBX-13).
+
+    A raise is told by its class and its message's length. A child that ended with a
+    status of its own, or with no answer that could be read, is told by `error_msg`,
+    which is fixed text, and by the length of what it wrote: its stderr, or its answer
+    when it exited above 0 and wrote no stderr. A timeout and a signal leave no output
+    and are on the run's completion line by status.
+    """
     exception_class = result.get("exception_class")
-    if not exception_class and result.get("stderr"):
-        # The child failed with no failure answer: `error_msg` is fixed text.
+    extra = {
+        "run_id": str(run.id),
+        "device_id": str(run.device_id),
+        "driver_action": run.action,
+    }
+    if not exception_class and "stderr" in result:
         logger.error(
-            "Driver process failed on run %s (%s): %s", run.id, error_msg, result["stderr"]
+            "Driver process failed on run %s (%s); it wrote %s",
+            run.id,
+            error_msg,
+            length_told(result["stderr"]),
+            extra=extra,
         )
     if exception_class:
         # The driver call, its instantiation, or the load in the child raised (issue
         # #840): `error_msg` is the class-name-only text the run stores.
         logger.error(
-            "Driver call raised %s on run %s: %s",
+            "Driver call raised %s on run %s; its message has %s",
             exception_class,
             run.id,
-            result.get("exception_message"),
-            extra={
-                "run_id": str(run.id),
-                "exception_class": exception_class,
-                "exception_message": result.get("exception_message"),
-            },
+            length_told(result.get("exception_message")),
+            extra={**extra, "exception_class": exception_class},
         )
 
 
@@ -1208,17 +1223,14 @@ async def _drive_run(
         # holding forever: str(e) is never stored on the row or returned by
         # an API (issue #840's rule, extended here to driver LOAD failures,
         # reachable by a non-admin with a manage grant). The stored error is
-        # a fixed, HERD-authored string carrying only a class name: the
-        # underlying cause's class when e wraps one via __cause__, else e's
-        # own class. The full text goes in the log MESSAGE, where an operator
-        # reads it, and nowhere that a caller can.
+        # a fixed, HERD-authored string carrying only a class name
+        # (load_failure_class). The log line also holds e's own text, which
+        # load_driver writes (CFG-SBX-13).
         sanitized_error = driver_load_failure_text(e)
-        cause = e.__cause__
-        cause_class = type(cause).__name__ if cause is not None else type(e).__name__
         logger.error(
             "Driver load failed on run %s (%s): %s",
             run.id,
-            cause_class,
+            load_failure_class(e),
             e,
             extra={"run_id": str(run.id)},
         )

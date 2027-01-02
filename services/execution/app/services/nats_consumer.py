@@ -59,6 +59,7 @@ from app.models.l2_port_assignment import L2PortAssignment
 from app.models.route_assignment import RouteAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_join_numbers, l2_join_start
+from app.services.driver_text import returned_failure_told
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
 from app.services.l2_port_drive import membership_key
@@ -455,8 +456,8 @@ def _wiring_load_failure(exc: BaseException, switch_id: str) -> tuple[str, int]:
     carries the plain sanitized text, outside NON_RETRYABLE_REASON_PREFIXES, so
     both retry channels drive it again in its own direction, and it counts one
     attempt so a lasting outage still reaches the auto-retry attempts cap. The
-    text is ``driver load failed: <ClassName>`` either way (issue #887); the full
-    exception text goes only into the log message.
+    text is ``driver load failed: <ClassName>`` either way (issue #887); the
+    exception's own text, which `load_driver` writes, goes only into the log message.
     """
     from app.services.driver_loader import driver_load_failure_text, is_permanent_load_failure
 
@@ -798,8 +799,8 @@ async def _run_recipe_step(
     the instance methods).
 
     A sandbox call that raises ends the run FAILED with `driver raised <ClassName>`
-    (`driver_sandbox.driver_raised_text`) and its start and end times, the message
-    going to the log only, and the exception is then raised to the caller as before,
+    (`driver_sandbox.driver_raised_text`) and its start and end times; the exception,
+    which the service raised, is logged and then raised to the caller as before,
     so the event's NAK, dead-letter, and provision-result handling are unchanged. A run
     whose result cannot be stored is logged (`store_run_result`) and changes neither the
     answer nor the exception the caller gets.
@@ -837,8 +838,8 @@ async def _run_recipe_step(
             timeout=settings.recipe_timeout_seconds,
         )
     except Exception as exc:
-        # Class name only on the row (issue #840's rule); the text and the
-        # traceback go to this log record alone.
+        # Class name only on the row (issue #840's rule). The exception is the
+        # service's own: a raise in the driver is a result, not an exception here.
         logger.warning(
             "Recipe step %s raised %s on run %s: %s",
             action,
@@ -912,6 +913,7 @@ async def _create_dynamic_device(
         "field_data": field_data,
         "request_id": request_id,
     }
+    refused: str | None = None
     try:
         request = client.build_request(
             "POST",
@@ -925,10 +927,12 @@ async def _create_dynamic_device(
         # the encoder's recursion limit) gives the same answer on every delivery, so it
         # is permanent (issue #1835). `recipe_result.field_data_problem` refuses the
         # values it knows of first; this is the backstop for any other. Class name only:
-        # the exception's text can quote the value.
+        # the error is raised after this block and chains nothing (CFG-SBX-13).
+        refused = type(exc).__name__
+    if refused is not None:
         raise PermanentEventError(
-            f"create dynamic device: the request body cannot be encoded ({type(exc).__name__})"
-        ) from exc
+            f"create dynamic device: the request body cannot be encoded ({refused})"
+        )
     try:
         resp = await client.send(request)
     except httpx.HTTPError as exc:
@@ -1268,20 +1272,21 @@ async def _destroy_orphaned_instance(
             context,
             password_keys,
         )
-    target = instance_ref or "(keyed by request id)"
+    # How the instance was named to the recipe; the destroy run's arguments hold the name.
+    by = "by its instance_ref" if instance_ref else "keyed by request id"
     if destroy is not None and _recipe_reported_success(destroy):
         logger.warning(
-            "Destroyed instance %s created for request %s after teardown won the ledger row",
-            target,
+            "Destroyed the instance created for request %s (%s) after teardown won the ledger row",
             request_id,
+            by,
             extra={"action": "dynamic_instance_compensated"},
         )
     else:
         logger.error(
-            "Compensating destroy of instance %s for request %s did not succeed; "
+            "Compensating destroy of the instance of request %s (%s) did not succeed; "
             "the instance may still exist",
-            target,
             request_id,
+            by,
             extra={"action": "dynamic_instance_compensation_failed"},
         )
 
@@ -1657,13 +1662,12 @@ async def _provision_one_instance(
         # and get the same answer. Dead-letter on the first delivery, with the
         # RecipeResultRefused class as the stored reason; the row keeps its
         # instance_ref in CREATING, so teardown destroys the instance by ref once the
-        # reservation fails. The problem names a key path or a JSON type, never the
-        # value, and goes to the message only.
+        # reservation fails. Told without the key path, which the create's run row has.
         logger.error(
             "create_instance for request %s returned a field_data that cannot be sent "
             "to inventory (%s); treating it as a failed create",
             request_id,
-            problem,
+            problem.told,
             extra={
                 "action": "dynamic_instance_create_field_data_refused",
                 "request_id": str(request_id),
@@ -1672,7 +1676,7 @@ async def _provision_one_instance(
         )
         raise RecipeResultRefused(
             f"recipe create_instance returned a field_data that cannot be sent to "
-            f"inventory for request {request_id}: {problem}"
+            f"inventory for request {request_id}: {problem.told}"
         )
 
     device = await _create_dynamic_device(
@@ -2359,7 +2363,7 @@ async def _run_driver_with_retry(
 
     An attempt whose sandbox call raises leaves the error `driver raised <ClassName>`
     (`driver_sandbox.driver_raised_text`), the form a driver that raised in its child
-    has; the exception's message goes to the log only, with its traceback, in the
+    has; the exception, which the service raised, is logged with its traceback in the
     `wiring_driver_call_raised` WARNING.
 
     An attempt that returns failure without raising (a sandbox failure such as a
@@ -2434,8 +2438,8 @@ async def _run_driver_with_retry(
                 install_dependencies=False,
             )
         except Exception as exc:  # noqa: BLE001 - sandbox failures are per-connection
-            # Class name only on the row (issue #840's rule); the text and the
-            # traceback go to this log record alone.
+            # Class name only on the row (issue #840's rule). The exception is the
+            # service's own: a raise in the driver is a result, not an exception here.
             logger.warning(
                 "Wiring driver call %s raised %s on attempt %d of %d: %s",
                 action,
@@ -3126,6 +3130,30 @@ async def _derive_l2_definition_scope(
     return scope
 
 
+def _log_definition_failed(
+    action: str, switch_id: str, allocation: VlanAssignment, told: str | None, run_id=None
+) -> None:
+    """Why a create_vlan or delete_vlan failed: `told` is text the service wrote, or what
+    `returned_failure_told` says of the driver's own. The caller logs what follows from it.
+    The run named here stores the driver's error; an op that started no run names none."""
+    logger.error(
+        "%s for VLAN %d on switch %s (allocation %s, run %s) failed: %s",
+        action,
+        allocation.vlan_id,
+        switch_id,
+        allocation.id,
+        run_id or "none",
+        told,
+        extra={
+            "action": "vlan_definition_failed",
+            "driver_action": action,
+            "device_id": str(switch_id),
+            "run_id": str(run_id) if run_id else None,
+            "vlan_assignment_id": str(allocation.id),
+        },
+    )
+
+
 async def _run_vlan_definition_op(
     switch_id: str,
     action: str,
@@ -3149,7 +3177,9 @@ async def _run_vlan_definition_op(
     so the extra login alongside the membership loop's own session is accepted for the
     simplicity of one shared helper serving create and delete alike. Returns
     (ok, attempts, error, created); the CALLER owns the consequence of a failure (park
-    the dependent membership builds for create, log-and-continue for delete).
+    the dependent membership builds for create, log-and-continue for delete) and writes
+    `error` on a row, never in a log line: `_log_definition_failed` says here why the op
+    failed (CFG-SBX-13).
     `created` (issue #1769) is true only for a successful create_vlan whose driver
     reported that it created the VLAN (execution_service.vlan_create_reported_created);
     it is false for a delete, a failure, and a create that found the VLAN present or
@@ -3177,6 +3207,7 @@ async def _run_vlan_definition_op(
     )
     read_failure = wiring_switch_read_failure("l2", switch_id, switch_data, template_data)
     if read_failure is not None:
+        _log_definition_failed(action, switch_id, allocation, read_failure)
         return False, 0, read_failure, False
 
     driver_id = uuid.UUID(switch_data["driver_id"])
@@ -3192,6 +3223,7 @@ async def _run_vlan_definition_op(
             )
         except Exception as exc:  # noqa: BLE001 - a load failure strands the op
             reason, load_attempts = _wiring_load_failure(exc, switch_id)
+            _log_definition_failed(action, switch_id, allocation, reason)
             return False, load_attempts, reason, False
 
     redacted = redact_context_for_logging(context, password_keys)
@@ -3202,6 +3234,7 @@ async def _run_vlan_definition_op(
         else:
             step = await start_vlan_delete(db, allocation.id, switch_id)
         if step is None:
+            _log_definition_failed(action, switch_id, allocation, JOIN_LOST_ALLOCATION_RELEASED)
             return False, 0, JOIN_LOST_ALLOCATION_RELEASED, False
         run = await create_execution_run(
             db,
@@ -3216,19 +3249,15 @@ async def _run_vlan_definition_op(
             initiator=RunInitiator.WIRING,
         )
         started = datetime.now(timezone.utc)
-        login_ok, login_attempts, login_err, _lr = await _run_driver_with_retry(
+        login_ok, login_attempts, login_err, login_result = await _run_driver_with_retry(
             driver_path, "login", context, password_keys, device_id=switch_uuid
         )
         if not login_ok:
+            told = f"driver login failed: {returned_failure_told(login_result, login_err)}"
+            _log_definition_failed(action, switch_id, allocation, told, run.id)
             err = f"driver login failed: {login_err}"
-            await store_run_result(
-                db,
-                run,
-                "FAILED",
-                error=err,
-                started_at=started,
-                completed_at=datetime.now(timezone.utc),
-            )
+            times = {"started_at": started, "completed_at": datetime.now(timezone.utc)}
+            await store_run_result(db, run, "FAILED", error=err, **times)
             return False, login_attempts, err, False
         ok, attempts, err, result = await _run_driver_with_retry(
             driver_path,
@@ -3239,15 +3268,14 @@ async def _run_vlan_definition_op(
             device_id=switch_uuid,
             step=step,
         )
-        await store_run_result(
-            db,
-            run,
-            "SUCCESS" if ok else "FAILED",
-            output=json.dumps(result["output"], default=str) if ok and result else None,
-            error=None if ok else err,
-            started_at=started,
-            completed_at=datetime.now(timezone.utc),
-        )
+        if not ok:
+            told = returned_failure_told(result, err)
+            _log_definition_failed(action, switch_id, allocation, told, run.id)
+        times = {"started_at": started, "completed_at": datetime.now(timezone.utc)}
+        output = json.dumps(result["output"], default=str) if ok and result else None
+        error = None if ok else err
+        status = "SUCCESS" if ok else "FAILED"
+        await store_run_result(db, run, status, output=output, error=error, **times)
         # Logout is best-effort: the definition outcome is already decided and recorded.
         await _run_driver_with_retry(
             driver_path, "logout", context, password_keys, device_id=switch_uuid
@@ -3330,7 +3358,7 @@ async def _undo_unrecorded_definition(
             winner,
         )
         return
-    ok, _attempts, err, _created = await _run_vlan_definition_op(
+    ok, _attempts, _err, _created = await _run_vlan_definition_op(
         switch_id, "delete_vlan", row, ctx, get_db_session
     )
     if ok:
@@ -3339,11 +3367,10 @@ async def _undo_unrecorded_definition(
     else:
         logger.error(
             "delete_vlan undoing VLAN %d on switch %s (allocation %s released meanwhile) "
-            "failed: %s; the empty VLAN definition lingers on the switch",
+            "failed; the empty VLAN definition lingers on the switch",
             row.vlan_id,
             switch_id,
             row.id,
-            err,
         )
 
 
@@ -3451,13 +3478,12 @@ async def _define_pending_for_allocations(
                 failures[switch_id] = (attempts, err or "create_vlan failed")
                 logger.error(
                     "create_vlan for VLAN %d failed on switch %s (allocation %s, "
-                    "reservation %s): %s; dependent membership builds on this switch "
+                    "reservation %s); dependent membership builds on this switch "
                     "are parked FAILED and retryable",
                     row.vlan_id,
                     switch_id,
                     va_uuid,
                     row.reservation_id,
-                    err,
                 )
     return failures
 
@@ -3729,7 +3755,7 @@ async def _release_orphaned_allocations(
         remaining: list[str] = []
         for index, switch_id in enumerate(targets):
             try:
-                ok, _attempts, err, _created = await _run_vlan_definition_op(
+                ok, _attempts, _err, _created = await _run_vlan_definition_op(
                     switch_id, "delete_vlan", row, reads, get_db_session
                 )
             except TransientUpstreamError as exc:
@@ -3763,13 +3789,12 @@ async def _release_orphaned_allocations(
             remaining.append(switch_id)
             logger.error(
                 "delete_vlan for VLAN %d failed on switch %s (allocation %s, "
-                "reservation %s): %s; the empty VLAN definition lingers on the switch "
+                "reservation %s); the empty VLAN definition lingers on the switch "
                 "(log-and-continue, allocation already RELEASED)",
                 row.vlan_id,
                 switch_id,
                 row.id,
                 row.reservation_id,
-                err,
             )
         if remaining != targets:
             # Issue #1413: remove what was deleted from the list as it stands now, under
