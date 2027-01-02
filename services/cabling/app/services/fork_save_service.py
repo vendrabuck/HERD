@@ -101,6 +101,7 @@ from app.services.device_types import (
     fetch_device_types,
 )
 from app.services.fork_device_set import take_device_set
+from app.services.fork_instances import draw_instances, release_instances
 from app.services.fork_write_order import take_turn
 from app.services.l3_intent import L3NodeCandidate, RouteSpec
 from app.services.l3_validation import route_causes_invalid, validate_canvas_l3
@@ -1711,12 +1712,18 @@ async def save_fork(
     validated_config_version_ids = validated_config_version_ids or {}
 
     result: dict = {}
+    snapshot = ForkVersion(
+        fork_id=fork_id, link_paths=link_paths_to_json(wiring_resolution.link_paths)
+    )
 
     async def reconcile() -> None:
         await take_device_set(db, reservation_id, device_set_number)
         assert_endpoints_are_members(canvas_data, member_device_ids)
         await take_turn(db, fork_id, write_order, apply_by)
-        fork.canvas_data = canvas_data
+        # Under the row lock: an instance may have been drawn since the canvas was sent
+        # (TOPO-INST-2). Its node holds no line, so the wiring resolved before stands.
+        drawn = await draw_instances(db, fork_id, canvas_data, member_device_ids)
+        fork.canvas_data = snapshot.canvas_data = drawn
         old_rows = await _fork_connection_rows(db, fork_id)
         if context is not None and (
             frozenset(_row_identity(row) for row in old_rows) != context.old_identities
@@ -1781,14 +1788,8 @@ async def save_fork(
     # fork-row marker is cleared in the same transaction (commit_fork_with_new_version
     # reapplies both fork.canvas_data and this clear together on a version-race
     # retry, so a retry cannot resurrect the pre-clear marker).
-    restored_from_id = fork.draft_restored_from_id
+    snapshot.restored_from_id = fork.draft_restored_from_id
     fork.draft_restored_from_id = None
-    snapshot = ForkVersion(
-        fork_id=fork_id,
-        canvas_data=canvas_data,
-        restored_from_id=restored_from_id,
-        link_paths=link_paths_to_json(wiring_resolution.link_paths),
-    )
     await commit_fork_with_new_version(db, fork, snapshot, reconcile=reconcile, apply_by=apply_by)
 
     return ForkSaveResult(
@@ -2055,6 +2056,7 @@ async def prune_fork_devices(
     if not to_release and not l3_to_release_precheck and not grouped_otherwise:
         if draft_changed:
             fork.canvas_data = pruned_draft
+        await release_instances(db, fork_id, device_ids)
         await db.commit()
         return ForkPruneResult(
             fork_id=fork_id, version_number=current_version, changed=False, released=[]
@@ -2065,6 +2067,7 @@ async def prune_fork_devices(
 
     async def reconcile() -> None:
         await take_device_set(db, reservation_id, device_set_number)
+        await release_instances(db, fork_id, device_ids)
         # Re-read committed state fresh: identical to the setup reads on the first
         # pass, and recomputed against the winner's rows on a version-race retry
         # (which may have replaced the draft, appended a version, or already released

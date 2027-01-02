@@ -72,6 +72,16 @@ CLASSIFICATION = {
     "ConnectionCreate.connection_type": written_to(Connection.connection_type),
     "ConnectionCreate.notes": written_to(Connection.notes),
     "ForkCreate.created_by": written_to(ForkConnection.created_by, ForkL3Route.created_by),
+    **{
+        f"InstanceDevice.{field}": (CANVAS, "json column, and the node drawn from it")
+        for field in (
+            "name",
+            "topology_type",
+            "connection_type",
+            "template_name",
+            "template_icon",
+        )
+    },
     "ForkSaveRequest.created_by": written_to(ForkConnection.created_by, ForkL3Route.created_by),
     "ForkSaveRequest.canvas_data{key}": _CANVAS,
     "ForkSaveRequest.canvas_data{value}": _CANVAS,
