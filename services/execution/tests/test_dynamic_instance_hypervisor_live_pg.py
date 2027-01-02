@@ -333,7 +333,8 @@ def _patches(executed: list[tuple[str, str, str]], ids: _Ids) -> list:
             new=AsyncMock(return_value={"id": ids.device_id}),
         ),
         patch(
-            "app.services.nats_consumer._delete_dynamic_device", new=AsyncMock(return_value=True)
+            "app.services.nats_consumer._delete_dynamic_device",
+            new=AsyncMock(return_value="deleted"),
         ),
         patch(
             "app.services.nats_consumer._verify_reservation_event",

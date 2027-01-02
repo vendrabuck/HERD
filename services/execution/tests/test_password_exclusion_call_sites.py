@@ -496,7 +496,7 @@ async def test_a_recipe_teardown_keeps_password_fields_named_like_device_keys_ou
         await set_instance_ref(db, REQUEST_ID, "vm-100")
         await mark_active(db, REQUEST_ID, INSTANCE_DEVICE_ID, "vm-100")
     with patch(
-        "app.services.nats_consumer._delete_dynamic_device", new=AsyncMock(return_value=True)
+        "app.services.nats_consumer._delete_dynamic_device", new=AsyncMock(return_value="deleted")
     ):
         await _execute_dynamic_teardown(
             RES_ID, USER_ID, _db_session_factory(), _recipe_reader(client=AsyncMock())

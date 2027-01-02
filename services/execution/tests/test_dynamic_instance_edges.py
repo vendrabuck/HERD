@@ -136,7 +136,7 @@ async def test_the_corroboration_read_carries_the_token_and_ten_seconds():
 async def test_the_device_delete_carries_the_token_and_ten_seconds():
     client, sent = _recording_client(204)
     async with client:
-        assert await _delete_dynamic_device(client, DEVICE_ID) is True
+        assert await _delete_dynamic_device(client, DEVICE_ID) == "deleted"
     [request] = sent
     assert (request.method, request.url.path) == ("DELETE", f"/devices/{DEVICE_ID}/internal")
     assert _token_and_timeout(request) == (TOKEN, 10.0)
@@ -156,7 +156,7 @@ async def test_an_answer_below_500_is_not_transient(status):
     """499 is the edge: only 500 and up raise TransientUpstreamError (a NAK)."""
     client, _sent = _recording_client(status, status)
     async with client:
-        assert await _delete_dynamic_device(client, DEVICE_ID) is False
+        assert await _delete_dynamic_device(client, DEVICE_ID) is None
         created = await nats_consumer._create_dynamic_device(
             client, TEMPLATE_ID, RES_ID, {}, REQUEST_ID
         )
@@ -411,7 +411,7 @@ def _real_load_patches(execute, package, tmp_path, *, teardown=False):
         patches.append(
             patch(
                 "app.services.nats_consumer._delete_dynamic_device",
-                new=AsyncMock(return_value=True),
+                new=AsyncMock(return_value="deleted"),
             )
         )
     return patches

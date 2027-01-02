@@ -10,7 +10,7 @@ from collections.abc import Awaitable, Callable, Iterable
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timedelta
 from functools import partial
-from typing import TYPE_CHECKING, NamedTuple
+from typing import TYPE_CHECKING, Literal, NamedTuple
 
 import httpx
 from herd_common.advisory_lock import (
@@ -61,6 +61,12 @@ from app.models.vlan_assignment import VlanAssignment
 from app.services import l2_join_numbers, l2_join_start
 from app.services.execution_service import device_field_data_withheld, driver_result_failed
 from app.services.health_scheduler import apply_reservation_event_tiers
+from app.services.instance_device import (
+    InstanceRequestClosed,
+    live_row,
+    name_unrecorded_device,
+    row_naming_its_device,
+)
 from app.services.l2_port_drive import membership_key
 from app.services.owes_nothing import (
     record_unpaired_hops,
@@ -906,7 +912,8 @@ async def _create_dynamic_device(
     request_id is the booking's dynamic-request id and makes the create
     idempotent (issue #275): a redelivered provision_requested re-posts the same
     request_id, so inventory returns the already-materialized device row instead
-    of creating a second one that the ledger would orphan.
+    of creating a second one that the ledger would orphan. A 410 raises
+    InstanceRequestClosed: the request's teardown has begun (INV-DYN-16).
     """
     url = f"{settings.inventory_service_url}/devices/internal"
     body = {
@@ -950,6 +957,8 @@ async def _create_dynamic_device(
                 f"create dynamic device: upstream answered with a malformed body ({exc.reason})"
             ) from None
         return device
+    if resp.status_code == 410:
+        raise InstanceRequestClosed
     logger.error(
         "Inventory rejected dynamic device create for template %s: %s",
         template_id,
@@ -958,11 +967,11 @@ async def _create_dynamic_device(
     return None
 
 
-async def _delete_dynamic_device(client, device_id: str) -> bool:
-    """DELETE /devices/{id}/internal. True on 204 or 404 (already gone).
+async def _delete_dynamic_device(client, device_id: str) -> Literal["deleted", "gone"] | None:
+    """DELETE /devices/{id}/internal: "deleted" on a 204, "gone" on a 404.
 
     Raises TransientUpstreamError on a 5xx or transport error so the teardown
-    NAKs. An unexpected 4xx returns False; the caller leaves the ledger row
+    NAKs. An unexpected 4xx returns None; the caller leaves the ledger row
     live rather than falsely recording the instance as destroyed.
     """
     url = f"{settings.inventory_service_url}/devices/{device_id}/internal"
@@ -980,10 +989,12 @@ async def _delete_dynamic_device(client, device_id: str) -> bool:
         raise TransientUpstreamError(
             f"delete dynamic device {device_id}: upstream {resp.status_code}"
         )
-    if resp.status_code in (204, 404):
-        return True
+    if resp.status_code == 204:
+        return "deleted"
+    if resp.status_code == 404:
+        return "gone"
     logger.warning("Unexpected status %s deleting dynamic device %s", resp.status_code, device_id)
-    return False
+    return None
 
 
 async def _post_provision_result(
@@ -1332,8 +1343,8 @@ async def _delete_compensated_device(client, device_id: str, request_id, reserva
     try:
         deleted = await _delete_dynamic_device(client, device_id)
     except TransientUpstreamError:
-        deleted = False
-    if deleted:
+        deleted = None
+    if deleted is not None:
         return
     logger.error(
         "Could not delete device %s created for request %s after teardown won the "
@@ -1363,12 +1374,21 @@ async def _materialize_device(
     """Store a created instance as a device and make its ledger row ACTIVE; the last steps
     of `_provision_one_instance`. Returns the device id, or None when teardown has the
     request: then `undo(db, instance_ref, device_id)` destroys what the create made.
-    """
-    from app.services.dynamic_instance_service import mark_active
 
-    device = await _create_dynamic_device(
-        ctx.client, template_id, reservation_id, field_data, request_id
-    )
+    The row names the device before it is ACTIVE. Whatever is made for the device goes
+    between the two writes, and only when the first one won: so a row that names no device
+    has nothing but the device itself to be found (issue #2674).
+    """
+    from app.services.dynamic_instance_service import mark_active, record_device
+
+    try:
+        device = await _create_dynamic_device(
+            ctx.client, template_id, reservation_id, field_data, request_id
+        )
+    except InstanceRequestClosed:
+        async with get_db_session() as db:
+            await undo(db, instance_ref)
+        return None
     if device is None:
         raise PermanentEventError(
             f"inventory rejected dynamic device create for request {request_id}"
@@ -1376,7 +1396,9 @@ async def _materialize_device(
     device_id = device["id"]
 
     async with get_db_session() as db:
-        won = await mark_active(db, request_id, device_id, instance_ref)
+        won = await record_device(db, request_id, device_id) and await mark_active(
+            db, request_id, device_id, instance_ref
+        )
         if not won:
             # Teardown ran between create_instance and this flip. Undo both the
             # device and the hypervisor instance so nothing is orphaned. Teardown
@@ -1815,19 +1837,28 @@ def _log_keyed_destroy_failed(row, reservation_id: str, reason: str) -> None:
     )
 
 
-async def _delete_device_of_row(row, reservation_id: str, client) -> bool:
-    """Delete the device a destroyed instance's row names, if it names one (404 = already
-    gone). False when inventory refused (a 4xx other than 404): the caller keeps the row
-    live, since retiring it would leave the device with no record, while a live row lets a
-    re-published terminal event retry (destroy_instance is idempotent, then the delete
-    runs again). Same fixed action for a keyed row and a row with a ref, since the destroy
-    itself succeeded (issue #1027).
+async def _delete_device_of_row(row, reservation_id: str, client, get_db_session) -> str | None:
+    """Delete the device a destroyed instance's row names, if it names one. Returns None
+    when the request has no device left, or the outcome the teardown pass ends with.
+
+    A device that is gone already (404) was deleted by someone else, and a create sent
+    again since may have stored another, so inventory is asked (`name_unrecorded_device`);
+    another one found is now on the row, and "row_changed" takes the next pass to it.
+
+    When inventory refuses (any other 4xx) the row stays live, "left_live": retiring it
+    would leave the device with no record, while a live row lets a re-published terminal
+    event retry (destroy_instance is idempotent, then the delete runs again). Same fixed
+    action for a keyed row and a row with a ref, since the destroy itself succeeded (issue
+    #1027).
     """
     if row.device_id is None:
-        return True
+        return None
     device_id = str(row.device_id)
-    if await _delete_dynamic_device(client, device_id):
-        return True
+    answer = await _delete_dynamic_device(client, device_id)
+    if answer == "gone" and await name_unrecorded_device(row, client, get_db_session):
+        return "row_changed"
+    if answer is not None:
+        return None
     logger.error(
         "Device %s delete failed for request %s after destroy_instance; leaving ledger row %s",
         device_id,
@@ -1841,7 +1872,7 @@ async def _delete_device_of_row(row, reservation_id: str, client) -> bool:
             "ledger_status": row.status,
         },
     )
-    return False
+    return "left_live"
 
 
 async def _retire_destroyed(row, reservation_id: str, ctx: UpstreamReader, get_db_session) -> str:
@@ -1849,8 +1880,9 @@ async def _retire_destroyed(row, reservation_id: str, ctx: UpstreamReader, get_d
     then the row is DESTROYED. Returns the outcome `_teardown_attempt` ends with."""
     from app.services.dynamic_instance_service import mark_destroyed
 
-    if not await _delete_device_of_row(row, reservation_id, ctx.client):
-        return "left_live"
+    ended = await _delete_device_of_row(row, reservation_id, ctx.client, get_db_session)
+    if ended is not None:
+        return ended
     async with get_db_session() as db:
         won = await mark_destroyed(
             db, row.request_id, instance_ref=row.instance_ref, device_id=row.device_id
@@ -2059,16 +2091,20 @@ async def _teardown_one_instance(
     down what it holds now, up to DYNAMIC_TEARDOWN_MAX_ATTEMPTS passes; after
     that the row is left live and ``dynamic_instance_teardown_contended`` is
     logged. A row a concurrent writer already retired ends the loop.
-    """
-    from app.services.dynamic_instance_service import LIVE_STATUSES, get_by_request_id
 
+    Before each pass a row that names no device is given the one its request has in
+    inventory (issue #2674), so every pass starts from a row that says what is owed.
+    """
     for _ in range(DYNAMIC_TEARDOWN_MAX_ATTEMPTS):
+        current = await row_naming_its_device(row, ctx.client, get_db_session)
+        if current is None:
+            return
+        row = current
         outcome = await _teardown_attempt(row, reservation_id, user_id, get_db_session, ctx)
         if outcome != "row_changed":
             return
-        async with get_db_session() as db:
-            current = await get_by_request_id(db, row.request_id)
-        if current is None or current.status not in LIVE_STATUSES:
+        current = await live_row(row.request_id, get_db_session)
+        if current is None:
             return
         row = current
     logger.error(
@@ -2097,8 +2133,8 @@ async def _execute_dynamic_teardown(
     """Tear down a reservation's dynamic instances from the ledger (issue #32).
 
     When removed_device_ids is None every CREATING/ACTIVE row of the reservation
-    is torn down (complete, cancel, fail); when it is a list only rows whose
-    materialized device is in it are (the reservation.updated removal path).
+    is torn down (complete, cancel, fail); when it is a list only ACTIVE rows whose
+    device is in it are (the reservation.updated removal path).
     Already-DESTROYED rows are excluded by list_teardown_candidates, so a
     redelivery is a no-op for them.
     """
@@ -2112,9 +2148,9 @@ async def _execute_dynamic_teardown(
 
     if removed_device_ids is not None:
         removed = {str(d) for d in removed_device_ids}
-        candidates = [
-            c for c in candidates if c.device_id is not None and str(c.device_id) in removed
-        ]
+        # Only an ACTIVE instance is ever in a reservation's device set. A CREATING row
+        # may name its device too, and its create is still to succeed or to fail.
+        candidates = [c for c in candidates if c.status == "ACTIVE" and str(c.device_id) in removed]
     if not candidates:
         return
 

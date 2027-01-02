@@ -936,17 +936,17 @@ async def test_create_dynamic_device_body_that_cannot_be_encoded_is_permanent(
 async def test_delete_dynamic_device_maps_status_codes():
     client = AsyncMock()
     client.delete = AsyncMock(return_value=_Resp(204))
-    assert await _delete_dynamic_device(client, DEVICE_ID) is True
+    assert await _delete_dynamic_device(client, DEVICE_ID) == "deleted"
 
     client.delete = AsyncMock(return_value=_Resp(404))
-    assert await _delete_dynamic_device(client, DEVICE_ID) is True
+    assert await _delete_dynamic_device(client, DEVICE_ID) == "gone"
 
     client.delete = AsyncMock(return_value=_Resp(500))
     with pytest.raises(TransientUpstreamError):
         await _delete_dynamic_device(client, DEVICE_ID)
 
     client.delete = AsyncMock(return_value=_Resp(409))
-    assert await _delete_dynamic_device(client, DEVICE_ID) is False
+    assert await _delete_dynamic_device(client, DEVICE_ID) is None
 
 
 async def test_post_provision_result_posts_body_and_raises_for_status():
@@ -1021,7 +1021,7 @@ def _teardown_patches(execute, *, delete=None):
 async def test_teardown_happy_path_destroys_and_marks_destroyed():
     await _seed_active()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     client = AsyncMock()
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
@@ -1042,7 +1042,7 @@ async def test_teardown_happy_path_destroys_and_marks_destroyed():
 async def test_teardown_driver_failure_leaves_active_and_acks():
     await _seed_active()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_DRIVER_FAIL})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     client = AsyncMock()
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
@@ -1084,7 +1084,7 @@ async def test_teardown_creating_without_instance_ref_runs_keyed_destroy():
     async with TestSessionLocal() as db:
         await insert_or_get_creating(db, REQUEST_ID, RES_ID, TEMPLATE_ID, HYPERVISOR_ID)
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     client = AsyncMock()
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
@@ -1126,7 +1126,7 @@ async def test_teardown_updated_only_removed_devices():
     """reservation.updated teardown destroys only rows whose device was removed."""
     await _seed_active()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     client = AsyncMock()
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
@@ -1704,7 +1704,7 @@ async def test_teardown_between_instance_ref_and_active_flip_leaves_no_orphan(ca
     instance is destroyed through the driver with its instance_ref, and the row
     stays DESTROYED."""
     calls, execute = _recipe_execute({"create_instance": CREATE_OK, "destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     callback = AsyncMock()
 
     async def _create_device_then_teardown(client, *args, **kwargs):
@@ -1812,7 +1812,7 @@ async def test_keyed_destroy_driver_failure_leaves_row_creating_and_logs(caplog)
     driver text."""
     await _seed_creating()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_DRIVER_FAIL})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
@@ -1845,7 +1845,7 @@ async def test_keyed_destroy_on_active_row_without_ref_destroys_and_deletes_devi
         await insert_or_get_creating(db, REQUEST_ID, RES_ID, TEMPLATE_ID, HYPERVISOR_ID)
         await mark_active(db, REQUEST_ID, DEVICE_ID, None)
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     with ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
@@ -2626,7 +2626,7 @@ async def test_teardown_loses_cas_to_a_landing_create_then_destroys_what_it_hold
     recipe_dir, state_file = _write_double(tmp_path)
     template = _stateful_template(state_file, "")
     await _seed_creating()
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     real_mark = dynamic_instance_service_module.mark_destroyed
     seen = {"landed": False}
 
@@ -2677,7 +2677,7 @@ async def test_teardown_that_keeps_losing_the_cas_leaves_the_row_live(caplog):
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
     always_loses = AsyncMock(return_value=False)
     with caplog.at_level("INFO"), ExitStack() as stack:
-        for p in _teardown_patches(execute, delete=AsyncMock(return_value=True)):
+        for p in _teardown_patches(execute, delete=AsyncMock(return_value="deleted")):
             stack.enter_context(p)
         stack.enter_context(
             patch.object(dynamic_instance_service_module, "mark_destroyed", new=always_loses)
@@ -2767,7 +2767,7 @@ async def test_teardown_recipe_download_failure_naks_then_redelivery_destroys(
     load = AsyncMock(
         side_effect=[RuntimeError("Failed to download driver x: ConnectError"), "/tmp/recipe"]
     )
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
@@ -2861,7 +2861,10 @@ async def test_create_for_a_request_teardown_never_listed_creates_nothing(
     patches = _create_patches(execute)
     patches[-1] = patch("app.services.nats_consumer._create_dynamic_device", new=create_dev)
     patches.append(
-        patch("app.services.nats_consumer._delete_dynamic_device", new=AsyncMock(return_value=True))
+        patch(
+            "app.services.nats_consumer._delete_dynamic_device",
+            new=AsyncMock(return_value="deleted"),
+        )
     )
     patches.append(
         patch("app.services.nats_consumer._post_provision_result_best_effort", new=callback)
@@ -3012,7 +3015,7 @@ async def test_create_recheck_token_refusal_naks_then_redelivery_creates(status,
     "delete_effect",
     [
         TransientUpstreamError(f"delete dynamic device {DEVICE_ID}: upstream 503"),
-        False,
+        None,
     ],
     ids=["delete-5xx", "delete-409"],
 )
@@ -3165,7 +3168,7 @@ async def test_create_login_transport_failure_runs_nothing_else():
 async def test_teardown_login_payload_failure_leaves_row_live(seed, ledger_status, keyed, caplog):
     await seed()
     calls, execute = _recipe_execute({"login": LOGIN_PAYLOAD_FAIL, "destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
@@ -3215,7 +3218,7 @@ async def test_device_delete_failure_after_destroy_logs_fixed_action(seed, caplo
     status. The keyed action is not emitted: the keyed destroy succeeded."""
     await seed()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=False)
+    delete = AsyncMock(return_value=None)
     with caplog.at_level("INFO"), ExitStack() as stack:
         for p in _teardown_patches(execute, delete=delete):
             stack.enter_context(p)
@@ -3281,7 +3284,7 @@ async def test_full_recipe_cycle_never_stores_secret_plaintext():
         stack.enter_context(
             patch(
                 "app.services.nats_consumer._delete_dynamic_device",
-                new=AsyncMock(return_value=True),
+                new=AsyncMock(return_value="deleted"),
             )
         )
         stack.enter_context(
@@ -3453,7 +3456,7 @@ async def test_teardown_template_read_auth_error_raises_and_leaves_row_unchanged
 
     before = await snapshot()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     unexpected: list = []
     event = {
         "event": "reservation.cancelled",
@@ -3620,7 +3623,7 @@ async def _teardown_config_read_fails_then_redelivery_destroys(seed, resource, f
 
     before = await snapshot()
     calls, execute = _recipe_execute({"destroy_instance": DESTROY_OK})
-    delete = AsyncMock(return_value=True)
+    delete = AsyncMock(return_value="deleted")
     unexpected: list = []
     event = {
         "event": "reservation.cancelled",
@@ -4226,7 +4229,10 @@ async def test_compensation_acts_on_and_records_under_the_rows_hypervisor(site, 
     patches = _create_patches(execute)
     patches.append(patch("app.services.nats_consumer._post_provision_result_best_effort"))
     patches.append(
-        patch("app.services.nats_consumer._delete_dynamic_device", new=AsyncMock(return_value=True))
+        patch(
+            "app.services.nats_consumer._delete_dynamic_device",
+            new=AsyncMock(return_value="deleted"),
+        )
     )
 
     async def _retire(instance_ref):
@@ -4596,7 +4602,7 @@ async def test_the_redelivery_after_a_change_runs_every_step_with_one_driver_and
         stack.enter_context(
             patch(
                 "app.services.nats_consumer._delete_dynamic_device",
-                new=AsyncMock(return_value=True),
+                new=AsyncMock(return_value="deleted"),
             )
         )
         stack.enter_context(

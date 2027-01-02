@@ -25,6 +25,7 @@ drives.
 import asyncio
 import sys
 import weakref
+from unittest.mock import AsyncMock
 
 import pytest
 from sqlalchemy import event
@@ -68,3 +69,19 @@ def calls_made_in_a_transaction(monkeypatch):
         "a session was in a transaction, and so held a pooled connection, while a worker "
         f"thread took {broken}: end it first (herd_common.read_transaction)"
     )
+
+
+@pytest.fixture
+def real_instance_request_close():
+    """A test that asks for this one reaches the real close of a request in inventory."""
+
+
+@pytest.fixture(autouse=True)
+def _inventory_has_no_unrecorded_device(request, monkeypatch):
+    """A teardown of a row that names no device asks inventory for one (DYN-DESTROY-18).
+    Here inventory answers that there is none, unless a test takes
+    `real_instance_request_close` or sets its own answer."""
+    if "real_instance_request_close" not in request.fixturenames:
+        monkeypatch.setattr(
+            "app.services.instance_device.close_instance_request", AsyncMock(return_value=None)
+        )

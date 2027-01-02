@@ -10,7 +10,7 @@ Status lifecycle: CREATING to ACTIVE (create_instance succeeded, device
 materialized) to DESTROYED (destroy_instance plus device delete done). A row
 stuck in CREATING is retried idempotently; the unique request_id makes a
 concurrent insert lose to IntegrityError and re-read the winner. The lifecycle
-only moves forward: set_instance_ref and mark_active are compare-and-swap
+only moves forward: set_instance_ref, record_device, and mark_active are compare-and-swap
 updates that never touch a DESTROYED row (issue #896). A row becomes DESTROYED
 only after the recipe's destroy_instance reported success, by instance_ref or,
 for a row with none, keyed by HERD_request_id (issue #937); a row whose create
@@ -110,6 +110,26 @@ async def set_instance_ref(db: AsyncSession, request_id, instance_ref: str | Non
             DynamicInstance.status.in_(LIVE_STATUSES),
         )
         .values(instance_ref=instance_ref)
+    )
+    await db.commit()
+    return result.rowcount == 1
+
+
+async def record_device(db: AsyncSession, request_id, device_id) -> bool:
+    """Name the instance's inventory device on a live row, whatever its status.
+
+    Written as soon as inventory has answered, before anything else is made for the
+    device and before the row is ACTIVE (issue #2674), so a create that stops later
+    leaves a row whose teardown knows the device. Same compare-and-swap as
+    set_instance_ref: False means the row is DESTROYED or absent.
+    """
+    result = await db.execute(
+        update(DynamicInstance)
+        .where(
+            DynamicInstance.request_id == _as_uuid(request_id),
+            DynamicInstance.status.in_(LIVE_STATUSES),
+        )
+        .values(device_id=_as_uuid(device_id))
     )
     await db.commit()
     return result.rowcount == 1

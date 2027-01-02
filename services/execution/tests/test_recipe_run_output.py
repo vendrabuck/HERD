@@ -204,7 +204,7 @@ def drive(tmp_path):
             for target, new in {
                 "app.services.driver_loader.load_driver": AsyncMock(return_value=str(tmp_path)),
                 seam + "_create_dynamic_device": created,
-                seam + "_delete_dynamic_device": AsyncMock(return_value=True),
+                seam + "_delete_dynamic_device": AsyncMock(return_value="deleted"),
                 seam + "_post_provision_result_best_effort": AsyncMock(),
             }.items():
                 stack.enter_context(patch(target, new=new))
