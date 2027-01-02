@@ -50,6 +50,10 @@ reservation.wiring_changed, split from the per-fabric VLAN-number allocation:
 - A pending join beside an ACTIVE row (WIRE-L2-8): a pending join of a joined port, on
   another allocation, is written in the database; the retry settles it without driving
   its add, removes the port from its number, and that allocation is released.
+- A VLAN that was not created on a switch the traffic only crosses (WIRE-VLAN-15), with two
+  devices on two switches and a third between them: the one between refuses create_vlan, and the
+  wiring status names it while both ports are joined; the retry tick creates the VLAN once the
+  switch answers, and the manual retry does too, without a save.
 - A pending join whose allocation does not reach its switch any more (WIRE-RETRY-32), with one
   reservation on two cabled switches: the cable is removed while one switch refuses the
   joins, and the retry joins its ports on an allocation of the switch's own component.
@@ -1189,6 +1193,95 @@ async def test_a_released_number_is_assigned_again_after_its_delete(
             assert asyncio.get_event_loop().time() < deadline, _allocations()
             await asyncio.sleep(0.5)
         assert await _on_the_switch(admin_client, rid) == (set(), set())
+
+
+@asynccontextmanager
+async def _across_a_switch_that_refuses(admin_client, fresh_devices, template_id: str):
+    """One reservation of two DUTs, each on a switch of its own, and a third switch between the
+    two that refuses create_vlan: saved and applied, both ports ACTIVE. Yields (reservation id,
+    the switch between)."""
+    d1, d2 = await fresh_devices(2)
+    switches = []
+    connections = []
+    rid = None
+    topology_id = None
+    try:
+        for refused in ("", "create_vlan", ""):
+            field_data = {"model": "test", "mock_fail_actions": refused}
+            switches.append(await _create_switch(admin_client, template_id, field_data))
+        near, between, far = (switch["id"] for switch in switches)
+        for cable in (
+            (d1["id"], "eth0", near, "1"),
+            (near, "2", between, "1"),
+            (between, "2", far, "2"),
+            (d2["id"], "eth0", far, "1"),
+        ):
+            connections.append(await _connect(admin_client, *cable))
+        topology_id = await _create_topology(admin_client, {"nodes": [], "edges": []})
+        rid = (await _reserve(admin_client, [d1["id"], d2["id"]], topology_id))["id"]
+        assert await _poll_active(admin_client, rid), "reservation never activated"
+        saved = await _save_fork(admin_client, rid, _canvas_edge(d1["id"], d2["id"]))
+        assert saved.status_code == 200, saved.text
+        await _poll_applied(admin_client, rid, saved.json()["version_number"])
+        ports = await _l2_rows(admin_client, rid, "1")
+        assert [r["status"] for r in ports] == ["ACTIVE", "ACTIVE"], ports
+        yield rid, switches[1]
+    finally:
+        await _end_with_switches_answering(admin_client, [rid] if rid else [], switches)
+        if topology_id:
+            await delete_topology_checked(admin_client, topology_id)
+        for conn in connections:
+            await admin_client.delete(f"/cabling/connections/{conn['id']}")
+        for switch in switches:
+            await delete_device_checked(admin_client, switch["id"])
+
+
+# The retry tick runs once a minute, and the test waits for up to two of them.
+@pytest.mark.timeout(300)
+@pytest.mark.parametrize("channel", ["the_tick", "the_manual_retry"])
+async def test_l2_vlan_refused_on_a_switch_between_is_created_without_a_save(
+    base_url, admin_token, admin_client, fresh_devices, l2_switch_template, channel
+):
+    """WIRE-VLAN-15 and WIRE-STATUS-15, on a switch that refuses the VLAN once, and then again."""
+    nats_err = await probe_nats()
+    if nats_err:
+        pytest.skip(nats_err)
+
+    async def _created_there() -> list[dict]:
+        runs = await _runs(admin_client, rid, "create_vlan")
+        return [run for run in runs if run["device_id"] == between["id"]]
+
+    async with _across_a_switch_that_refuses(
+        admin_client, fresh_devices, l2_switch_template["id"]
+    ) as (rid, between):
+        # A row with no port is about the switch.
+        (owed,) = await _l2_rows(admin_client, rid, None)
+        assert (owed["switch_device_id"], owed["switch_name"]) == (between["id"], between["name"])
+        assert (owed["status"], owed["retryable"]) == ("FAILED", True), owed
+        assert owed["last_error"] == "create_vlan failed: the driver reported a failure"
+        assert owed["attempts"] >= 3 and await _created_there() == []
+
+        if channel == "the_manual_retry":
+            # It goes on refusing: the retry asks the switch, and the row stays.
+            again = await _poll_retry_l2(admin_client, rid, None, "still_failed")
+            assert again is not None and again["attempts"] > owed["attempts"], again
+        await _set_refused_actions(admin_client, between["id"], "")
+        if channel == "the_manual_retry":
+            resp = await admin_client.post(f"/reservations/{rid}/wiring/retry")
+            assert resp.status_code == 200, resp.text
+        gone = f"the VLAN was not created by {channel}"
+        await _poll_l2_rows(admin_client, rid, None, lambda rows: rows == [], gone, timeout=150)
+        (run,) = await _created_there()
+        assert _vlan_of(run) == owed["vlan"]
+        assert [r["status"] for r in await _l2_rows(admin_client, rid, "1")] == ["ACTIVE"] * 2
+
+        # The end deletes what the retry created, as what the save did.
+        await cancel_reservation_checked(admin_client, rid)
+        deadline = asyncio.get_event_loop().time() + 60
+        while len(deleted := await _delete_vlan_runs(admin_client, rid)) < 3:
+            assert asyncio.get_event_loop().time() < deadline, deleted
+            await asyncio.sleep(0.5)
+        assert between["id"] in {run["device_id"] for run in deleted}
 
 
 def _another_number(vlan: int) -> int:
