@@ -101,7 +101,11 @@ from app.services.device_types import (
     fetch_device_types,
 )
 from app.services.fork_device_set import take_device_set
-from app.services.fork_instances import draw_instances, release_instances
+from app.services.fork_instances import (
+    draw_instances,
+    release_instances,
+    require_instances_drawn,
+)
 from app.services.fork_write_order import take_turn
 from app.services.l3_intent import L3NodeCandidate, RouteSpec
 from app.services.l3_validation import route_causes_invalid, validate_canvas_l3
@@ -1720,8 +1724,10 @@ async def save_fork(
         await take_device_set(db, reservation_id, device_set_number)
         assert_endpoints_are_members(canvas_data, member_device_ids)
         await take_turn(db, fork_id, write_order, apply_by)
-        # Under the row lock: an instance may have been drawn since the canvas was sent
-        # (TOPO-INST-2). Its node holds no line, so the wiring resolved before stands.
+        # Under the row lock: an instance may have been drawn since the canvas was sent.
+        # One that lacks it is refused; one that draws it twice is stored with it once
+        # (TOPO-INST-2), and the wiring resolved before, which is by device, stands.
+        await require_instances_drawn(db, fork_id, canvas_data, member_device_ids)
         drawn = await draw_instances(db, fork_id, canvas_data, member_device_ids)
         fork.canvas_data = snapshot.canvas_data = drawn
         old_rows = await _fork_connection_rows(db, fork_id)

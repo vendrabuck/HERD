@@ -1820,9 +1820,9 @@ async def test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn(
     admin_client, dynamic_template, fresh_devices
 ):
     """Issues #2320 and #2652 (TOPO-UIFORK-17, TOPO-INST-2): the requests a live-edit Commit
-    sends from a canvas with no node for the instance, as an editor of an older release holds
-    it. Each save stores the canvas with the instance, a Commit that adds a device and one
-    that takes it off name the instance in the set, and it is never torn down."""
+    sends. A canvas with no node for the instance, as an editor of an older release holds it,
+    is refused and nothing is stored (TOPO-INST-7). A Commit that adds a device and one that
+    takes it off name the instance in the set, and it is never torn down."""
     first, second = (d["id"] for d in await fresh_devices(2))
 
     def canvas(*device_ids: str) -> dict:
@@ -1862,10 +1862,13 @@ async def test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn(
             assert set(resp.json()["device_ids"]) == set(device_ids)
 
         async def save(*device_ids: str) -> None:
-            resp = await admin_client.post(
-                f"/reservations/{reservation_id}/fork/save",
-                json={"canvas_data": canvas(*device_ids)},
-            )
+            before = await drawn()
+            path = f"/reservations/{reservation_id}/fork/save"
+            resp = await admin_client.post(path, json={"canvas_data": canvas(*device_ids)})
+            assert resp.status_code == 409, resp.text
+            assert await drawn() == before
+            whole = {"canvas_data": canvas(*device_ids, instance_id)}
+            resp = await admin_client.post(path, json=whole)
             assert resp.status_code == 200, resp.text
             assert await drawn() == sorted([*device_ids, instance_id])
 

@@ -12,6 +12,7 @@ keeps that, so every write of a canvas is judged here with no call to another se
 import uuid
 from collections.abc import Collection, Iterable, Mapping
 
+from fastapi import HTTPException
 from sqlalchemy import select, update
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -207,6 +208,33 @@ async def draw_instances(
         if (row.held if members is None else row.device_id in members)
     }
     return canvas_with_instances(canvas, held, {row.device_id for row in rows} - held.keys())
+
+
+INSTANCES_NOT_DRAWN_DETAIL = (
+    "This canvas does not show every dynamic instance of the reservation, so nothing was "
+    "saved. Reload the page, then commit again."
+)
+
+
+async def require_instances_drawn(
+    db: AsyncSession,
+    fork_id: uuid.UUID,
+    canvas: dict | None,
+    members: Collection[uuid.UUID] | None,
+) -> None:
+    """Refuse a save whose canvas lacks an instance the reservation holds.
+
+    An editor from before instances were drawn sends its device change only after its save
+    was stored, and that change leaves out a device its canvas no longer draws, which
+    destroys an instance. The editor of today sends every instance back.
+    """
+    held = {
+        row.device_id
+        for row in await db.scalars(select(ForkInstance).where(ForkInstance.fork_id == fork_id))
+        if (row.held if members is None else row.device_id in members)
+    }
+    if held - {_device_id(node) for node in (canvas or {}).get("nodes") or []}:
+        raise HTTPException(status_code=409, detail=INSTANCES_NOT_DRAWN_DETAIL)
 
 
 async def keep_instances(

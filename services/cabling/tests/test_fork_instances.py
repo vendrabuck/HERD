@@ -13,7 +13,7 @@ import uuid
 import pytest
 from app.models.fork import ForkVersion, ReservationFork
 from app.models.topology import Topology
-from app.services.fork_instances import canvas_with_instances
+from app.services.fork_instances import INSTANCES_NOT_DRAWN_DETAIL, canvas_with_instances
 from sqlalchemy import select, update
 
 from tests.test_fork_versions import (  # noqa: F401
@@ -512,8 +512,13 @@ SENT = {
 @pytest.mark.parametrize("way", ["draft", "save"])
 async def test_a_canvas_is_stored_with_every_instance(client, way, sent):  # noqa: F811
     booking = await (await Booking(client).from_topology({"nodes": [], "edges": []})).created()
-    canvas = SENT[sent](booking)
+    canvas, before = SENT[sent](booking), (await booking.row()).canvas_data
     answer = await (booking.put if way == "draft" else booking.save)(copy.deepcopy(canvas))
+    if way == "save" and not set(map(str, booking.vms)) <= set(_drawn(canvas)):
+        # A save that lacks one is refused, and stores nothing (TOPO-INST-7).
+        assert (answer.status_code, answer.json()["detail"]) == (409, INSTANCES_NOT_DRAWN_DETAIL)
+        assert ((await booking.row()).canvas_data, len(await booking.versions())) == (before, 1)
+        return
     assert answer.status_code == 200, answer.text
 
     stored = [(await booking.row()).canvas_data]
@@ -524,6 +529,13 @@ async def test_a_canvas_is_stored_with_every_instance(client, way, sent):  # noq
         assert _drawn(kept) == sorted([*physical, *map(str, booking.vms)])
         for node in canvas.get("nodes", [])[:1]:
             assert node in kept["nodes"]
+
+
+async def test_a_save_that_draws_an_instance_twice_is_stored_with_it_once(client):  # noqa: F811
+    booking = await (await Booking(client).from_topology({"nodes": [], "edges": []})).created()
+    nodes = [_node(d, f"n{i}", i * 400) for i, d in enumerate([*booking.vms, booking.vms[0]])]
+    assert (await booking.save({"nodes": nodes, "edges": []})).status_code == 200
+    assert (await booking.versions())[-1].canvas_data["nodes"] == nodes[:2]
 
 
 @pytest.mark.parametrize("state", ARRANGED)
@@ -575,7 +587,8 @@ async def test_a_save_for_the_set_without_it_does_not_draw_it_before_the_prune(c
     booking = await Booking(client).created()
     gone, stays = booking.vms
     booking.number = 2
-    assert (await booking.save({"nodes": [], "edges": []}, vms=[stays])).status_code == 200
+    canvas = {"nodes": [_node(stays, "v")], "edges": []}
+    assert (await booking.save(canvas, vms=[stays])).status_code == 200
     assert _drawn((await booking.row()).canvas_data) == [str(stays)]
 
 

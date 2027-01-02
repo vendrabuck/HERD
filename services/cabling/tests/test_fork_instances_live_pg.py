@@ -148,7 +148,9 @@ async def test_a_canvas_without_them_never_undoes_the_drawing(stack, way, first)
         calls[1 if first == "create" else 0] = _after(
             turn % 50 * 0.0005, calls[1 if first == "create" else 0]
         )
-        assert await _at_once(*calls) == [201, 200]
+        created, written = await _at_once(*calls)
+        # A save that comes after the drawing lacks them, and is refused (TOPO-INST-7).
+        assert created == 201 and written in ((200, 409) if way == "save" else (200,))
         assert await fork.drawn() == sorted(fork.vms)
 
 

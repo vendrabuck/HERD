@@ -64,10 +64,10 @@ class Booking:
         answer.raise_for_status()
         return sorted(answer.json()["device_ids"])
 
-    async def save(self, *nodes: dict) -> None:
+    async def save(self, *nodes: dict, status: int = 200) -> None:
         canvas = {"canvas_data": {"nodes": list(nodes), "edges": []}}
         answer = await self.client.post(f"/reservations/{self.id}/fork/save", json=canvas)
-        assert answer.status_code == 200, answer.text
+        assert answer.status_code == status, answer.text
 
 
 @pytest.fixture
@@ -138,7 +138,8 @@ async def test_each_instance_is_drawn_once_and_no_save_loses_one(book, case):
         device = (await booking.client.get(f"/inventory/devices/{device_id}")).json()
         assert before[device_id]["data"]["device"]["name"] == device["name"]
 
-    await booking.save(*[before[d["id"]] for d in booking.physical])
+    await booking.save(*[before[d["id"]] for d in booking.physical], status=409)
+    await booking.save(*before.values())
     after = await booking.drawn()
     assert sorted(after) == sorted(await booking.booked()) == booking.device_ids
     for device in booking.physical:
@@ -172,7 +173,7 @@ async def test_a_fork_from_before_is_completed_at_its_next_read(book, case):
     booking = await book(case)
     drawn = await booking.drawn()
     left = [drawn[d["id"]] for d in booking.physical]
-    await booking.save(*left)
+    await booking.save(*drawn.values())
     versions = (await booking.fork())["versions"]
     fork = f"(SELECT id FROM cabling.reservation_fork WHERE reservation_id = '{booking.id}')"
     done = _psql(
