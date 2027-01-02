@@ -313,6 +313,16 @@ describe("Reload", () => {
     expect(fork.patches).toEqual([]);
   });
 
+  it("makes an edit after it a draft of the newer version", async () => {
+    const fork = await refused();
+    press("Reload");
+    await closes();
+    draw(fork, "ab", "cd", "bd");
+    unmount();
+    await waitFor(() => expect(fork.drafts.at(-1)?.made_from.version).toBe(2));
+    expect(fork.drafts.at(-1)!.canvas).toMatchObject({ draftOfVersion: 2 });
+  });
+
   it("draws an instance the newer version lacks", async () => {
     const fork = await refused({ booked: ["a", "b", "c", "d", "vm1"], instances: ["vm1"] });
     press("Reload");

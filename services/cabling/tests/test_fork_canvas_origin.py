@@ -537,8 +537,9 @@ async def test_the_draft_keeps_the_number_the_second_try_got(fork, monkeypatch):
 
 async def test_what_the_comparison_costs(fork):
     """In place of a load run: the statements a save sends. One that names no version sends
-    what it sent before the rule, one that names the newest sends two more, each answered
-    with one number, and only a newer version is read."""
+    what it sent before the rule. One that names the newest sends one more, two with the id of
+    its canvas, as the page does; each is answered with one number. Only a newer version is
+    read, by a third."""
     sent = []
 
     def note(_conn, _cursor, statement, *_rest):
