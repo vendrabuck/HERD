@@ -262,7 +262,12 @@ Adding or converting a figure, end to end:
    Prefer selectors by role and accessible name; each must match exactly one element on a
    stack where `make seed-manual` has run many times, which leaves ended rows with the
    same purpose (the detail-modal spec opens only the `ACTIVE` row for that reason); the
-   nightly check then holds them to the product. A spec's `css` is for chrome only, never to change what the product shows.
+   nightly check then holds them to the product. A figure of a list that rows of other
+   accounts or suites can join is taken with the page's own filter on a value only the
+   story's rows have (`select`, which saves nothing where the filter is not a saved
+   setting, as in `scripts/manual_shot_specs/admin-purpose-review/queue.toml`), or with a
+   clip around one row. When such a figure outgrows its viewport, find out which rows came
+   and from where; a taller viewport only hides them. A spec's `css` is for chrome only, never to change what the product shows.
 4. The markup. Inside the figure's `<div class="shot-frame">`, replace the mock's
    `<div class="shot-stage">` with the two markers
    `<!-- shot:<page>/<figure>:start -->` and `<!-- shot:<page>/<figure>:end -->`.
