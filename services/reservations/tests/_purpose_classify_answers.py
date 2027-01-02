@@ -44,9 +44,10 @@ the object and its string `top_category`, and the classifier refuses these as we
 because the store, Postgres's `json` operators, or the response models would refuse
 them later (see `_suggestion_refusal`).
 
-The outcome words are the nine `classify_purpose_one`'s docstring names: `ok`,
+The outcome words are the ten `classify_purpose_one`'s docstring names: `ok`,
 `feature_off`, `forbidden`, `timeout`, `transient`, `failed`, `unusable`,
-`model_timeout`, `owner_quota`. Classify now answers the last two as `transient`.
+`model_timeout`, `owner_quota`, `request_refused`. Classify now answers the last three as
+`transient`, `transient`, and `failed`.
 
 `REFUSALS_WITH_A_REASON` holds every word of the shared `PurposeRefusal` (issue #2648), by
 hand, with the status ai-orchestrator sends it under (its own
@@ -84,13 +85,15 @@ OUTCOME_WORDS = frozenset(
         "unusable",
         "model_timeout",
         "owner_quota",
+        "request_refused",
     }
 )
 
 # The outcomes RES-PURPOSE-6 says end the tick.
 TICK_ENDING = frozenset({"feature_off", "transient", "forbidden"})
 # The outcomes RES-PURPOSE-7 says count one attempt on the row. `owner_quota` is in neither
-# set: the row waits, and the rows of other owners are asked for.
+# set: the row waits, and the rows of other owners are asked for. Nor is `request_refused`: the
+# sweep counts it when the tick ends, if the provider answered for another row of it.
 COUNTS_AN_ATTEMPT = frozenset({"timeout", "failed", "unusable", "model_timeout"})
 
 # Every (reason, status) ai-orchestrator's internal route refuses with, and the outcome.
@@ -101,6 +104,7 @@ REFUSALS_WITH_A_REASON = (
     ("answer_cut", 502, "unusable"),
     ("model_timeout", 502, "model_timeout"),
     ("owner_quota", 429, "owner_quota"),
+    ("request_refused", 502, "request_refused"),
     ("not_configured", 503, "transient"),
     ("provider_unreachable", 503, "transient"),
     ("provider_error", 502, "transient"),
@@ -212,7 +216,8 @@ class Answer:
 
     @property
     def classify_now_word(self) -> str:
-        return "transient" if self.outcome in ("model_timeout", "owner_quota") else self.outcome
+        words = {"model_timeout": "transient", "owner_quota": "transient"}
+        return {**words, "request_refused": "failed"}.get(self.outcome, self.outcome)
 
 
 def _response(status: int, **kwargs) -> Callable[[], httpx.Response]:

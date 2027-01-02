@@ -2846,15 +2846,18 @@ preview (section 8.12), and the reservations sweep and Classify now route
   | `answer_cut` | 502 | the answer stopped at a limit |
   | `model_timeout` | 502 | the request ran out of the time of AI-PROV-22 and none was answered |
   | `owner_quota` | 429 | the owner's daily quota is spent |
+  | `request_refused` | 502 | the provider refused the request itself, with a 400, a 413, or a 422, and no request was answered |
   | `not_configured` | 503 | no provider is configured |
   | `provider_unreachable` | 503 | the provider could not be reached and no request was answered |
-  | `provider_error` | 502 | any other error of the provider, its own rate limit included, and no request was answered |
+  | `provider_error` | 502 | any other error of the provider, its own rate limit, a refused key, and an unknown model included, and no request was answered |
 
   Whether a request was answered is read from the error's `usage`, which is null only when
-  none was, so an ask the provider gave a readable reply to is never one of the last three.
+  none was, so an ask the provider gave a readable reply to is never one of the last four.
+  A `request_refused` can be this reservation's or everybody's: which, the status does not
+  say, and reservations decides it (RES-PURPOSE-19).
   The `openai_compat` reply without choices counts as answered only when it reports
   tokens. The word is fixed: nothing of the model's or the provider's text is in it. \
-  Enforced in: `services/common/herd_common/purpose_refusal.py` (`PurposeRefusal`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`PurposeRefused`, `_reason_of_failure`, `_gate_before_gather`, `classify_purpose_internal`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`classify_purpose`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
+  Enforced in: `services/common/herd_common/purpose_refusal.py` (`PurposeRefusal`); `services/ai-orchestrator/app/routes/purpose_classification.py` (`PurposeRefused`, `_reason_of_failure`, `_REQUEST_REFUSED_STATUSES`, `_gate_before_gather`, `classify_purpose_internal`); `services/ai-orchestrator/app/services/purpose_classifier.py` (`classify_purpose`); `services/ai-orchestrator/app/services/providers/openai_provider.py` (`_response_from_openai`) \
   Pinned by: `services/ai-orchestrator/tests/test_purpose_refusal_reasons.py` (`test_every_refusal_says_whose_it_is`, `test_a_refusal_books_every_request_that_was_answered`, `test_the_owners_quota_is_the_owners`, `test_no_provider_is_configured`, `test_the_table_holds_every_word`, `test_no_refusal_of_the_route_goes_out_without_its_word`)
 
 **Out of scope.** Storing, reviewing, accepting, or dismissing a suggestion, the sweep's

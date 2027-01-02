@@ -445,7 +445,9 @@ neither changing storage, the eligibility marker, or any response shape.
    asked is still `transient`. The owner's spent quota is a third kind: point 2's
    sustained 429 still costs no row an attempt, and it no longer stops the rows of
    other owners until the day ends, since the tick leaves out the rows of an owner
-   it has just seen refused. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
+   it has just seen refused. So is a request the provider refuses (400, 413, 422): it
+   is the row's or everybody's, the status does not say which, and it is counted
+   only when the provider answered for another row of the same tick. One set, `PURPOSE_CLASSIFY_ROW_OUTCOMES`, replaces
    `_PURPOSE_CLASSIFY_TICK_ENDING_OUTCOMES`.
 
    Owner-based metering of the internal pass (phase 2 amendment, unchanged

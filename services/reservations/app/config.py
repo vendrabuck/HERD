@@ -132,7 +132,8 @@ class Settings(HerdBaseSettings):
     # Per-row cap on sweep attempts. Every outcome that belongs to the row counts one
     # (PURPOSE_CLASSIFY_ROW_OUTCOMES in app/services/purpose_service.py): a timeout, an
     # answer the model gave that cannot be used, and any other failure. The owner's
-    # spent daily quota counts none, and the tick goes on with other owners' rows. What
+    # spent daily quota counts none, and the tick goes on with other owners' rows. A
+    # request the provider refused counts when it answered for another row of the tick. What
     # says nothing about the row (the provider's own error or rate limit, an outage, the
     # feature off, a refused internal token) ends the tick and counts none. A row
     # at the cap is skipped until an admin backfill or a taxonomy/config

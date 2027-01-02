@@ -19,6 +19,10 @@ class PurposeRefusal(StrEnum):
     MODEL_TIMEOUT = "model_timeout"
     # The owner's daily quota is spent: no model was asked, and it ends with the day.
     OWNER_QUOTA = "owner_quota"
+    # The provider refused the request itself. That is this reservation's own (a prompt longer
+    # than the context window) or everybody's (a setting the endpoint does not take), and the
+    # status does not say which.
+    REQUEST_REFUSED = "request_refused"
     # No model request of this ask was answered, for a reason no reservation has a part in.
     NOT_CONFIGURED = "not_configured"
     PROVIDER_UNREACHABLE = "provider_unreachable"

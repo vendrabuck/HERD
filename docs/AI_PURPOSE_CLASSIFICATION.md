@@ -148,6 +148,11 @@ The reconciler's outcome taxonomy, all documented in
   before any model is asked and ends with the day, and the tick continues with
   the rows of other owners. The owner's rows are classified by the first ticks
   after the quota is back.
+- `request_refused` (issue #2648): a 502 whose `reason` is `request_refused`, the
+  provider's 400, 413, or 422. The tick continues, and when it ends an attempt is
+  counted only if the provider answered for another row of it: a prompt longer
+  than the context window is one row's, a setting the endpoint refuses is every
+  row's, and the status is the same (RES-PURPOSE-19).
 - `transient`: 429/502/503/504 with any other `reason` or none (the
   provider's own error or rate limit, an outage, no provider configured), or
   any transport error OTHER than a timeout. Ends the tick; no attempt counted,
@@ -211,7 +216,7 @@ No request body; the path carries the reservation id. Response:
 
 `outcome` is the taxonomy above (`ok`, `timeout`, `transient`, `unusable`,
 `forbidden`, `failed`), with `model_timeout` and `owner_quota` answered as
-`transient`; `purpose_suggestion` is the stored suggestion after
+`transient` and `request_refused` as `failed`; `purpose_suggestion` is the stored suggestion after
 this call (only `ok` ever sets one) or null. Every one of those outcomes is
 still a 200: the endpoint call itself succeeded, the classification attempt
 did or did not, and `outcome` says which. The one exception is

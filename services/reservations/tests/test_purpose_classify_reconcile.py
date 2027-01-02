@@ -725,6 +725,9 @@ async def test_reconcile_ends_or_continues_the_tick_by_answer(answer):
         assert await _snapshot(second) == second_before
         return
     assert sent == [str(first), str(second)]
+    if answer.outcome == "request_refused":
+        # The newer row was answered for, so the refusal was the older row's own.
+        answer = next(a for a in ANSWERS if a.counts_attempt)
     _assert_answer_applied(answer, first_before, await _snapshot(first), started, finished)
     stored = next(a for a in ANSWERS if a.stores is not None)
     _assert_answer_applied(stored, second_before, await _snapshot(second), started, finished)
@@ -1052,6 +1055,123 @@ async def test_an_hour_of_outage_costs_no_row_an_attempt(reason, status, _outcom
         assert (await _get(rid)).purpose_suggestion is not None
 
 
+REFUSED_REQUEST = ("request_refused", 502)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before", [True, False], ids=["asked-first", "asked-last"])
+@pytest.mark.parametrize("other", ["usable", "answer_unusable", "answer_cut"])
+async def test_a_refused_request_is_the_rows_own_when_the_provider_answered_another(before, other):
+    """A prompt too long for the model: in front of the other row or behind it, the row has one
+    attempt counted a tick, and is left alone after PURPOSE_CLASSIFY_MAX_ATTEMPTS. The other
+    row's answer need not be usable: the provider took its request."""
+    too_long = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=30))
+    asked: list[uuid.UUID] = []
+    for n in range(1, settings.purpose_classify_max_attempts + 3):
+        minutes = 10 if before else 60
+        answered = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=minutes))
+        refused = {too_long: REFUSED_REQUEST}
+        if other != "usable":
+            refused[answered] = (other, 502)
+        with _orchestrator(refused, asked):
+            await _run_purpose_classify_reconcile()
+        row = await _get(too_long)
+        assert row.purpose_classify_attempts == min(n, settings.purpose_classify_max_attempts)
+    assert asked.count(too_long) == settings.purpose_classify_max_attempts
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("other", ["timeout", "model_timeout", "a-500"])
+async def test_an_answer_that_is_not_the_providers_says_nothing_of_a_refused_request(other):
+    """The other row of the tick counts its own attempt, and the refused row none: no request
+    was answered, so the refusal can still be every row's."""
+    refused = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=10))
+    beside = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=5))
+
+    async def _call(*args, **kwargs):
+        if kwargs["json_body"]["reservation_id"] == str(refused):
+            return _refused(*REFUSED_REQUEST)
+        if other == "timeout":
+            raise httpx.ReadTimeout("slow")
+        return _refused("model_timeout", 502) if other == "model_timeout" else httpx.Response(500)
+
+    with patch("app.services.purpose_service.call_service", AsyncMock(side_effect=_call)):
+        await _run_purpose_classify_reconcile()
+    attempts = [(await _get(rid)).purpose_classify_attempts for rid in (refused, beside)]
+    assert attempts == [0, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_provider_that_refuses_every_request_costs_no_row_an_attempt(monkeypatch):
+    """A setting the endpoint does not take is a 400 for every row. Sixty ticks count nothing,
+    and the first tick after the setting is right classifies as before."""
+    rids = [
+        await _insert(
+            purpose_classify_requested_at=NOW - timedelta(minutes=30 - i),
+            purpose_classify_attempts=i % 3,
+        )
+        for i in range(5)
+    ]
+    before = [await _snapshot(rid) for rid in rids]
+    for size in (20, 2):
+        monkeypatch.setattr(settings, "purpose_classify_batch_size", size)
+        asked: list[uuid.UUID] = []
+        with _orchestrator(dict.fromkeys(rids, REFUSED_REQUEST), asked):
+            for _ in range(60):
+                await _run_purpose_classify_reconcile()
+        assert len(asked) == 60 * min(size, 5)
+        for i, rid in enumerate(rids):
+            assert (await _get(rid)).purpose_classify_attempts == i % 3
+        if size == 20:
+            assert [await _snapshot(rid) for rid in rids] == before
+
+    monkeypatch.setattr(settings, "purpose_classify_batch_size", 20)
+    asked = []
+    with _orchestrator({}, asked):
+        await _run_purpose_classify_reconcile()
+    assert sorted(asked) == sorted(rids)
+    for i, rid in enumerate(rids):
+        row = await _get(rid)
+        assert row.purpose_suggestion is not None
+        assert row.purpose_classify_attempts == i % 3
+
+
+@pytest.mark.asyncio
+async def test_more_refused_requests_than_a_tick_takes_stop_nobody(monkeypatch):
+    """Nothing in the first tick says whose the refusals are, so its rows go behind the one
+    that waits; the next tick reaches it, and what it refuses then is its rows' own."""
+    monkeypatch.setattr(settings, "purpose_classify_batch_size", 3)
+    too_long = [
+        await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=60 - i))
+        for i in range(3)
+    ]
+    behind = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=1))
+    asked: list[uuid.UUID] = []
+    with _orchestrator(dict.fromkeys(too_long, REFUSED_REQUEST), asked):
+        await _run_purpose_classify_reconcile()
+        assert asked == too_long
+        await _run_purpose_classify_reconcile()
+    assert asked[3] == behind
+    assert (await _get(behind)).purpose_suggestion is not None
+    attempts = [(await _get(rid)).purpose_classify_attempts for rid in too_long]
+    assert sorted(attempts) == [0, 1, 1]
+
+
+@pytest.mark.asyncio
+async def test_a_refused_request_is_settled_when_an_outage_ends_the_tick():
+    """Answered, refused, then an outage: the refused row's attempt counts, and the row that
+    met the outage keeps its own."""
+    answered, too_long, outage = [
+        await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=minutes))
+        for minutes in (30, 20, 10)
+    ]
+    answers = {too_long: REFUSED_REQUEST, outage: ("provider_error", 502)}
+    with _orchestrator(answers, []):
+        await _run_purpose_classify_reconcile()
+    attempts = [(await _get(rid)).purpose_classify_attempts for rid in (answered, too_long, outage)]
+    assert attempts == [0, 1, 0]
+
+
 def _over_quota(owners: set[uuid.UUID], asked: list[tuple[uuid.UUID, uuid.UUID]]):
     """A stand-in whose gate refuses every row of `owners` and classifies every other."""
 
@@ -1157,13 +1277,18 @@ async def test_a_refusal_is_logged_once_with_its_word_and_nothing_of_the_body(
         assert await classify_purpose_one(rid) == outcome
     [record] = [r for r in caplog.records if r.levelno >= logging.WARNING]
     counted = outcome in PURPOSE_CLASSIFY_ROW_OUTCOMES
-    actions = {"owner_quota": "purpose_classify_owner_waits"}
-    actions["transient"] = "purpose_classify_transient"
+    actions = {
+        "owner_quota": "purpose_classify_owner_waits",
+        "request_refused": "purpose_classify_request_refused",
+        "transient": "purpose_classify_transient",
+    }
     assert record.action == actions.get(outcome, "purpose_classify_row_refused")
     assert (record.reason, record.status_code) == (reason, status)
     assert record.reservation_id == str(rid)
     assert ("counts an attempt" in record.getMessage()) is counted
-    assert ("no attempt counted" in record.getMessage()) is not counted
+    assert ("no attempt counted" in record.getMessage()) is (
+        outcome in ("owner_quota", "transient")
+    )
     assert "model-text-91c2" not in str(vars(record))
 
 

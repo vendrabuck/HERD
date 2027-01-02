@@ -125,10 +125,17 @@ class PurposeRefused(HTTPException):
         self.reason = reason
 
 
+# The statuses with which a provider refuses a request for what is in it: malformed or too long
+# for the model (400, 422), too large (413). No other status is about the request: a wrong key
+# is 401 or 403, an unknown model 404, the rate limit 429, and an outage 5xx.
+_REQUEST_REFUSED_STATUSES = frozenset({400, 413, 422})
+
+
 def _reason_of_failure(error: AIError) -> PurposeRefusal:
     """Whose failure this is. An error that carries a `usage` had a request answered, in this
     attempt or the one before, so the tokens are spent and the failure is the ask's own, even
-    when what ended it was the provider; one without is the provider's."""
+    when what ended it was the provider; one without is the provider's, and of those the
+    refusal of the request itself has its own word, since it can be the reservation's."""
     if isinstance(error, AIReplyCutError):
         return PurposeRefusal.ANSWER_CUT
     if error.usage is not None:
@@ -137,6 +144,9 @@ def _reason_of_failure(error: AIError) -> PurposeRefusal:
         return PurposeRefusal.MODEL_TIMEOUT
     if isinstance(error, AIProviderUnavailableError):
         return PurposeRefusal.PROVIDER_UNREACHABLE
+    # The provider's own error, which the AIClient chains (the SDKs' have a `status_code`).
+    if getattr(error.__cause__, "status_code", None) in _REQUEST_REFUSED_STATUSES:
+        return PurposeRefusal.REQUEST_REFUSED
     return PurposeRefusal.PROVIDER_ERROR
 
 

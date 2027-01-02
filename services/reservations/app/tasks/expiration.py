@@ -24,8 +24,11 @@ from app.models.reservation import (
 from app.services import owed_release
 from app.services.purpose_service import (
     OWNER_QUOTA_SPENT,
+    PROVIDER_ANSWERED_OUTCOMES,
     PURPOSE_CLASSIFY_ROW_OUTCOMES,
+    REQUEST_REFUSED,
     classify_purpose_one,
+    settle_refused_requests,
     stamp_purpose_classify_requested,
 )
 from app.services.reservation_service import (
@@ -1239,7 +1242,9 @@ async def _run_purpose_classify_reconcile() -> None:
     purpose_classify_max_attempts of them. OWNER_QUOTA_SPENT belongs to the
     owner: no attempt is counted, the tick asks for no other row of that owner,
     and the refused row takes none of the tick's places, so however many rows an
-    owner over the quota has waiting, the others' are reached. Any other outcome
+    owner over the quota has waiting, the others' are reached. REQUEST_REFUSED
+    is the row's own only when the provider answered for another row of the
+    tick, which is known at its end (settle_refused_requests). Any other outcome
     but "ok" says that nothing could be asked: it ends the WHOLE tick without
     touching any row, including ones later in the batch, since N more round
     trips would only confirm it, and an outage must not burn the attempts of
@@ -1257,6 +1262,8 @@ async def _run_purpose_classify_reconcile() -> None:
     """
     asked: set[uuid.UUID] = set()
     over_quota: set[uuid.UUID] = set()
+    refused: list[uuid.UUID] = []
+    provider_answered = False
     while len(asked) < settings.purpose_classify_batch_size:
         row = await _next_to_classify(asked, over_quota)
         if row is None:
@@ -1266,6 +1273,10 @@ async def _run_purpose_classify_reconcile() -> None:
             over_quota.add(row.user_id)
             continue
         asked.add(row.id)
+        if outcome == REQUEST_REFUSED:
+            refused.append(row.id)
+            continue
+        provider_answered = provider_answered or outcome in PROVIDER_ANSWERED_OUTCOMES
         if outcome != "ok" and outcome not in PURPOSE_CLASSIFY_ROW_OUTCOMES:
             # classify_purpose_one already logged the specific reason; this
             # is just the tick-level "stopped here" note.
@@ -1275,6 +1286,11 @@ async def _run_purpose_classify_reconcile() -> None:
                 extra={"action": "purpose_classify_tick_end", "outcome": outcome},
             )
             break
+    await settle_refused_requests(
+        refused,
+        provider_answered=provider_answered,
+        tick_was_full=len(asked) >= settings.purpose_classify_batch_size,
+    )
 
 
 async def expiration_loop(interval_seconds: int = 60) -> None:

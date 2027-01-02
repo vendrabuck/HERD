@@ -66,6 +66,8 @@ def _status_error(status: int) -> Callable:
             401: "AuthenticationError",
             403: "PermissionDeniedError",
             404: "NotFoundError",
+            413: "APIStatusError",
+            422: "UnprocessableEntityError",
             429: "RateLimitError",
         }
         body = {"error": {"message": "provider-text-7f3a"}}
@@ -224,8 +226,43 @@ REFUSALS = [
         Refusal(
             f"provider-answers-{status}", [_status_error(status)] * 2, 502, FAILED, "provider_error"
         )
-        for status in (400, 401, 403, 404, 429, 500, 503, 529)
+        for status in (401, 403, 404, 429, 500, 503, 529)
     ],
+    # The provider refused the request itself: as the forced choice and under auto for a 400 and
+    # a 422, which the structured call asks again, once for a 413.
+    *[
+        Refusal(
+            f"provider-answers-{status}",
+            [_status_error(status)] * 2,
+            502,
+            FAILED,
+            "request_refused",
+        )
+        for status in (400, 413, 422)
+    ],
+    Refusal(
+        "too-large-under-auto",
+        [_status_error(413)],
+        502,
+        FAILED,
+        "request_refused",
+        refuses_forced=True,
+    ),
+    Refusal(
+        "a-wrong-key-after-a-refused-choice",
+        [_status_error(401)],
+        502,
+        FAILED,
+        "provider_error",
+        refuses_forced=True,
+    ),
+    Refusal(
+        "unusable-then-refused",
+        [_unusable, _status_error(413)],
+        502,
+        FAILED,
+        "answer_unusable",
+    ),
     Refusal(
         "nothing-and-not-counted", [_empty_reply(counted=False)], 502, FAILED, "provider_error"
     ),

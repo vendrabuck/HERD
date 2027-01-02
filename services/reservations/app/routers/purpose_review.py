@@ -202,7 +202,8 @@ async def trigger_purpose_classify(
     says which. Attempt bookkeeping is exactly the sweep's own: the outcomes of
     purpose_service.PURPOSE_CLASSIFY_ROW_OUTCOMES count one. Two outcomes, a model
     request that ran out of time in the orchestrator and the owner's spent quota,
-    are answered "transient" (outcome_for_classify_now).
+    are answered "transient", and a request the provider refused, which counts none
+    here, is answered "failed" (outcome_for_classify_now).
 
     Deliberately ignores purpose_classify_max_attempts: this endpoint is the
     operator's way to retry one exhausted row directly, without running the

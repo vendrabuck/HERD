@@ -20,9 +20,9 @@ admin review surface use are derived, never stored as a separate column:
 A reservation becomes eligible for the background classifier the moment
 `purpose_classify_requested_at` is non-null; `stamp_purpose_classify_requested`
 (called from every terminal-transition site) and
-`backfill_purpose_classification` (the admin endpoint) are the only two
-writers of that column, and both are idempotent (they only ever set it from
-null).
+`backfill_purpose_classification` (the admin endpoint) are the only two that set
+it from null, and both are idempotent. `settle_refused_requests` moves it forward,
+which sends a row to the back of the sweep's queue.
 
 `classify_purpose_one` (issue #646 phase 2; issue #706 amendment; moved here
 from app/tasks/expiration.py by issue #808) is the single-row classifier
@@ -126,6 +126,7 @@ _OUTCOME_OF_REASON = {
     PurposeRefusal.ANSWER_CUT: "unusable",
     PurposeRefusal.MODEL_TIMEOUT: "model_timeout",
     PurposeRefusal.OWNER_QUOTA: "owner_quota",
+    PurposeRefusal.REQUEST_REFUSED: "request_refused",
     PurposeRefusal.NOT_CONFIGURED: "transient",
     PurposeRefusal.PROVIDER_UNREACHABLE: "transient",
     PurposeRefusal.PROVIDER_ERROR: "transient",
@@ -163,8 +164,9 @@ def _dynamic_requests_classify_payload(
 
 
 # The outcomes that belong to the row: each counts an attempt of that row, and the sweep
-# goes on to the next one. Every other outcome but "ok" and OWNER_QUOTA_SPENT says nothing
-# about the row, so it ends the tick and counts no attempt. This one set decides both.
+# goes on to the next one. Every other outcome but "ok", OWNER_QUOTA_SPENT, and
+# REQUEST_REFUSED says nothing about the row, so it ends the tick and counts no attempt. This
+# one set decides both.
 PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset({"timeout", "failed", "unusable", "model_timeout"})
 
 # The outcome that belongs to the row's owner: refused before any model is asked, and over by
@@ -172,9 +174,22 @@ PURPOSE_CLASSIFY_ROW_OUTCOMES = frozenset({"timeout", "failed", "unusable", "mod
 # owners (issues #706 and #2648).
 OWNER_QUOTA_SPENT = "owner_quota"
 
-# The outcomes Classify now answers by another word: to the admin who asks for one
-# reservation, both are a request the orchestrator could not take right now.
-_ANSWERED_AS = {"model_timeout": "transient", OWNER_QUOTA_SPENT: "transient"}
+# The provider refused the request for this row (a 400, 413, or 422). The sweep goes on, and
+# whose refusal it was is decided when the tick ends, by whether the provider answered for
+# another row of it (`settle_refused_requests`): a setting the endpoint does not take, and an
+# account it does not serve, can be a 400 for every row, and must not use up their attempts.
+REQUEST_REFUSED = "request_refused"
+# The outcomes in which the provider answered a request of the row, here or for another writer.
+PROVIDER_ANSWERED_OUTCOMES = frozenset({"ok", "unusable"})
+
+# The outcomes Classify now answers by another word. To the admin who asks for one reservation,
+# the first two are a request the orchestrator could not take right now; the last is one its
+# log explains, and a later try alone does not help.
+_ANSWERED_AS = {
+    "model_timeout": "transient",
+    OWNER_QUOTA_SPENT: "transient",
+    REQUEST_REFUSED: "failed",
+}
 
 
 def outcome_for_classify_now(outcome: str) -> str:
@@ -193,6 +208,44 @@ async def _bump_purpose_classify_attempts(reservation_id: uuid.UUID) -> None:
             .execution_options(synchronize_session=False)
         )
         await db.commit()
+
+
+async def settle_refused_requests(
+    ids: list[uuid.UUID], *, provider_answered: bool, tick_was_full: bool
+) -> None:
+    """Whose the refused requests of one sweep tick were, in its own transaction.
+
+    When the provider answered for another row of the tick, each refusal was its row's own and
+    counts an attempt. When it answered for none, nothing says so, and no attempt is counted;
+    after a tick with no place left the rows then go to the back of the queue, so that as many
+    of them as a tick takes never stand before the others."""
+    if not ids or not (provider_answered or tick_was_full):
+        return
+    settled = (
+        {"purpose_classify_attempts": Reservation.purpose_classify_attempts + 1}
+        if provider_answered
+        else {"purpose_classify_requested_at": datetime.now(timezone.utc)}
+    )
+    async with AsyncSessionLocal() as db:
+        await db.execute(
+            update(Reservation)
+            .where(Reservation.id.in_(ids))
+            .values(settled)
+            .execution_options(synchronize_session=False)
+        )
+        await db.commit()
+    logger.warning(
+        "Purpose classify reconcile: the provider refused the request for %s reservation(s); %s",
+        len(ids),
+        "it answered for another one, so this counts an attempt of each"
+        if provider_answered
+        else "it answered for none, so no attempt is counted and they go to the back of the queue",
+        extra={
+            "action": "purpose_classify_requests_settled",
+            "reservation_ids": [str(rid) for rid in ids],
+            "counted": provider_answered,
+        },
+    )
 
 
 # The deepest nesting a stored suggestion may have (issue #1543). The orchestrator's
@@ -342,6 +395,11 @@ _WHAT_FOLLOWS = {
         "purpose_classify_owner_waits",
         "the owner's daily quota is spent, no attempt counted, and the reconciler continues "
         "with the rows of other owners",
+    ),
+    REQUEST_REFUSED: (
+        "purpose_classify_request_refused",
+        "the provider refused the request for this row, and the reconciler continues; an "
+        "attempt is counted at the end of the tick if the provider answered for another row",
     ),
     "transient": (
         "purpose_classify_transient",
@@ -572,6 +630,8 @@ async def classify_purpose_one(reservation_id: uuid.UUID) -> str:
     - "owner_quota" (issues #706 and #2648): the owner's daily quota is spent. The refusal
       comes before any model is asked and ends with the day, so no attempt is counted:
       the row waits, and the sweep goes on with the rows of other owners.
+    - "request_refused" (issue #2648): the provider refused the request itself. This counts
+      no attempt: whose refusal it was, the sweep's tick decides (settle_refused_requests).
     - "transient" (issue #706): the orchestrator answered 429, 502, 503, or
       504 with any other `reason` or none (the provider's own error or rate limit, an
       outage, no provider configured), or the call raised a transport
