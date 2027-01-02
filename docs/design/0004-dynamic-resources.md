@@ -277,6 +277,8 @@ status flip).
 - Virtual networking between instances; dynamic devices participate in
   cabling and L1/L2/L3 provisioning only as ordinary device rows where
   physically meaningful.
+  Decided since, and not built: [ADR 0021](0021-dynamic-instances-in-the-wiring.md)
+  says how an instance is connected to a physical device and to another instance.
 - Hypervisor capacity, quotas, or scheduling across multiple hypervisors.
 - Real hypervisor backend recipes beyond the mock; a reference recipe
   (e.g. Proxmox) ships separately once the contract is proven.
