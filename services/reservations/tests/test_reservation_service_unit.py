@@ -2363,6 +2363,7 @@ async def test_create_reservation_invokes_fork_when_topology_present():
                 "app.services.reservation_service._validate_topology_connectivity",
                 new=AsyncMock(return_value=None),
             ),
+            patch("app.services.reservation_service.require_stored_topology", new=AsyncMock()),
             patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
             patch(
                 "app.services.reservation_service._create_reservation_fork_best_effort",

@@ -361,6 +361,7 @@ async def test_activation_threads_booking_user_into_fork():
             "app.tasks.expiration._fetch_devices_best_effort",
             new=AsyncMock(return_value=[{"exclusive": True}]),
         ),
+        patch("app.tasks.expiration.require_stored_topology", new=AsyncMock()),
         patch("app.services.reservation_service._update_device_statuses", new=AsyncMock()),
         patch(
             "app.tasks.expiration._create_reservation_fork_best_effort", new=AsyncMock()

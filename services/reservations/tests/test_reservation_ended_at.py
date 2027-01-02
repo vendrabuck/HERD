@@ -943,7 +943,7 @@ def _scan_app() -> tuple[list[str], dict[tuple[str, str], int]]:
 
 
 def test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended_at():
-    """The seven terminal transitions (the same seven
+    """Every terminal transition (the same sites
     test_purpose_classify_marker.py enumerates), each passing a time; no live claim
     passes one; no other write of the column in any form `_EndedAtScan` names, and no
     use of a claim helper it cannot classify. A new terminal claim without a time, or
@@ -951,7 +951,7 @@ def test_every_terminal_claim_in_app_passes_a_time_and_nothing_else_writes_ended
     offences, sites = _scan_app()
     assert offences == []
     assert sites == {
-        ("services/reservation_service.py", "_fail_create_after_its_flip"): 1,
+        ("services/reservation_service.py", "fail_before_its_start"): 1,
         ("services/reservation_service.py", "apply_provision_result"): 1,
         ("services/reservation_service.py", "cancel_reservation"): 1,
         ("services/reservation_service.py", "release_reservation"): 1,

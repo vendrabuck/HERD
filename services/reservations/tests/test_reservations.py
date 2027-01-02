@@ -66,6 +66,14 @@ def override_auth_other():
     return {"sub": OTHER_USER_ID, "username": "otheruser", "role": "user"}
 
 
+@pytest.fixture(autouse=True)
+def _the_topology_of_every_booking_stays():
+    """Cabling says so, once the row is stored (RES-TOPO-10). What it says otherwise, and when
+    it is asked, is in test_booked_revision.py."""
+    with patch("app.services.reservation_service.require_stored_topology", new=AsyncMock()):
+        yield
+
+
 @pytest.fixture
 async def client():
     app.dependency_overrides[get_db] = override_get_db
@@ -3036,7 +3044,11 @@ async def test_update_reservation_device_change_valid_topology_succeeds(client):
     # check_routes=False (R11 review fix, ADR 0014 phase 1, issue #34): a
     # device-set PATCH judges only physical connectivity, never L3 routing intent.
     validate_mock.assert_awaited_once_with(
-        uuid.UUID(topo_id), [uuid.UUID(d) for d in new_ids], check_routes=False, version_id=None
+        uuid.UUID(topo_id),
+        [uuid.UUID(d) for d in new_ids],
+        check_routes=False,
+        version_id=None,
+        gone_is_nothing_to_judge=True,
     )
 
 
@@ -4675,6 +4687,7 @@ async def test_patch_topology_membership_break_is_400_with_the_structured_body(s
         [uuid.UUID(DEVICE_A), uuid.UUID(DEVICE_B)],
         check_routes=False,
         version_id=None,
+        gone_is_nothing_to_judge=True,
     )
     statuses_mock.assert_not_awaited()
     assert {str(d) for d in (await _stored(rid)).device_ids} == {DEVICE_A}

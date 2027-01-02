@@ -403,6 +403,7 @@ async def _run(burst, writer, monkeypatch):
             patch(f"{SVC}._fetch_devices_best_effort", new=burst.fetch_devices),
             patch(f"{SVC}._update_device_statuses", new=AsyncMock()),
             patch(f"{SVC}._validate_topology_connectivity", new=AsyncMock(return_value=None)),
+            patch(f"{SVC}.require_stored_topology", new=AsyncMock()),
             patch(f"{SVC}._create_reservation_fork", new=fork_create),
             patch(f"{SVC}._cabling_fork_call", new=cabling),
         ):

@@ -96,9 +96,10 @@ def stamp_purpose_classify_requested(reservation: Reservation) -> None:
     calling this more than once on the same row (a re-fetch, a defensive
     double-call) is a no-op the second time. Called at every transition into
     COMPLETED, CANCELLED, or FAILED, in the SAME transaction as the status
-    change. The seven sites are cancel_reservation, release_reservation, the
-    provision-result failure branch (apply_provision_result), and the create
-    path's inventory-flip failure (_fail_create_after_its_flip, issue #996) in
+    change. The sites are cancel_reservation, release_reservation, the
+    provision-result failure branch (apply_provision_result), and the failure of
+    a booking before its start (fail_before_its_start: an inventory flip that
+    failed, issue #996, or a topology that is gone, issue #2669) in
     app/services/reservation_service.py, plus the auto-complete
     (_complete_expired_rows), elapsed-window failure (issue #898), and
     dynamic-timeout failure of the expiration task (app/tasks/expiration.py).

@@ -379,6 +379,9 @@ async def test_create_with_a_topology_books_with_a_usable_validation(network):
             200, json={"valid": True, "invalid_edges": [], "device_ids": [str(DEVICE)]}
         )
     )
+    network.get(f"{CAB}/topologies/{TOPOLOGY}/stored/internal").respond(
+        200, json={"topology_id": str(TOPOLOGY)}
+    )
     async with _client() as ac:
         resp = await ac.post("/", json=_booking(topology_id=str(TOPOLOGY)))
     assert resp.status_code == 201, resp.text

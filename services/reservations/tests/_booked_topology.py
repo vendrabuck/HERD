@@ -27,7 +27,7 @@ from app.routers.reservations import bearer_scheme
 from fastapi.security import HTTPAuthorizationCredentials
 from sqlalchemy import select, text
 
-from tests._cabling_process import CABLING_SECRET_KEY, cabling_process
+from tests._cabling_process import CABLING_SECRET_KEY, NOBODY, cabling_process
 from tests._scratch_ledger import scratch_ledger
 from tests._served_app import served
 
@@ -200,15 +200,20 @@ class Bench:
 
 @asynccontextmanager
 async def booked_topology_bench(
-    dsn: str, label: str, tmp_path: Path, monkeypatch
+    dsn: str, label: str, tmp_path: Path, monkeypatch, *, cabling_can_ask: bool = True
 ) -> AsyncIterator[Bench]:
+    """`cabling_can_ask` False leaves nothing at the address cabling asks reservations at: then
+    a restore of a booked topology, which its edit lock refuses, is made, as the lock fails
+    open (TOPO-EDIT-6), and a delete is refused."""
     monkeypatch.setattr(settings, "internal_api_token", "a-token-of-the-live-suite")
     inventory, questions = Inventory(), AsCablingReachesIt(app)
 
     async with (
         scratch_ledger(dsn, label) as ledger,
         served(questions) as url,
-        cabling_process(dsn, tmp_path / "cabling.log", reservations_url=url) as cabling,
+        cabling_process(
+            dsn, tmp_path / "cabling.log", reservations_url=url if cabling_can_ask else NOBODY
+        ) as cabling,
     ):
         monkeypatch.setattr(settings, "cabling_service_url", cabling.url)
 

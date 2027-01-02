@@ -26,6 +26,8 @@ from sqlalchemy.ext.asyncio import AsyncEngine, create_async_engine
 
 _SERVICE = Path(__file__).resolve().parents[2] / "cabling"
 _START_SECONDS = 60
+# An address where nothing listens.
+NOBODY = "http://127.0.0.1:9"
 # What signs a token that cabling takes from a person, for a suite that calls its routes.
 CABLING_SECRET_KEY = "cabling-beside-reservations-in-a-live-suite"
 
@@ -56,8 +58,8 @@ class CablingProcess:
             "DB_SCHEMA": self.schema_name,
             "INTERNAL_API_TOKEN": settings.internal_api_token,
             "SECRET_KEY": CABLING_SECRET_KEY,
-            # Nothing listens there: no test here asks cabling for what inventory knows.
-            "INVENTORY_SERVICE_URL": "http://127.0.0.1:9",
+            # No test here asks cabling for what inventory knows.
+            "INVENTORY_SERVICE_URL": NOBODY,
             "RESERVATIONS_SERVICE_URL": self._reservations_url,
         }
         with self._log_file.open("ab") as log:
@@ -87,7 +89,7 @@ class CablingProcess:
 
 @asynccontextmanager
 async def cabling_process(
-    dsn: str, log_file: Path, *, reservations_url: str = "http://127.0.0.1:9"
+    dsn: str, log_file: Path, *, reservations_url: str = NOBODY
 ) -> AsyncIterator[CablingProcess]:
     schema = f"{SCRATCH_PREFIX}cabling_{uuid.uuid4().hex[:12]}"
     assert re.fullmatch(r"[a-z0-9_]+", schema)

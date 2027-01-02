@@ -178,6 +178,7 @@ def peers(sessions):
         patch(f"{SVC}._fetch_devices_best_effort", new=inventory),
         patch(f"{SVC}._update_device_statuses", new=AsyncMock()),
         patch(f"{SVC}._validate_topology_connectivity", new=AsyncMock(return_value=None)),
+        patch(f"{SVC}.require_stored_topology", new=AsyncMock()),
         patch(f"{SVC}._validate_dynamic_requests", new=AsyncMock()),
         patch(f"{SVC}._create_reservation_fork", new=AsyncMock(return_value=1)),
     ):

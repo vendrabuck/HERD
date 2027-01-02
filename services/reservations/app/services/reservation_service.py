@@ -4116,9 +4116,16 @@ async def _keep_if_its_topology_stays(db: AsyncSession, reservation: Reservation
     """
     if reservation.topology_id is None:
         return True
+    topology_id = reservation.topology_id
     await _end_read_transaction(db)
+    if not db.is_active:
+        # The connection was lost since the row was committed. The booking is not at its end,
+        # so unlike the other callers this one goes on, on a new connection.
+        await db.rollback()
+        await db.refresh(reservation)
+        await _end_read_transaction(db)
     try:
-        await require_stored_topology(reservation.topology_id)
+        await require_stored_topology(topology_id)
     except (TopologyGone, UpstreamUnavailable) as exc:
         # It stages no event: the caller is told by the answer, and no other service was told
         # that it was booked. The sweep sets a device RESERVED that it finds AVAILABLE under a
@@ -4138,7 +4145,7 @@ async def _keep_if_its_topology_stays(db: AsyncSession, reservation: Reservation
             extra={
                 "action": "reservation_refused_for_its_topology",
                 "reservation_id": str(reservation.id),
-                "topology_id": str(reservation.topology_id),
+                "topology_id": str(topology_id),
                 "taken_back": taken_back,
             },
         )

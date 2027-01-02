@@ -46,7 +46,10 @@ ROUNDS = 100
 
 @pytest.fixture
 async def bench(monkeypatch, tmp_path):
-    async with booked_topology_bench(PG_DSN, "booked_revision", tmp_path, monkeypatch) as made:
+    # Some of the writes below are restores beside a live reservation.
+    async with booked_topology_bench(
+        PG_DSN, "booked_revision", tmp_path, monkeypatch, cabling_can_ask=False
+    ) as made:
         yield made
 
 
