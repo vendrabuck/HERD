@@ -20,6 +20,7 @@ from app.database import Base, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.schemas import column_bounds
+from app.schemas.device import InternalDevicePort
 from app.schemas.driver_package import DriverUpdate
 from app.schemas.template import SectionDefinition
 from herd_common.column_text import column_length
@@ -56,8 +57,8 @@ NOT_REFUSED_HERE = {
     "POST /drivers body file": "a file name, held to its own rule (INV-DRV-3)",
     "PUT /drivers/{driver_id}/file body file": "a file name, held to its own rule (INV-DRV-3)",
 }
-_SCHEMAS = {schema.__name__: schema for schema in (*_BASE, DriverUpdate)}
-_BODIES = {**_BASE, DriverUpdate: {}}
+_SCHEMAS = {schema.__name__: schema for schema in (*_BASE, DriverUpdate, InternalDevicePort)}
+_BODIES = {**_BASE, DriverUpdate: {}, InternalDevicePort: {}}
 _DRIVER_FORM = "POST /drivers body name"
 
 _VARCHAR_LEAVES = [
@@ -82,8 +83,9 @@ REFUSAL = "Value error, must not be blank or whitespace"
 
 def test_the_exemptions_name_leaves_there_are():
     assert set(NOT_REFUSED_HERE) <= set(_VARCHAR_LEAVES)
-    # The names the issue lists are in the table, the bulk prefix apart.
-    assert len(FIELDS) == len(_STRING_FIELDS) - 1 + 1
+    # The names the issue lists are in the table, the bulk prefix apart, with a driver's and a
+    # reported port's, which have no row in the other one.
+    assert len(FIELDS) == len(_STRING_FIELDS) - 1 + 2
     assert {field for _, field in FIELDS} == {
         "name",
         "vendor",
