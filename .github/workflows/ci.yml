@@ -162,7 +162,9 @@ jobs:
   # The shard of the execution suite, the slowest service suite.
   backend-execution:
     runs-on: ubuntu-latest
-    timeout-minutes: 30
+    # An ordinary run takes about 20 minutes, and a slow runner has needed more than 30
+    # (2027-01-02). The limit bounds a hang and leaves room for a slow runner.
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

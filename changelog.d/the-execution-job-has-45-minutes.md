@@ -1,0 +1,1 @@
+- CI: The `backend-execution` job's time limit is 45 minutes instead of 30, because an ordinary run takes about 20 minutes and on a slow runner a pull request's job was cancelled twice at the old limit with tests still passing.
