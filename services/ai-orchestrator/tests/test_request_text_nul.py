@@ -86,6 +86,7 @@ CLASSIFICATION = {
     "InternalClassifyRequest.purpose": _TO_THE_MODEL,
     "InternalClassifyRequest.status": _TO_THE_MODEL,
     "DraftPlanRequest.text": _TO_THE_MODEL,
+    "DraftDevicesRequest.text": _TO_THE_MODEL,
     "RefinePlanRequest.remark": _TO_THE_MODEL,
     "TemplateProposalRequest.text": _TO_THE_MODEL,
     "TemplatePlanRequest.name": written_to(DevicePlan.template_name),
