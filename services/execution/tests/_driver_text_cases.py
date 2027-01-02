@@ -271,7 +271,7 @@ class ServiceLog(logging.Handler):
     def __init__(self):
         super().__init__(logging.DEBUG)
         self.records: list[logging.LogRecord] = []
-        self._formatter = JSONFormatter("execution")
+        self._formatter = JSONFormatter("herd-execution")
 
     def emit(self, record: logging.LogRecord) -> None:
         if not record.name.startswith(self.NOT_THE_SERVICES):
@@ -282,7 +282,7 @@ class ServiceLog(logging.Handler):
         self._before = (root.level, list(root.handlers))
         loggers = [logging.getLogger(name) for name in list(logging.Logger.manager.loggerDict)]
         self._levels = [(logger, logger.level) for logger in loggers]
-        setup_logging("execution", "DEBUG")
+        setup_logging("herd-execution", "DEBUG")
         root.handlers[:] = [self]
         return self
 
