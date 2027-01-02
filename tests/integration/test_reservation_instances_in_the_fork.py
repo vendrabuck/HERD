@@ -11,6 +11,7 @@ from datetime import datetime, timedelta, timezone
 
 import pytest
 
+from ._purpose_backlog import hold_backlog, release_backlog
 from ._reservation_teardown import cancel_reservation_checked
 from ._topology_teardown import delete_topology_checked
 from .conftest import _psql
@@ -113,7 +114,15 @@ async def book(admin_client, dynamic_template, fresh_device):  # noqa: F811
         await delete_topology_checked(admin_client, topology_id)
 
 
+@pytest.fixture(scope="module", autouse=True)
+def purpose_backlog_held():
+    """What `_restart` holds is let go after the last test, long after the last start."""
+    yield
+    release_backlog()
+
+
 async def _restart(client, *services: str) -> None:
+    hold_backlog()
     done = await _compose("restart", *services, timeout=180.0)
     if done is None or done.returncode != 0:
         pytest.skip("docker compose cannot restart a service of this stack")
