@@ -16,6 +16,7 @@ from unittest.mock import patch
 
 import pytest
 from app.database import Base
+from app.models.execution_run import ExecutionRun
 from app.models.vlan_assignment import VlanAssignment
 from app.services import vlan_service
 from app.services.vlan_service import NumberHold
@@ -33,6 +34,7 @@ from app.services.wiring_step import (
     start_vlan_create,
     why_not_started,
 )
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from sqlalchemy.pool import StaticPool
 
@@ -192,6 +194,12 @@ async def test_a_delete_that_is_not_sent_leaves_the_next_one_a_renewed_hold(stag
     listed, created = await stage.listed()
     assert listed == created == [switch for switch, _vlan in stage.vlans]
     assert len(listed) == 1 and await stage.held_until() is None
+    async with Sessions() as s:
+        runs = (await s.execute(select(ExecutionRun.device_id, ExecutionRun.error))).all()
+    assert {str(switch): error for switch, error in runs} == {
+        switch: DELETE_WITHOUT_A_HOLD if switch in listed else None
+        for switch in (stage.s1, stage.s2)
+    }
 
 
 async def test_each_delete_renews_the_hold(stage):
