@@ -251,6 +251,16 @@
       ],
       "type": "object"
     },
+    "CanvasOrigin": {
+      "properties": {
+        "canvas_id": "anyOf",
+        "version": "integer"
+      },
+      "required": [
+        "version"
+      ],
+      "type": "object"
+    },
     "DayBucket": {
       "properties": {
         "day": "string",
@@ -412,6 +422,7 @@
     "ForkCanvasBody": {
       "properties": {
         "canvas_data": "object",
+        "made_from": "anyOf",
         "write_order": "anyOf"
       },
       "required": [
@@ -421,6 +432,7 @@
     },
     "ForkRestoreBody": {
       "properties": {
+        "made_from": "anyOf",
         "write_order": "anyOf"
       },
       "required": [],
@@ -429,6 +441,7 @@
     "ForkSaveBody": {
       "properties": {
         "canvas_data": "object",
+        "made_from": "anyOf",
         "write_order": "anyOf"
       },
       "required": [
