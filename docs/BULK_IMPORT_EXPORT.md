@@ -342,12 +342,14 @@ curl -sS -X POST "https://<your HERD host>/api/inventory/devices/import?template
 A row is then written only on that template, and only while nobody has changed it since. Any
 other row is a `reject`: the template was changed or renamed, it was deleted, or the row's
 `template_name` is another template's. The check is part of writing each row, so a change that
-comes while the import runs refuses the rows after it, and the rows before it stay. Read the
-template again, look at what changed, and import the rejected rows with the new values.
+comes while the import runs refuses the rows after it, and the rows before it stay. A change of
+the template waits for the row in hand, and for all of a dry run that names the template. Read
+the template again, look at what changed, and import the rejected rows with the new values.
 
 The two are optional, belong to the whole file, and come together: one without the other answers
-422 and imports nothing. Without them an import finds the template by its name alone, as it always
-did. The import dialog of the web UI does not send them, and the other imports do not read them.
+422 and imports nothing. Sent as form fields beside the file they are not read. Without them an
+import finds the template by its name alone, as it always did. The import dialog of the web UI does
+not send them, and the other imports do not read them.
 
 ### Rehearsing templates and devices together
 

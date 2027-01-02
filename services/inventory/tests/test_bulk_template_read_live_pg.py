@@ -12,8 +12,8 @@ Through the real route, each request's session on its own connection:
 - a refused row lets go of the template at once, and not when the import ends;
 - every write of a template that an API caller has moves the version, whichever field it
   sends, and a device created or updated on the template does not;
-- imports and changes at the same moment: each created device carries what the template held
-  when it was read, and no row is written after one that was refused for the change.
+- imports and changes at the same moment: each created device is on the template as it was
+  read, and no row is written after one that was refused for the change.
 
 A step that must wait goes on only once PostgreSQL reports a backend waiting on a lock, so
 no step depends on timing.
@@ -64,8 +64,7 @@ def _fail_when_pg_live_cannot_run():
 
 
 def _sections(unit: int = 7, label: str = "Unit") -> list[dict]:
-    """`unit` is the default of a field no row gives, so each device shows which state of the
-    template it was created from."""
+    """One state of the template: `unit` tells two of them apart, also by the devices created."""
     return [
         {
             "name": "Site",
@@ -162,7 +161,7 @@ async def _import(client, template: dict, names: list[str], **params) -> list[tu
 
 
 async def _units(sessions) -> dict[str, int]:
-    """The `unit` of each stored device, by its name."""
+    """The state of the template each stored device was created on, by the device's name."""
     async with sessions() as db:
         found = await db.execute(select(Device.name, Device.field_data))
         return {name: data["unit"] for name, data in found}

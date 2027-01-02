@@ -2461,14 +2461,15 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   file was made from, as its sender read it: `template_id`, and `template_updated_at`, the
   `updated_at` that `GET /templates/{id}` answered with it. With them a row, one that would update
   a device too, is written only on that template and only while it has not changed since. Every
-  other row is rejected with one of three reasons, each with the row's `template_name`: `template
-  '<name>' was changed after it was read for this row; plan the row again on the template as it is
-  now`, whatever was changed, its name included; `the template that was read for this row,
-  '<name>', does not exist any more; plan the row again on another template`, also when another
-  template has the name by now; and, for a name that is not the one of that template, `the row
-  names template '<name>', which is not the template that was read for it; plan the row again on
-  the template it names`. The id is judged first, then the version, then the name; before them
-  come the refusals of the row's own name (INV-BULK-8, INV-BULK-31) and a missing
+  other row is rejected with one of three reasons, each with the row's `template_name`: `the row
+  names template '<name>', and the template that was read for it was changed since; plan the row
+  again on the template as it is now`, whatever was changed, its name included; `the row names
+  template '<name>', and the template that was read for it does not exist any more; plan the row
+  again on another template`, also when another template has the name by now; and, for a name that
+  is not the one of that template, `the row names template '<name>', which is not the template that
+  was read for it; plan the row again on the template it names`. The id is judged first, then the
+  version, then the name, so the first two say nothing of the named template where it is another
+  one; before them come the refusals of the row's own name (INV-BULK-8, INV-BULK-31) and a missing
   `template_name`, and after them every other column. \
   The judgment is made in the transaction that writes the row, on the template's row read `FOR
   SHARE`. So a change or a delete that is under way when a row is judged makes the row wait, and it
@@ -2483,13 +2484,15 @@ inventory and templates pages; routes `GET /devices/export`, `POST /devices/impo
   device on it does. The value is the start of the writing transaction in microseconds, and is
   compared as an instant: send it as it was answered, not rounded. \
   Without the two parameters every answer and every write is the one of an import that does not
-  know them, and the database is asked nothing more. One of them without the other answers 422
+  know them, and no row costs a read more. One of them without the other answers 422
   (`template_id and template_updated_at name one state of a template: give both, or neither`), as
-  does a value that is no id, or no time with a zone, naming the parameter; nothing is written. The
+  does a value that is no id, or a date or a time without a zone, naming the parameter; nothing is
+  written. A bare number is read as a time since 1970 in UTC. Only the address is read for
+  them: as form fields beside the file they are not seen, and the file is not judged. The
   template import, the rehearsal, and the import dialog do not know them, and no column of a file
   is read for them. \
   Enforced in: `services/inventory/app/routers/bulk.py` (`import_devices_endpoint`, `_template_read`); `services/inventory/app/services/bulk_service.py` (`TemplateRead`, `_hold_template_as_read`, `_import_device_row`, `TEMPLATE_CHANGED_REASON`, `TEMPLATE_GONE_REASON`, `ANOTHER_TEMPLATE_READ_REASON`); `services/inventory/app/models/template.py` (`DeviceTemplate`) \
-  Pinned by: `services/inventory/tests/test_bulk_template_read.py` (`test_a_file_made_from_the_template_as_it_is_gets_the_report_it_always_got`, `test_a_row_whose_template_changed_since_is_refused`, `test_a_version_that_is_almost_the_stored_one_is_another`, `test_the_version_is_an_instant_in_any_zone`, `test_the_version_is_what_the_template_s_own_answer_says`, `test_a_row_whose_template_is_gone_is_refused`, `test_a_row_that_names_another_template_is_refused_and_the_others_are_not`, `test_the_other_refusals_of_a_row_stay_what_they_were`, `test_a_change_between_two_rows_refuses_every_row_after_it`, `test_values_that_name_no_state_of_a_template_refuse_the_request`, `test_the_first_and_the_last_instant_are_only_other_versions`, `test_the_judgment_costs_one_read_for_each_row_and_nothing_without_the_values`); `services/inventory/tests/test_bulk_template_read_live_pg.py` (`test_a_change_waits_for_the_row_that_was_judged`, `test_a_row_waits_for_a_change_that_is_under_way`, `test_two_imports_hold_one_template_together`, `test_a_refused_row_lets_go_of_the_template_at_once`, `test_every_write_of_a_template_moves_its_version`, `test_a_device_on_the_template_does_not_move_its_version`, `test_imports_beside_changes_at_the_same_moment`); `tests/integration/test_bulk_import_export.py` (`test_a_file_that_names_its_template_is_written_only_while_that_has_not_changed`)
+  Pinned by: `services/inventory/tests/test_bulk_template_read.py` (`test_a_file_made_from_the_template_as_it_is_gets_the_report_it_always_got`, `test_a_row_whose_template_changed_since_is_refused`, `test_a_version_that_is_almost_the_stored_one_is_another`, `test_the_version_is_an_instant_in_any_zone`, `test_the_version_is_what_the_template_s_own_answer_says`, `test_a_row_whose_template_is_gone_is_refused`, `test_a_row_that_names_another_template_is_refused_and_the_others_are_not`, `test_a_reason_never_says_that_the_template_a_row_names_is_the_one_read`, `test_the_other_refusals_of_a_row_stay_what_they_were`, `test_a_change_between_two_rows_refuses_every_row_after_it`, `test_values_that_name_no_state_of_a_template_refuse_the_request`, `test_the_first_and_the_last_instant_are_only_other_versions`, `test_the_judgment_costs_one_read_for_each_row_and_nothing_without_the_values`); `services/inventory/tests/test_bulk_template_read_live_pg.py` (`test_a_change_waits_for_the_row_that_was_judged`, `test_a_row_waits_for_a_change_that_is_under_way`, `test_two_imports_hold_one_template_together`, `test_a_refused_row_lets_go_of_the_template_at_once`, `test_every_write_of_a_template_moves_its_version`, `test_a_device_on_the_template_does_not_move_its_version`, `test_imports_beside_changes_at_the_same_moment`); `tests/integration/test_bulk_import_export.py` (`test_a_file_that_names_its_template_is_written_only_while_that_has_not_changed`)
 - **INV-BULK-32.** `POST /import/rehearsal` (issue #2610) rehearses templates and the devices
   that use them in one request, so that devices can be judged on templates that are not
   stored yet. It is admin-only and takes one multipart `file`, a JSON document
