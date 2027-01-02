@@ -71,6 +71,7 @@ from app.services.llm_provider import (
     ToolChoiceTool,
     ToolSchema,
     ToolUseBlock,
+    Usage,
 )
 from app.services.providers.anthropic_provider import AnthropicProvider
 from app.services.providers.openai_provider import OpenAICompatProvider
@@ -1138,6 +1139,16 @@ async def test_a_cut_call_through_the_real_sdks_is_no_answer(ai, tool):
     with pytest.raises(AIReplyCutError) as raised:
         await _ASKED[tool](ai, _CUT)
     assert raised.value.usage.output_tokens > 0
+
+
+@pytest.mark.parametrize("tool", sorted(ai_mock.FORCED_TOOL_BUILDERS))
+async def test_null_counts_through_the_real_sdks_are_zero(ai, tool):
+    """Issue #2662: the answer is the one of any reply, and its usage can be added to another."""
+    answer, usage = await _ASKED[tool](ai, "herd-ai-mock:null-counts")
+    assert answer
+    total = Usage(input_tokens=3)
+    total.add(usage)
+    assert total == Usage(input_tokens=3)
 
 
 async def test_stack_twin_a_cut_refinement_leaves_the_draft(ai, monkeypatch):

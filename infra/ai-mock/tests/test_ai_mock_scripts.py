@@ -7,6 +7,7 @@ mock's own reader, and answered by `reply_for`. Nothing here opens a socket.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 
 import ai_mock
@@ -1946,3 +1947,21 @@ def test_a_cut_call_is_a_part_under_the_words_of_the_limit(wire, name):
             assert given.startswith(left) and json.loads(given)
             with pytest.raises(ValueError):
                 json.loads(left)
+
+
+# --- Issue #2662: a reply that counts nothing ---
+
+
+@pytest.mark.parametrize("wire", WIRES)
+@pytest.mark.parametrize("name", sorted(STRUCTURED))
+def test_null_counts_change_the_usage_and_nothing_else(wire, name):
+    write = ai_mock.anthropic_message if wire == "anthropic" else ai_mock.openai_completion
+    conversation = _structured(wire, name, _forced(wire, name), "herd-ai-mock:null-counts")
+    _script, reply = ai_mock.reply_for(conversation)
+    assert reply.null_counts
+    assert not ai_mock.reply_for(_structured(wire, name, _forced(wire, name)))[1].null_counts
+    null = write(conversation, reply, 1)
+    counted = write(conversation, dataclasses.replace(reply, null_counts=False), 1)
+    assert null.pop("usage") == dict.fromkeys(counted["usage"])
+    assert all(count >= 1 for count in counted.pop("usage").values())
+    assert null == counted

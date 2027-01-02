@@ -103,8 +103,11 @@ def _sdk_reply(sdk, counts: dict):
     ],
     ids=["neither", "only-output", "only-input", "both"],
 )
-def test_a_null_count_of_a_real_sdk_reply_is_zero(sdk, read, counts, expected):
-    response = read(_sdk_reply(sdk, counts), "m")
+def test_a_null_count_of_a_real_sdk_reply_is_zero(sdk, read, counts, expected, caplog):
+    """Said once for each count that is none, and never for the cache counts that are not there."""
+    with caplog.at_level(logging.WARNING):
+        response = read(_sdk_reply(sdk, counts), "m")
+    assert len(caplog.records) == list(counts.values()).count(None)
     assert (response.usage.input_tokens, response.usage.output_tokens) == expected
     total = Usage(input_tokens=1)
     total.add(response.usage)
