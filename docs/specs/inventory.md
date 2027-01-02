@@ -2272,7 +2272,7 @@ under `/hypervisors`.
   template or hypervisor is in progress; nothing was changed. Try again`). A hypervisor that
   is deleted lets its device go. \
   Enforced in: `services/inventory/app/services/hypervisor_service.py` (`update_hypervisor`, `_hold_for_switch_change`, `_lock_hypervisor_row`); `services/inventory/app/services/live_ledger.py` (`HYPERVISOR_SWITCH_LIVE_ROWS_DETAIL`) \
-  Pinned by: `services/inventory/tests/test_hypervisor_switch.py` (`test_an_update_names_changes_and_clears_the_switch_device`, `test_a_named_device_is_given_up_only_while_no_instance_lives`, `test_a_deleted_hypervisor_lets_its_device_go`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_a_change_of_the_switch_device_waits_for_an_open_create`)
+  Pinned by: `services/inventory/tests/test_hypervisor_switch.py` (`test_an_update_names_changes_and_clears_the_switch_device`, `test_a_named_device_is_given_up_only_while_no_instance_lives`, `test_a_hypervisor_deleted_while_its_row_is_waited_for_is_unknown`, `test_a_deleted_hypervisor_lets_its_device_go`); `services/inventory/tests/test_machine_ports_live_pg.py` (`test_a_change_of_the_switch_device_waits_for_an_open_create`)
 - **INV-HYP-20.** While a hypervisor names a device, the device stays and stays a `Layer 2
   Switch`. Its delete answers 409 `Cannot delete device: hypervisor '<name>' names it as its
   switch`, after the unknown device's 404 and before reservations and cabling are asked

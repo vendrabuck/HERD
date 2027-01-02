@@ -62,7 +62,7 @@ class Lab:
     async def driver(self, connection_type: str, name: str | None = None) -> str:
         return await self._row(
             DriverPackage(
-                name=self.name(name or f"{connection_type} {uuid.uuid4().hex[:6]}"),
+                name=self.name(name or f"{connection_type} {uuid.uuid4().hex}"),
                 connection_type=connection_type,
                 filename="d.zip",
                 storage_key=f"k/{uuid.uuid4()}",

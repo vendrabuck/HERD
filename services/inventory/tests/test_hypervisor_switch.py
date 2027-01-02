@@ -184,6 +184,16 @@ async def test_a_named_device_is_given_up_only_while_no_instance_lives(
         assert await _named() == {"h": ids[stored if sent is ... else sent]}
 
 
+async def test_a_hypervisor_deleted_while_its_row_is_waited_for_is_unknown(lab):
+    device = (await lab.device("bridge"))["id"]
+    path = f"/hypervisors/{await lab.hypervisor('h')}"
+    gone = AsyncMock(return_value=None)
+    with patch("app.services.hypervisor_service._lock_hypervisor_row", gone):
+        resp = await lab.send("PUT", path, 404, json={"switch_device_id": device})
+    assert resp.json()["detail"] == "Hypervisor not found"
+    assert await _named() == {"h": None}
+
+
 async def test_a_named_device_is_not_deleted_until_it_is_taken_off(lab):
     device = (await lab.device("bridge"))["id"]
     hypervisor = await lab.hypervisor("h", switch_device_id=uuid.UUID(device))

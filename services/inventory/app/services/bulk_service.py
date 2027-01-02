@@ -174,8 +174,8 @@ CREATE_ONLY_NAME_DIFFERS_REASON = _DIFFERS_BY_OUTER_SPACE + "give a new {kind} a
 
 # A reference cell (`template_name`, `driver_name`, `hypervisor_name`,
 # `port_template_name`) that is present, not null, and not a string, in a JSON import; a
-# poll interval cell that is not a whole number; and an `exclusive` cell that is none of the words `_coerce_bool` reads.
-# `{field}` is the column's name, never its value.
+# poll interval cell that is not a whole number; and an `exclusive` cell that is none of
+# the words `_coerce_bool` reads. `{field}` is the column's name, never its value.
 CELL_NOT_A_STRING_REASON = "{field}: must be a string"
 POLL_NOT_A_WHOLE_NUMBER_REASON = "poll_interval_seconds: must be a whole number"
 EXCLUSIVE_NOT_A_BOOLEAN_REASON = "exclusive: must be true, yes, y, or 1, or else false, no, n, or 0"
