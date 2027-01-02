@@ -109,7 +109,8 @@ class StepEnd:
     reason: str | None = None
     # What the step created, by a name of the step's own choice, to the id inventory gave it.
     ids: Mapping[str, str] = field(default_factory=dict)
-    # For a step over rows of the plan whose ends are not in `DevicePlan.results`.
+    # What of rows is not in `DevicePlan.results`: for the steps of a template, a group, and members
+    # their ends; for the devices' step what was known of some when the groups began.
     rows: Results = field(default_factory=dict)
 
 

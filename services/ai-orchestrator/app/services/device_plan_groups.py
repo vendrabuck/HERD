@@ -514,8 +514,10 @@ def _members_now(
         if results[row].outcome in _NOT_CREATED:
             now[row] = RowResult(RowOutcome.NOT_TRIED, DEVICE_NOT_CREATED_TEXT)
         elif ids and row not in ids:
-            was_created = steps[DEVICES].end.rows[row].outcome is RowOutcome.CREATED
-            why = DEVICE_NOT_FOUND_TEXT if was_created else DEVICE_NOT_KNOWN_TEXT
+            # None in a record of this branch before it kept what was known then.
+            was = steps[DEVICES].end.rows.get(row)
+            is_not_known = was is not None and was.outcome is RowOutcome.NOT_KNOWN
+            why = DEVICE_NOT_KNOWN_TEXT if is_not_known else DEVICE_NOT_FOUND_TEXT
             now[row] = RowResult(RowOutcome.NOT_TRIED, why)
         elif step is None:
             now[row] = RowResult(RowOutcome.NOT_TRIED, _why_no_member(made))

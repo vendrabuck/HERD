@@ -732,6 +732,23 @@ class TestTheIds:
         later = (await world.get(made)).json()
         assert outcomes(later) == [CREATED] * 3 and _ends(later) == _ends(done)
 
+    async def test_a_record_without_what_was_known_of_a_device_left_out_reads(self, world):
+        """A plan confirmed before that was kept: it opens, and says what it said then."""
+        made = await world.grouped(await _plan(world))
+
+        def one_is_gone(_sent, honest):
+            del world.inventory.devices["leaf-02"]
+            return honest
+
+        world.inventory.on_import = one_is_gone
+        done = (await world.confirm_all(made)).json()
+        async with AsyncSessionLocal() as db:
+            stored = await db.get(DevicePlan, uuid.UUID(made["id"]))
+            stored.steps = stored.steps | {"devices": stored.steps["devices"] | {"rows": {}}}
+            await db.commit()
+        later = await world.get(made)
+        assert later.status_code == 200 and later.json() == done
+
     async def test_no_other_group_and_no_stored_device_is_touched_by_any_end(self, world):
         """Each request of the groups lost, refused, or answered, with stored ones beside them."""
         world.inventory.store("old-01", OTHER_ADMIN)
