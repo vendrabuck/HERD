@@ -7,6 +7,7 @@ On the AI mock stack (docker-compose.ai-mock.yml) the mapping comes from the scr
 here. The refusal while the setting is off is in test_admin_assistant_devices.py.
 """
 
+import asyncio
 import json
 import uuid
 
@@ -168,6 +169,45 @@ async def test_five_hundred_rows_are_stored_as_the_table_wrote_them(admin_client
         assert stored[name] == expected, name
     read = await admin_client.get(f"/ai/admin/plans/{plan['id']}")
     assert read.json() == done
+
+
+@pytest.mark.timeout(240)
+async def test_a_template_changed_while_its_devices_are_written_gets_no_more_of_them(
+    admin_client, template
+):
+    """INV-BULK-34 through both services: the change is sent once the first device is stored,
+    some seconds before the last would be. Every row up to it is on the template, every row
+    after it is refused with the reason, and what is left is planned again on the template as
+    it is then."""
+    mark = uuid.uuid4().hex[:8]
+    rows = [f"int-table-{mark}-{n:03},192.0.2.{n % 250}" for n in range(500)]
+    table = "\n".join(["Name,IP Address", *rows]) + "\n"
+    plan = await _planned(admin_client, template, table, header_line="1")
+    confirming = asyncio.create_task(_confirm(admin_client, plan))
+    while not await _devices(admin_client, template):
+        assert not confirming.done(), confirming.result()
+        await asyncio.sleep(0.02)
+    path = f"/inventory/templates/{template['id']}"
+    changed = await admin_client.put(path, json={"description": "changed"})
+    assert changed.status_code == 200, changed.text
+    done = await confirming
+    created = done["outcomes"]["created"]
+    assert done["outcomes"] == {"created": created, "refused": 500 - created}
+    assert 0 < created < 500
+    refused = (
+        "refused",
+        f"the row names template '{template['name']}', and the template that was read for it was "
+        "changed since; plan the row again on the template as it is now",
+    )
+    ends = [(row["result"], row["reason"]) for row in done["rows"]]
+    assert ends == [("created", None)] * created + [refused] * (500 - created)
+    stored = {device["name"] for device in await _devices(admin_client, template)}
+    assert stored == {row["name"] for row in done["rows"][:created]}
+
+    again = await admin_client.post(f"/ai/admin/plans/{plan['id']}/again", timeout=120)
+    assert again.status_code == 201, again.text
+    rest = await _confirm(admin_client, again.json())
+    assert rest["outcomes"] == {"created": 500 - created}
 
 
 async def test_a_semicolon_file_with_a_mark_at_its_start_and_an_odd_row(admin_client, template):

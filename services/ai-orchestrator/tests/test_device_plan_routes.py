@@ -42,6 +42,8 @@ from sqlalchemy import delete, select, update
 
 from tests._plan_world import (
     ADMIN,
+    CHANGED_SINCE,
+    GONE_SINCE,
     OTHER_ADMIN,
     TEMPLATE_CREDENTIAL,
     TEMPLATE_ID,
@@ -622,6 +624,10 @@ async def test_a_confirm_sends_the_stored_rows_with_the_typed_passwords_once(wor
     assert outcomes(done) == [CREATED, CREATED, ("not_tried", "Required field missing: ip")]
     [write] = world.inventory.writes
     assert write.create_only == "true"
+    # The template as the plan showed it; the rehearsal of a draft names none.
+    shown = template()
+    assert write.template == (TEMPLATE_ID, shown["updated_at"])
+    assert [sent.template for sent in world.inventory.imports if sent.dry_run] == [None]
     # Exactly the accepted rows of the stored plan, and the passwords.
     assert write.items == [
         {
@@ -632,6 +638,51 @@ async def test_a_confirm_sends_the_stored_rows_with_the_typed_passwords_once(wor
         }
         for row, typed in zip(plan["rows"][:2], [TYPED, "own-of-two"], strict=True)
     ]
+
+
+@pytest.mark.parametrize(
+    "now, reason",
+    [
+        (template(updated_at="2026-12-02T10:00:00Z"), CHANGED_SINCE),
+        (template(name="Leaf Switch 2", updated_at="2026-12-02T10:00:00Z"), CHANGED_SINCE),
+        (httpx.Response(404), GONE_SINCE),
+    ],
+    ids=["changed", "renamed", "deleted"],
+)
+async def test_a_template_changed_after_the_confirm_read_it_gets_no_device(world, now, reason):
+    """The read before the import found it as the plan shows it. Each row says why, and planned
+    again the rows name the template as it is then."""
+    plan = await world.plan()
+    world.inventory.before_import = lambda: setattr(world.inventory, "template", now)
+    done = (await world.confirm(plan)).json()
+    refused = ("refused", reason.format(name="Leaf Switch"))
+    assert outcomes(done) == [refused, refused] and not world.inventory.devices
+    assert (done["state"], done["problem"]) == ("done", None)
+    assert (await world.get(plan)).json() == done and len(world.inventory.writes) == 1
+    world.inventory.before_import = None
+    resp = await _again(world, plan)
+    if reason is GONE_SINCE:
+        assert _refusal(resp) == (409, "template_gone")
+        return
+    assert (await world.confirm(resp.json())).json()["outcomes"] == {"created": 2}
+    assert world.inventory.writes[-1].template == (TEMPLATE_ID, now["updated_at"])
+
+
+async def test_the_devices_name_the_template_as_it_was_reviewed_and_not_as_it_is_read_later(world):
+    """The confirm's check reads the template once, as the plan has it. Whatever a later read
+    would answer, the import names the version the person reviewed."""
+    plan = await world.plan()
+    reads = []
+
+    async def change_after_the_first_read():
+        reads.append(None)
+        if len(reads) > 1:
+            world.inventory.template = template(updated_at="2026-12-02T10:00:00Z")
+
+    world.inventory.before_template = change_after_the_first_read
+    assert (await world.confirm(plan)).status_code == 200
+    [write] = world.inventory.writes
+    assert write.template == (TEMPLATE_ID, template()["updated_at"])
 
 
 async def test_a_second_confirm_writes_nothing_and_answers_the_first(world):

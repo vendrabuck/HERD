@@ -39,12 +39,18 @@ from app.services.device_plan_results import (
 )
 from app.services.device_plan_steps import DEVICES, TEMPLATE, read_steps
 from app.services.device_plan_template import PlannedTemplate, import_row
-from app.services.device_plan_template_ends import TEMPLATE_CHANGED_MEANWHILE_TEXT
+from app.services.device_plan_template_ends import (
+    TEMPLATE_CHANGED_MEANWHILE_TEXT,
+    TEMPLATE_NOT_AS_REVIEWED_TEXT,
+    TEMPLATE_UNREAD_TEXT,
+)
 from sqlalchemy import func, select, update
 
 from tests._plan_world import (
     ADMIN,
+    CHANGED_SINCE,
     DRIVER_ID,
+    GONE_SINCE,
     OTHER_ADMIN,
     TEMPLATE_ID,
     TYPED,
@@ -701,29 +707,69 @@ async def test_a_name_taken_after_the_review_is_refused_and_keeps_its_owner(worl
     assert world.inventory.devices["leaf-02"] == before
 
 
-def _replaced(world):
-    row = world.inventory.template_writes[-1][0]
-    world.inventory.templates[NAME] |= {"name": "Renamed", "modified_by": str(OTHER_ADMIN)}
+def _touched(world, **changes):
+    """Somebody else writes the new template, as inventory stores it."""
+    written = {"modified_by": str(OTHER_ADMIN), "updated_at": "2027-01-01T00:00:00Z"}
+    world.inventory.templates[NAME] |= {**written, **changes}
+
+
+def _renamed(world):
+    _touched(world, name="Renamed")
     world.inventory.templates["Renamed"] = world.inventory.templates.pop(NAME)
-    world.inventory.store_template({**row, "vendor": "x"}, OTHER_ADMIN)
+
+
+def _relabeled(world):
+    sections = json.loads(json.dumps(world.inventory.templates[NAME]["sections"]))
+    sections[0]["fields"][0]["label"] = "Another label"
+    _touched(world, sections=sections)
+
+
+def _replaced(world):
+    _renamed(world)
+    world.inventory.store_template(world.inventory.template_writes[-1][0], OTHER_ADMIN)
+
+
+CHANGED = ("refused", CHANGED_SINCE.format(name=NAME))
+GONE = ("refused", GONE_SINCE.format(name=NAME))
+MEANWHILE = {
+    "nothing": (lambda world: None, CREATED),
+    "deleted": (lambda world: world.inventory.templates.clear(), GONE),
+    "renamed": (_renamed, CHANGED),
+    "another of its name": (_replaced, CHANGED),
+    "a label changed": (_relabeled, CHANGED),
+    "its icon changed": (lambda world: _touched(world, icon="x"), CHANGED),
+}
+
+
+@pytest.mark.parametrize("meanwhile, end", MEANWHILE.values(), ids=MEANWHILE)
+async def test_a_template_changed_before_the_devices_are_written_gets_none(world, meanwhile, end):
+    """Between the read-back and the import: each row says why, and the plan that the template
+    was touched. What is left is planned again on the template as it is, if it is there."""
+    plan = await world.plan_of_both()
+    world.inventory.before_import = lambda: meanwhile(world)
+    done = (await world.confirm_all(plan)).json()
+    assert done["state"] == "done" and outcomes(done) == [end, end]
+    assert done["problem"] == (None if end == CREATED else TEMPLATE_CHANGED_MEANWHILE_TEXT)
+    assert len(world.inventory.devices) == (2 if end == CREATED else 0)
+    assert len(world.inventory.writes) == len(world.inventory.template_writes) == 1
+    world.inventory.before_import = None
+    again = await world.again(plan)
+    if end != CHANGED:
+        code = "nothing_left" if end == CREATED else "template_gone"
+        assert _refusal(again) == (409, code)
+    else:
+        stored = world.inventory.templates
+        [its] = [t for t in stored.values() if t["id"] == done["new_template"]["template_id"]]
+        assert again.status_code == 201 and again.json()["template_name"] == its["name"]
+        left = (await world.confirm_all(again.json())).json()
+        assert outcomes(left) == [CREATED, CREATED]
+        assert world.inventory.writes[-1].template == (its["id"], its["updated_at"])
 
 
 @pytest.mark.parametrize("is_lost", [False, True])
-@pytest.mark.parametrize(
-    "meanwhile, is_told",
-    [
-        (lambda world: None, False),
-        (lambda world: world.inventory.templates.clear(), True),
-        (_replaced, True),
-        (lambda world: world.inventory.templates[NAME].update(sections=[]), True),
-        (lambda world: world.inventory.templates[NAME].update(modified_by=str(ADMIN)), True),
-    ],
-    ids=["nothing", "deleted", "another of its name", "its fields changed", "its icon changed"],
-)
-async def test_a_template_changed_while_the_devices_are_written_is_told(
-    world, meanwhile, is_told, is_lost
-):
-    """The devices' import finds it by its name and reads its fields for each row."""
+@pytest.mark.parametrize("meanwhile, end", MEANWHILE.values(), ids=MEANWHILE)
+async def test_a_template_changed_after_its_last_device_is_told(world, meanwhile, end, is_lost):
+    """No row was refused, so nothing else of the plan would say it. The devices are on it."""
     plan = await world.plan_of_both()
 
     def import_it(_sent, honest):
@@ -733,9 +779,32 @@ async def test_a_template_changed_while_the_devices_are_written_is_told(
     world.inventory.on_import = import_it
     done = (await world.confirm_all(plan)).json()
     assert done["state"] == "done" and done["outcomes"] == {"created": 2}
-    assert done["problem"] == (TEMPLATE_CHANGED_MEANWHILE_TEXT if is_told else None)
+    assert done["problem"] == (None if end == CREATED else TEMPLATE_CHANGED_MEANWHILE_TEXT)
     assert (await world.get(plan)).json() == done
     assert len(world.inventory.writes) == len(world.inventory.template_writes) == 1
+
+
+async def test_the_devices_name_the_template_as_it_was_read_back(world):
+    """Its id and its version, from the one answer that was compared with the plan. The
+    rehearsals name none: the template is not stored yet."""
+    plan = await world.plan_of_both()
+    assert (await world.confirm_all(plan)).json()["outcomes"] == {"created": 2}
+    its = world.inventory.templates[NAME]
+    assert [sent.template for sent in world.inventory.imports] == [(its["id"], its["updated_at"])]
+
+
+async def test_a_template_read_back_without_a_version_gets_no_device(world):
+    plan = await world.plan_of_both()
+
+    def without(_request, honest):
+        items = [{k: v for k, v in t.items() if k != "updated_at"} for t in honest.json()["items"]]
+        return httpx.Response(200, json={"items": items})
+
+    world.inventory.on_templates = without
+    done = (await world.confirm_all(plan)).json()
+    assert done["new_template"]["reason"] == TEMPLATE_UNREAD_TEXT
+    assert outcomes(done) == [("not_tried", TEMPLATE_NOT_AS_REVIEWED_TEXT)] * 2
+    assert not world.inventory.writes
 
 
 async def test_a_template_that_cannot_be_read_after_the_devices_says_nothing(world, monkeypatch):
@@ -886,7 +955,8 @@ async def test_each_end_of_the_devices_is_told_beside_a_created_template(
         assert resp.json() == done
     assert (len(world.inventory.template_writes), len(world.inventory.writes)) == (1, 1)
     # Where they were looked for, it was on the template this confirm created.
-    asked = [r.url.params for r in world.inventory.requests if "template_id" in r.url.params]
+    lists = [r.url.params for r in world.inventory.requests if r.url.path == "/devices"]
+    asked = [params for params in lists if "template_id" in params]
     assert all(params["template_id"] == made["template_id"] for params in asked)
     is_read_again = any(word in request.node.callspec.id for word in ("lost", "busy"))
     assert bool(asked) == is_read_again
