@@ -42,7 +42,7 @@ cabling service. There is no cross-schema bulk path.
 | Method and path | Resource | RBAC |
 |---|---|---|
 | `GET /api/inventory/devices/export?format=csv\|json` | devices | admin |
-| `POST /api/inventory/devices/import?format=csv\|json&dry_run=true\|false&create_only=true\|false` | devices | admin |
+| `POST /api/inventory/devices/import?format=csv\|json&dry_run=true\|false&create_only=true\|false&template_id=<id>&template_updated_at=<time>` | devices | admin |
 | `GET /api/inventory/templates/export?format=csv\|json` | templates | admin |
 | `POST /api/inventory/templates/import?format=csv\|json&dry_run=true\|false&create_only=true\|false` | templates | admin |
 | `POST /api/inventory/import/rehearsal` | templates and devices together, never written | admin |
@@ -326,6 +326,28 @@ a create-only template import rejects a template because the name is stored, a d
 file imported after it creates its devices on the stored template, which can have other
 fields than the one in your file. Read the report of the template import first, and leave
 out the devices whose template it rejected.
+
+### Only on the template you read
+
+A script that reads a template, builds device rows for it, and imports them later can say
+which template it read. Send `template_id` and `template_updated_at` in the address, the `id`
+and the `updated_at` exactly as `GET /api/inventory/templates/{id}` answered them, the
+time not rounded (a time with a `+` in its zone has to be encoded; HERD answers a `Z`):
+
+```bash
+curl -sS -X POST "https://<your HERD host>/api/inventory/devices/import?template_id=$TEMPLATE_ID&template_updated_at=$TEMPLATE_UPDATED_AT" \
+  -H "Authorization: Bearer $TOKEN" -F "file=@devices.json"
+```
+
+A row is then written only on that template, and only while nobody has changed it since. Any
+other row is a `reject`: the template was changed or renamed, it was deleted, or the row's
+`template_name` is another template's. The check is part of writing each row, so a change that
+comes while the import runs refuses the rows after it, and the rows before it stay. Read the
+template again, look at what changed, and import the rejected rows with the new values.
+
+The two are optional, belong to the whole file, and come together: one without the other answers
+422 and imports nothing. Without them an import finds the template by its name alone, as it always
+did. The import dialog of the web UI does not send them, and the other imports do not read them.
 
 ### Rehearsing templates and devices together
 
