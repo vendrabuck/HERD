@@ -101,10 +101,16 @@ NO_DEVICE_KNOWN_TEXT = (
     "nothing was sent."
 )
 
-# After the reason of a group that was stopped.
+# After the reason of a group, when a device of it may be left in No Pool.
 FINISH_BY_HAND_TEXT = (
     "A device that was created is in No Pool until it is put in a group, and you can finish this "
     "group on the Device Groups page."
+)
+# The same for a group that was refused. It does not say "this group": the name may be another
+# group's, whose people would see what is put in it.
+GROUP_BY_HAND_TEXT = (
+    "A device that was created is in No Pool until it is put in a group, which you can do on the "
+    "Device Groups page."
 )
 
 # What a member says when it was not tried.
@@ -492,17 +498,18 @@ def _group_now(number: int, group: PlannedGroup, results: Results, steps: Steps)
 
 
 def _told(group: RowResult, results: Results, members: Results) -> RowResult:
-    """The word of a group, with how to finish one that was stopped: a device of it that may exist
-    was not tried as a member, or is not known to be one. A refusal is an answer and no stop."""
-    is_stopped = group.outcome is not RowOutcome.REFUSED and any(
-        results[row].outcome not in _NOT_CREATED
-        and member.outcome in (RowOutcome.NOT_TRIED, RowOutcome.NOT_KNOWN)
+    """The word of a group, with what is left to do by hand where a device of it that may exist is
+    not known to be in it: stopped, or refused by inventory."""
+    is_left = any(
+        results[row].outcome not in _NOT_CREATED and member.outcome is not RowOutcome.CREATED
         for row, member in members.items()
     )
-    if not is_stopped:
+    if not is_left:
         return group
-    told = (group.reason, FINISH_BY_HAND_TEXT)
-    return replace(group, reason=" ".join(text for text in told if text))
+    by_hand = GROUP_BY_HAND_TEXT if group.outcome is RowOutcome.REFUSED else FINISH_BY_HAND_TEXT
+    # Inventory's sentence of a refusal has no full stop.
+    why = group.reason and group.reason.removesuffix(".") + "."
+    return replace(group, reason=f"{why} {by_hand}" if why else by_hand)
 
 
 def _members_now(

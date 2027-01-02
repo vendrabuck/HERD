@@ -201,7 +201,8 @@ async def test_a_group_name_taken_after_the_review_gains_no_device(
     assert done["outcomes"] == {"created": 2}
     assert _ends(done) == [("refused", ["not_tried"]), ("created", ["created"])]
     refused = done["new_groups"][0]
-    assert refused["reason"] == f"Device group '{taken}' already exists"
+    assert refused["reason"].startswith(f"Device group '{taken}' already exists. ")
+    assert "No Pool" in refused["reason"] and "Device Groups page" in refused["reason"]
     assert refused["group_id"] is None
     assert (await _groups(admin_client))[taken] == before
     assert await _members(admin_client, before["id"]) == []

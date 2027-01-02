@@ -178,7 +178,7 @@ export interface PlannedGroup {
   members: PlannedGroupMember[];
   // Null until the confirm ended.
   result: DevicePlanOutcome | null;
-  // Beside "created": why no device was put in it. One that was stopped also says how to finish it.
+  // Beside "created": why no device was put in it. Where a device may be left out, it ends with what to do by hand.
   reason: string | null;
   // The stored group, once HERD knows it.
   group_id: string | null;

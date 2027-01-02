@@ -40,7 +40,7 @@ class NewGroup(BaseModel):
     result: RowOutcome | None = Field(description="Null until the confirm ended.")
     reason: str | None = Field(
         description="Why it is not created or not known; beside `created`, why no device was put "
-        "in it. One that was stopped also says how to finish it."
+        "in it. Where a device may be left out, it ends with what to do by hand."
     )
     group_id: uuid.UUID | None = Field(description="The stored group, once HERD knows it.")
 

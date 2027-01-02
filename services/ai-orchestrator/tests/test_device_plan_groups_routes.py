@@ -54,7 +54,7 @@ from tests._tables import form, mapped
 CREATED = ("created", None)
 LOST_GROUP = ("not_known", groups.LOST_GROUP_TEXT)
 LOST_MEMBER = ("not_known", groups.LOST_MEMBER_TEXT)
-TAKEN = ("refused", "Device group 'Leaves' already exists")
+TAKEN = ("refused", "Device group 'Leaves' already exists.")
 STOPPED_GROUP = ("not_tried", groups.GROUP_NOT_REACHED_TEXT)
 PAST_EVERY_STEP = 3600
 
@@ -108,18 +108,20 @@ def _named(name: str, devices="all", **parts) -> dict:
 
 
 def _ends(plan: dict) -> list:
-    """Each group's word, and the word of each of its members. How to finish a group is taken off
-    its reason, after judging that exactly a group that was stopped says it."""
+    """Each group's word, and the word of each of its members. What is left to do by hand is taken
+    off its reason, after judging that exactly a group with a device left out says it, and one that
+    was refused in its own words."""
     rows, ends = dict(enumerate(outcomes(plan), start=1)), []
     for group in plan["new_groups"]:
         members, reason = [(m["result"], m["reason"]) for m in group["members"]], group["reason"]
         may_be_left = any(
-            rows[member["row"]][0] in ("created", "not_known")
-            and member["result"] in ("not_tried", "not_known")
+            rows[member["row"]][0] in ("created", "not_known") and member["result"] != "created"
             for member in group["members"]
         )
-        told, by_hand, rest = (reason or "").partition(groups.FINISH_BY_HAND_TEXT)
-        assert bool(by_hand) is (may_be_left and group["result"] != "refused") and not rest
+        is_refused = group["result"] == "refused"
+        text = groups.GROUP_BY_HAND_TEXT if is_refused else groups.FINISH_BY_HAND_TEXT
+        told, by_hand, rest = (reason or "").partition(text)
+        assert bool(by_hand) is may_be_left and not rest
         ends.append(((group["result"], told.strip() or None if by_hand else reason), members))
     return ends
 
@@ -795,13 +797,13 @@ class TestTheEnds:
             (
                 False,
                 httpx.Response(403, json={"detail": "Admins only"}),
-                ("refused", "Admins only"),
+                ("refused", "Admins only."),
                 groups.NO_GROUP_TEXT,
             ),
             (
                 False,
                 httpx.Response(422, json={"detail": [{"loc": ["body", "name"], "msg": "no"}]}),
-                ("refused", "name: no"),
+                ("refused", "name: no."),
                 groups.NO_GROUP_TEXT,
             ),
             (
@@ -872,18 +874,20 @@ class TestTheEnds:
             (None, None, None),
             ("on_group", "lost", f"{groups.LOST_GROUP_TEXT} {groups.FINISH_BY_HAND_TEXT}"),
             ("on_group", "not sent", f"{NOT_SENT_TEXT} {groups.FINISH_BY_HAND_TEXT}"),
-            ("on_group", "refused", "no"),
+            ("on_group", "refused", f"no. {groups.GROUP_BY_HAND_TEXT}"),
             ("on_members", "lost", groups.FINISH_BY_HAND_TEXT),
             ("on_members", "not sent", groups.FINISH_BY_HAND_TEXT),
-            ("on_members", "refused", None),
+            ("on_members", "refused", groups.FINISH_BY_HAND_TEXT),
             ("on_list", "lost", f"{groups.DEVICES_NOT_READ_TEXT} {groups.FINISH_BY_HAND_TEXT}"),
             ("on_import", "refused", groups.NO_DEVICE_CREATED_TEXT),
             ("on_import", "not sent", groups.NO_DEVICE_CREATED_TEXT),
         ],
     )
-    async def test_a_group_that_was_stopped_says_how_to_finish_it(self, world, hook, end, reason):
-        """And no other group says it: one that is whole, one that inventory refused, or one
-        without a device."""
+    async def test_a_group_with_a_device_left_out_says_what_to_do_by_hand(
+        self, world, hook, end, reason
+    ):
+        """Stopped or refused. No other group says it: one that is whole, or one without a
+        device."""
         made = await world.grouped(await _plan(world))
 
         def answered(*_):
