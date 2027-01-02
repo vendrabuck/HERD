@@ -27,6 +27,16 @@ export function canRelease(status: ReservationStatus): boolean {
 }
 
 /**
+ * Whether the reservation holds its devices, the two statuses a dynamic instance
+ * lives in. It mirrors `list_devices_held_by_user` (services/reservations/app/
+ * routers/reservations.py), the read through which inventory shows the holder an
+ * instance (INV-VIS-9): once the reservation ends, the instance is destroyed.
+ */
+export function holdsItsInstances(status: ReservationStatus): boolean {
+  return status === "PENDING_PROVISION" || status === "ACTIVE";
+}
+
+/**
  * Whether the admin "Classify now" action can get a 200 or a 503 from
  * `POST /reservations/admin/purpose-review/{id}/classify` (issue #822). It
  * mirrors `trigger_purpose_classify` in services/reservations/app/routers/

@@ -2058,38 +2058,27 @@ async def test_a_cr_only_csv_with_edges_imports_its_wiring(admin_client):
 
 
 @pytest.mark.asyncio
-async def test_a_bare_cr_in_an_unquoted_cell_ends_the_line(user_client):
-    resp = await _import_csv(user_client, f"{_CSV_HEADER}\r\nlab-a\rlab-b,,,,,\r\n")
-    assert resp.status_code == 200, resp.text
-    assert [(r["action"], r["identity"]) for r in resp.json()["rows"]] == [
-        ("create", "lab-a"),
-        ("create", "lab-b"),
-    ]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("text", "rows"),
     [
         (f"{_CSV_HEADER}\nla\x00b,,,,,\n", 1),
-        (f'{_CSV_HEADER}\n"lab,,,,,\n', 1),
         (f'{_CSV_HEADER}\nla"b,,,,,\n', 1),
-        (f'{_CSV_HEADER}\n"la"b,,,,,\n', 1),
-        (f"{_CSV_HEADER}\nlab,,,,,,extra\n", 1),
+        (f"{_CSV_HEADER}\nlab,,,,,,,\n", 1),
+        (f"{_CSV_HEADER}\nlab\n", 1),
         ("", 0),
         (f"{_CSV_HEADER}\n", 0),
     ],
     ids=[
         "nul",
-        "unterminated_quote",
         "quote_inside_unquoted_cell",
-        "text_after_a_closing_quote",
-        "extra_cells",
+        "empty_extra_cells",
+        "a_short_row",
         "empty_file",
         "header_only",
     ],
 )
 async def test_csv_the_module_reads_leniently_is_judged_not_a_500(user_client, text, rows):
+    """Odd, and read as it is written. What is refused: `test_bulk_malformed_csv.py`."""
     resp = await _import_csv(user_client, text)
     assert resp.status_code == 200, resp.text
     report = resp.json()
