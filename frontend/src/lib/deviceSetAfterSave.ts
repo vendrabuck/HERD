@@ -33,6 +33,10 @@ export const RESERVATION_UNREAD_COMMIT_TEXT =
  * was sent (TOPO-UIFORK-17). */
 export const COMMITTED_CANVAS_UNREAD_TEXT =
   "Could not read the saved version your draft was edited from, so nothing was committed. Commit again to retry.";
+/** A Commit that cannot tell whether a device taken off the canvas is a dynamic instance,
+ * which no Commit takes off, since inventory did not answer: nothing is sent. */
+export const DEVICES_UNREAD_COMMIT_TEXT =
+  "Could not read the devices you took off the canvas, so nothing was committed. Commit again to retry.";
 
 /** The last line of an add refused for a line of the last committed canvas (RES-PATCH-8). */
 export const COMMIT_WITHOUT_NEW_DEVICES_TEXT =

@@ -24,6 +24,7 @@ import {
   canEditForkAs,
   canReleaseAs,
   canViewAsBuiltAs,
+  forkEditorPath,
   reservationReadAs,
 } from "@/lib/reservationStatus";
 import {
@@ -256,7 +257,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
   // (archived) fork.
   const openForkView = () => {
     onClose();
-    navigate(`/topology/${reservation.topology_id}?reservationId=${reservation.id}`);
+    navigate(forkEditorPath(reservation));
   };
 
   // The assistant answers only the reservation's owner: its first turn reads

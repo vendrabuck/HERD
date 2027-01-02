@@ -15,6 +15,7 @@ import {
   type EdgeChange,
   type Node,
   type NodeChangeset,
+  type OnBeforeDelete,
   type OnConnect,
   type XYPosition,
 } from "@xyflow/react";
@@ -64,6 +65,7 @@ import {
   saveUnconfirmedToastId,
 } from "@/lib/topologySaveConflict";
 import { versionOnScreenText } from "@/lib/versionOnScreen";
+import { clearCanvasText, instancesStayText, withoutStaying } from "@/lib/instances";
 import { useForkVersionPreview } from "@/hooks/useForkVersionPreview";
 import { useDeviceNames } from "@/hooks/useDeviceNames";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
@@ -74,6 +76,7 @@ import { useAIStatus } from "@/api/ai";
 import { hydrateAndLoadCanvas } from "@/lib/canvasHydration";
 import {
   isDynamicPlaceholder,
+  isInstanceNode,
   isNetworkElement,
   isDeviceNode,
   canvasDeviceIds,
@@ -579,6 +582,7 @@ function TopologyEditorInner() {
     loadCanvas: loadCanvasAndClearRouteProblems,
     heldDeviceIds: liveReservation?.device_ids,
     readHeldDeviceIds,
+    drawsInstances: (liveReservation?.dynamic_requests?.length ?? 0) > 0,
     isCommitting,
     flushAutosave,
     onDraftReplaced: handleDraftReplaced,
@@ -755,6 +759,30 @@ function TopologyEditorInner() {
       removeEdgesIncidentToNodes(deleted.map((n) => n.id));
     },
     [removeEdgesIncidentToNodes, isReadOnly],
+  );
+
+  // A Commit takes no dynamic instance off the reservation, so its node is not to be taken
+  // off the canvas either (TOPO-INST-4). One the reservation is known not to hold any more
+  // may go.
+  const staysOnCanvas = useCallback(
+    (node: Node<CanvasNodeData>) =>
+      isLiveEdit &&
+      isInstanceNode(node) &&
+      (liveReservation?.device_ids.includes((node.data as DeviceNodeData).device.id) ?? true),
+    [isLiveEdit, liveReservation],
+  );
+  const handleBeforeDelete = useCallback<OnBeforeDelete<Node<CanvasNodeData>, RenderEdge>>(
+    async (selection) => {
+      const { nodes: going, edges: cut, staying } = withoutStaying(selection, staysOnCanvas);
+      if (staying.length > 0) {
+        toast.error(instancesStayText(staying), {
+          id: "dynamic-instance-stays",
+          className: BREAK_ANYWHERE_CLASS,
+        });
+      }
+      return { nodes: going, edges: cut };
+    },
+    [staysOnCanvas],
   );
 
   // Reconcile pathfind results back onto each edge so LayerEdge renders the
@@ -2754,6 +2782,7 @@ function TopologyEditorInner() {
             onNodesChange={handleNodesChange}
             onEdgesChange={handleEdgesChange}
             onNodesDelete={handleNodesDelete}
+            onBeforeDelete={handleBeforeDelete}
             onConnect={handleConnect}
             isValidConnection={isValidConnection}
             nodeTypes={CANVAS_NODE_TYPES}
@@ -2838,11 +2867,11 @@ function TopologyEditorInner() {
         <ConfirmDialog
           open={showClearConfirm}
           title="Clear canvas?"
-          description="This will remove all devices and connections from the canvas."
+          description={clearCanvasText(nodes.filter(staysOnCanvas).length)}
           confirmLabel="Clear"
           destructive
           onConfirm={() => {
-            clearTopology();
+            loadCanvas({ nodes: nodes.filter(staysOnCanvas), edges: [], selectedEdgeLayer: "L2" });
             setShowClearConfirm(false);
           }}
           onCancel={() => setShowClearConfirm(false)}
