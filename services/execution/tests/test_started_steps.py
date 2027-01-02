@@ -17,8 +17,19 @@ from app.services.l1_assignment_service import (
     TEARDOWN_PENDING_DISCONNECT,
     freeze_reservation_wiring,
 )
-from app.services.l2_membership_service import LANDED_JOIN_PENDING_REMOVAL
-from app.services.wiring_claim import ParkHolds, WiringRowClaims, claim_is_live, in_utc
+from app.services.l2_membership_service import (
+    JOIN_LOST_ALLOCATION_RELEASED,
+    LANDED_JOIN_PENDING_REMOVAL,
+)
+from app.services.vlan_service import NumberHold
+from app.services.wiring_claim import (
+    ParkHolds,
+    WiringRowClaims,
+    claim_budget,
+    claim_is_live,
+    claim_until,
+    in_utc,
+)
 from app.services.wiring_due import (
     CONNECT_STARTED,
     DISCONNECT_STARTED,
@@ -27,6 +38,7 @@ from app.services.wiring_due import (
     ROUTE_REPLACEMENT_STARTED,
 )
 from app.services.wiring_step import (
+    DELETE_WITHOUT_A_HOLD,
     StartedStep,
     commit_start,
     owe_a_started_step,
@@ -467,8 +479,9 @@ async def test_a_vlan_is_created_only_where_its_allocation_says(status, scope, s
     async with Sessions() as s:
         step = await start_vlan_create(s, va, str(SWITCH))
         assert not s.in_transaction()
-    assert (step is not None) is started
-    if step:
+    if not started:
+        assert step == JOIN_LOST_ALLOCATION_RELEASED
+    else:
         assert step.admits("create_vlan", SWITCH, {"vlan_id": 5})
         assert not step.admits("delete_vlan", SWITCH, {"vlan_id": 5})
 
@@ -484,13 +497,15 @@ async def test_a_vlan_is_deleted_only_where_its_released_allocation_lists_it(
         fabric_id=uuid.uuid4(),
         status=status,
         created_switch_ids=listed,
+        number_held_until=claim_until(claim_budget()),
     )
     async with Sessions() as s:
-        step = await start_vlan_delete(s, va, str(SWITCH))
+        step = await start_vlan_delete(s, va, str(SWITCH), NumberHold(None))
         assert not s.in_transaction()
-    assert (step is not None) is started
     now = (await _get(VlanAssignment, va)).created_switch_ids
     assert now == (sorted({*(listed or []), str(SWITCH)}) if started else listed)
-    if step:
+    if not started:
+        assert step == DELETE_WITHOUT_A_HOLD
+    else:
         assert step.admits("delete_vlan", SWITCH, {"vlan_id": 5})
         assert not step.admits("create_vlan", SWITCH, {"vlan_id": 5})

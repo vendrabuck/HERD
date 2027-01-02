@@ -31,7 +31,7 @@ defined on. It is skipped too when a membership row of such a switch on another 
 of the number is ACTIVE or owes its port's removal, whatever that allocation's status and
 the switches it lists.
 
-An allocation is written twice in its life, both here: the INSERT of an ACTIVE row in
+The status of an allocation is written twice in its life, both here: the INSERT of an ACTIVE row in
 find_or_assign_allocation, and the ACTIVE to RELEASED compare-and-swap in
 release_allocation_if_orphaned (issue #1357). Nothing else sets its status. The
 reservation-wide check (issue #1497, ADR 0018 D11) selects its candidates with
@@ -45,16 +45,19 @@ status and the switches that allocation lists (_numbers_kept_by_rows).
 
 The other side of that release (issue #1413) is here too: hold_active_allocation is
 the share lock a join's start and its record take before they write the row, and
-record_allocation_defined and trim_allocation_definitions are the only writes of
-defined_switch_ids and created_switch_ids after the INSERT (which stores both empty),
-each under the allocation's row lock. created_switch_ids (issue #1769) is the record
-that HERD created the VLAN on a switch; the release deletes the VLAN only there.
+record_allocation_defined, the start of a delete (hold_released_number, keep_number_held), and
+settle_deletes are the only writes of defined_switch_ids and created_switch_ids after the
+INSERT (which stores both empty), each under the allocation's row lock. created_switch_ids
+(issue #1769) is the record that HERD created the VLAN on a switch; the release deletes the
+VLAN only there. From the release until those deletes are settled the number still counts as in
+use (number_held_until, NumberHold).
 """
 
 import logging
 import uuid
 from collections.abc import Awaitable, Callable
-from datetime import datetime, timezone
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
 
 import httpx
 from herd_common import advisory_lock
@@ -64,7 +67,7 @@ from herd_common.upstream_body import (
     is_uuid_text,
     read_json_body,
 )
-from sqlalchemy import not_, or_, select, update
+from sqlalchemy import and_, not_, or_, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
@@ -73,6 +76,13 @@ from app.config import settings
 from app.models.l2_port_assignment import L2PortAssignment
 from app.models.vlan_assignment import VlanAssignment
 from app.services.wiring.upstream import PermanentEventError, TransientUpstreamError
+from app.services.wiring_claim import (
+    claim_budget,
+    claim_is_live,
+    claim_until,
+    in_utc,
+    same_instant,
+)
 from app.services.wiring_due import reservation_frozen
 
 logger = logging.getLogger(__name__)
@@ -215,6 +225,19 @@ def _keeps_its_number_in_use():
     from app.services.l2_membership_service import _owes_removal
 
     return or_(_owes_removal(), L2PortAssignment.status == "ACTIVE")
+
+
+def number_held(model=VlanAssignment):
+    """SQL: a RELEASED allocation whose number still counts as in use, because its VLAN is being
+    deleted from a switch (WIRE-VLAN-14)."""
+    now = datetime.now(timezone.utc)
+    return and_(model.status == "RELEASED", model.number_held_until > now)
+
+
+def delete_targets(row: VlanAssignment) -> list[str]:
+    """The switches a release deletes the VLAN from: where it is defined and HERD created it."""
+    created = {str(s) for s in (row.created_switch_ids or [])}
+    return [str(s) for s in (row.defined_switch_ids or []) if str(s) in created]
 
 
 async def find_superseding_allocation(
@@ -365,8 +388,10 @@ async def release_allocation_if_orphaned(db: AsyncSession, allocation_id: uuid.U
     unreleased membership (named_by_an_unreleased_membership), setting status RELEASED and
     released_at. The row count decides: True when this call released the row (and
     committed), False when it is already RELEASED, is absent, or is named (the session is
-    rolled back and nothing was written). A caller that gets False drives nothing for the
-    allocation: another release pass owns its delete_vlan, or a membership row keeps it.
+    rolled back and nothing was written). With a VLAN to delete (delete_targets), the same write
+    holds the number for the pass that deletes it (number_held_until, NumberHold). A caller
+    that gets False drives nothing for the allocation: another release pass owns its delete_vlan,
+    or a membership row keeps it.
 
     A membership row changes between ACTIVE and FAILED, and between the two directions of
     FAILED, in one write, so every snapshot sees a row that names the allocation in a state
@@ -390,9 +415,13 @@ async def release_allocation_if_orphaned(db: AsyncSession, allocation_id: uuid.U
     left pending is discarded and every object loaded in the session is expired. Call
     it on a session with nothing pending, and re-read any row needed afterwards.
     """
-    await db.execute(
-        select(VlanAssignment.id).where(VlanAssignment.id == allocation_id).with_for_update()
+    row = await db.scalar(
+        select(VlanAssignment)
+        .where(VlanAssignment.id == allocation_id)
+        .with_for_update()
+        .execution_options(populate_existing=True)
     )
+    held = claim_until(claim_budget()) if row is not None and delete_targets(row) else None
     result = await db.execute(
         update(VlanAssignment)
         .where(
@@ -400,7 +429,7 @@ async def release_allocation_if_orphaned(db: AsyncSession, allocation_id: uuid.U
             VlanAssignment.status == "ACTIVE",
             not_(named_by_an_unreleased_membership()),
         )
-        .values(status="RELEASED", released_at=datetime.now(timezone.utc))
+        .values(status="RELEASED", released_at=datetime.now(timezone.utc), number_held_until=held)
         .execution_options(synchronize_session=False)
     )
     if (result.rowcount or 0) != 1:
@@ -468,7 +497,7 @@ async def record_allocation_defined(
     Forward-only: this writer only adds. A record with `created` false never removes a
     switch from created_switch_ids, so of two defines of one switch, one that created
     the VLAN and one that then found it present, the switch stays created whichever
-    records first. Only trim_allocation_definitions removes, after a release's delete.
+    records first. Only settle_deletes removes, after a delete.
     """
     row = (
         await db.execute(
@@ -494,57 +523,117 @@ async def record_allocation_defined(
     return True
 
 
-async def list_definition_to_delete(
+@dataclass
+class NumberHold:
+    """What one pass knows of its hold on the number of the RELEASED allocation whose VLAN it
+    deletes (WIRE-VLAN-14). While the allocation's `number_held_until` is ahead, the number
+    counts as in use wherever the allocation reaches, for its own reservation too
+    (`_reachable_active`), and no create_vlan of it starts on the switch
+    (`wiring_step.start_vlan_create`).
+
+    `until` is the stamp this pass wrote last. `shared`: the pass met the live hold of another
+    one on the allocation. Neither of the two ends the hold then, since the other may still be
+    deleting, and it ends with its time."""
+
+    until: datetime | None
+    shared: bool = False
+
+    def stamp(self, row: VlanAssignment) -> None:
+        """Hold the number of `row`, read under its lock, for one delete from now."""
+        theirs, until = row.number_held_until, claim_until(claim_budget())
+        if claim_is_live(theirs) and not same_instant(theirs, self.until):
+            self.shared = True
+            # Later than the other pass's own, which then finds that it is not alone either.
+            until = max(until, in_utc(theirs) + timedelta(microseconds=1))
+        row.number_held_until = self.until = until
+
+    def end(self, row: VlanAssignment) -> None:
+        """This pass deletes nothing more: the number is free, unless the hold is shared."""
+        if not self.shared and same_instant(row.number_held_until, self.until):
+            row.number_held_until = None
+
+
+async def _released_for_write(db: AsyncSession, allocation_id: uuid.UUID) -> VlanAssignment | None:
+    """The RELEASED allocation as it stands, its row locked to the transaction's end."""
+    return await db.scalar(
+        select(VlanAssignment)
+        .where(VlanAssignment.id == allocation_id, VlanAssignment.status == "RELEASED")
+        .with_for_update()
+        .execution_options(populate_existing=True)
+    )
+
+
+def _list_for_delete(row: VlanAssignment, switch_id: str) -> None:
+    for name in ("defined_switch_ids", "created_switch_ids"):
+        listed = {str(s) for s in (getattr(row, name) or [])}
+        if switch_id not in listed:
+            setattr(row, name, sorted({*listed, switch_id}))
+
+
+async def hold_released_number(
     db: AsyncSession, allocation_id: uuid.UUID, switch_id: str
-) -> bool:
-    """Before a delete_vlan is driven on a switch: True when the RELEASED allocation lists it
-    among those where HERD created the VLAN. A create that could not be recorded because the
-    allocation was released meanwhile is listed here (`nats_consumer._undo_unrecorded_definition`),
-    so a pass cut off before its delete leaves the VLAN named. False, with nothing written, for
-    an allocation that is ACTIVE or gone. Under the row's lock; commits."""
-    row = (
-        await db.execute(
-            select(VlanAssignment)
-            .where(VlanAssignment.id == allocation_id, VlanAssignment.status == "RELEASED")
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
-    if row is not None:
-        for name in ("defined_switch_ids", "created_switch_ids"):
-            listed = {str(s) for s in (getattr(row, name) or [])}
-            if switch_id not in listed:
-                setattr(row, name, sorted({*listed, switch_id}))
+) -> NumberHold | None:
+    """Hold the number of an allocation that is RELEASED already, before a create_vlan that
+    could not be recorded on it is undone (`nats_consumer._undo_unrecorded_definition`), and
+    list the switch among those where HERD created the VLAN, so a pass cut off before its delete
+    leaves the VLAN named. None, with nothing written, for an allocation that is ACTIVE or gone.
+
+    The number may be free by now, so the hold is taken under the allocation lock: an
+    assignment that read the number as free is committed before it, and whoever asks afterwards
+    whether the number is in use finds that allocation; a later assignment counts the number as
+    in use. Commits."""
+    await advisory_lock.xact_lock(db, _ALLOCATION_LOCK_KEY)
+    row = await _released_for_write(db, allocation_id)
+    if row is None:
+        await db.rollback()
+        return None
+    _list_for_delete(row, switch_id)
+    hold = NumberHold(row.number_held_until if claim_is_live(row.number_held_until) else None)
+    hold.shared = hold.until is not None
+    hold.stamp(row)
     await db.commit()
-    return row is not None
+    return hold
 
 
-async def trim_allocation_definitions(
-    db: AsyncSession, allocation_id: uuid.UUID, deleted: list[str]
+async def keep_number_held(
+    db: AsyncSession, allocation_id: uuid.UUID, switch_id: str, hold: NumberHold
+) -> bool:
+    """Right before a delete_vlan is driven on a switch: whether it may be. The allocation is
+    RELEASED and lists the switch among those where HERD created the VLAN, and its number was
+    held without a break until this renewal was committed, so it was not assigned since the pass
+    asked whether it is in use. False for an allocation that is ACTIVE or gone, and after a pass
+    that took longer than its hold: nothing may be driven then. Under the row's lock; commits."""
+    row = await _released_for_write(db, allocation_id)
+    before = row.number_held_until if row is not None else None
+    if not claim_is_live(before):
+        await db.rollback()
+        return False
+    _list_for_delete(row, switch_id)
+    hold.stamp(row)
+    await db.commit()
+    return claim_is_live(before)
+
+
+async def settle_deletes(
+    db: AsyncSession, allocation_id: uuid.UUID, deleted: list[str], hold: NumberHold
 ) -> None:
-    """Remove the switches whose delete_vlan succeeded from defined_switch_ids and
-    created_switch_ids (issues #1413, #1769).
+    """The end of a pass's deletes of one RELEASED allocation: the switches whose delete_vlan
+    succeeded leave defined_switch_ids and created_switch_ids (issues #1413, #1769), and the
+    pass's hold on the number ends (WIRE-VLAN-14), whatever became of the other switches.
 
     Read FOR UPDATE and rewritten in one critical section, removing only the switches
     named in `deleted` from the lists as they stand now, so a switch listed after the
-    release winner's re-read is kept rather than overwritten away. Only the release
-    winner calls it, on a row that is RELEASED and stays RELEASED, so it takes no status
-    condition. An absent row is a no-op. Commits.
+    release winner's re-read is kept rather than overwritten away. An absent row is a no-op.
+    Commits.
     """
-    row = (
-        await db.execute(
-            select(VlanAssignment)
-            .where(VlanAssignment.id == allocation_id)
-            .with_for_update()
-            .execution_options(populate_existing=True)
-        )
-    ).scalar_one_or_none()
+    row = await _released_for_write(db, allocation_id)
     if row is None:
         await db.rollback()
         return
     gone = set(deleted)
     row.defined_switch_ids = [s for s in (row.defined_switch_ids or []) if str(s) not in gone]
     row.created_switch_ids = [s for s in (row.created_switch_ids or []) if str(s) not in gone]
+    hold.end(row)
     await db.commit()
 
 
@@ -572,7 +661,7 @@ async def _reachable_active(
         (
             await db.execute(
                 select(VlanAssignment)
-                .where(VlanAssignment.status == "ACTIVE")
+                .where(or_(VlanAssignment.status == "ACTIVE", number_held()))
                 .order_by(VlanAssignment.created_at, VlanAssignment.id)
                 # The pre-pass already loaded these rows into the session; refresh
                 # them so the locked re-read sees a concurrent scope change too.
@@ -583,15 +672,15 @@ async def _reachable_active(
         .all()
     )
     for row in rows:
-        if row.reservation_id == reservation_uuid and await allocation_reaches(
-            row, fabric_id, resolver
+        if (
+            row.status == "ACTIVE"
+            and row.reservation_id == reservation_uuid
+            and await allocation_reaches(row, fabric_id, resolver)
         ):
             return row, set()
     used: set[int] = set()
     for row in rows:
-        if row.reservation_id == reservation_uuid or row.vlan_id in used:
-            continue
-        if await allocation_reaches(row, fabric_id, resolver):
+        if row.vlan_id not in used and await allocation_reaches(row, fabric_id, resolver):
             used.add(row.vlan_id)
     for number, switch_id, released in await _numbers_kept_by_rows(db, reservation_uuid):
         if number in used:
