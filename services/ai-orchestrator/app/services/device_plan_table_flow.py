@@ -12,7 +12,7 @@ from __future__ import annotations
 
 import uuid
 from collections.abc import Collection, Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Any
 
 from herd_common.bulk_work import run_bulk_work
@@ -22,11 +22,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.models.device_plan import DevicePlan
 from app.services import usage_repo
 from app.services.ai_client import AIClient
-from app.services.device_plan import (
-    PlanField,
-    PlanRefused,
-    usable_template_fields,
-)
+from app.services.device_plan import PlanField, PlanRefused
 from app.services.device_plan_cells import source_table, table_rows
 from app.services.device_plan_columns import (
     ColumnMapping,
@@ -46,8 +42,9 @@ from app.services.device_plan_flow import (
     Basis,
     Person,
     answer_of_the_model,
+    planned_basis,
     rehearse_and_store,
-    template_to_draft_on,
+    stored_basis,
 )
 from app.services.device_plan_table import SeparatorName, Table, read_table
 
@@ -65,18 +62,40 @@ class GivenTable:
     separator: SeparatorName | None = None
 
 
+@dataclass(frozen=True)
+class DraftedOn:
+    """The template the table is read for: a stored one, or the one an open plan creates. One of
+    the two is given."""
+
+    template_id: uuid.UUID | None
+    plan_id: uuid.UUID | None
+
+    async def planned(
+        self, db: AsyncSession, person: Person, topology_type: str | None = None
+    ) -> Basis | None:
+        """The basis where a plan creates the template, which is known before anything of the
+        table is read; None for a stored one."""
+        if self.plan_id is None:
+            return None
+        return await planned_basis(db, person, self.plan_id, topology_type)
+
+    async def stored(self, person: Person, topology_type: str | None = None) -> Basis:
+        return await stored_basis(person, self.template_id, topology_type)
+
+
 async def _read(given: GivenTable, header_line: int | None) -> Table:
     return await run_bulk_work(read_table, given.raw, given.separator, header_line)
 
 
 async def read_columns(
-    person: Person, template_id: uuid.UUID, given: GivenTable, header_line: int | None
+    db: AsyncSession, person: Person, on: DraftedOn, given: GivenTable, header_line: int | None
 ) -> tuple[Table, list[ShownColumn], list[int]]:
     """The table, its columns, and the lines that may hold the real headers. Only here may the
     header line be absent, and HERD's guess of it be read."""
+    planned = await on.planned(db, person)
+    await end_read_transaction(db)
     table = await _read(given, header_line)
-    template = await template_to_draft_on(person, template_id)
-    fields = usable_template_fields(template)
+    fields = (planned or await on.stored(person)).fields
     columns = await run_bulk_work(shown_columns, table, fields)
     return table, columns, await run_bulk_work(lines_like_headers, table, fields)
 
@@ -86,7 +105,7 @@ async def draft_from_table(
     ai: AIClient | None,
     person: Person,
     *,
-    template_id: uuid.UUID,
+    on: DraftedOn,
     topology_type: str,
     given: GivenTable,
     header_line: int,
@@ -100,6 +119,7 @@ async def draft_from_table(
     `header_line` is the person's word, 0 for a table without headers, and there is no plan
     without it: so a header, sent to the model or kept in the plan, is a cell of the line they
     named and never of one HERD took for it."""
+    planned = await on.planned(db, person, topology_type)
     if asked is None:
         await usage_repo.enforce_quota(db, person.id)
     await end_read_transaction(db)
@@ -110,13 +130,13 @@ async def draft_from_table(
             "no_row_to_check",
             "Every row has more cells than the header, so no plan was made. Correct the table.",
         )
-    template = await template_to_draft_on(person, template_id)
-    fields = usable_template_fields(template)
+    basis = planned or await on.stored(person, topology_type)
+    fields = basis.fields
     filled = filled_values(fill, fields)
     columns = await run_bulk_work(shown_columns, table, fields, marked)
     if asked is None:
         mapping, explanation = await _ask_for_the_mapping(
-            db, ai, person, template["name"], fields, filled, columns
+            db, ai, person, basis.template["name"], fields, filled, columns
         )
         mapped_by = "assistant"
     else:
@@ -125,7 +145,7 @@ async def draft_from_table(
     await end_read_transaction(db)
     rows = await run_bulk_work(table_rows, table, mapping, fields, filled)
     kept = source_table(table, columns, mapping, filled, mapped_by)
-    basis = Basis(template_id, template, fields, topology_type, source_table=kept)
+    basis = replace(basis, source_table=kept)
     return await rehearse_and_store(db, person, basis, rows, explanation, [])
 
 

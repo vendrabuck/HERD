@@ -1,5 +1,5 @@
 """A plan an administrator reviews and confirms (ADR 0020, issues #2592, #2608, #2622): devices
-from a text or a table, or a new template.
+from a text or a table, a new template, or a new template and devices on it.
 
 One row per plan. What the review shows (`fields`, `rows`, `explanation`, `masked_lines`,
 `source_table`, the template, the topology type) is written once, with the plan's
@@ -54,7 +54,8 @@ class DevicePlan(Base):
     person_name: Mapped[str] = mapped_column(Text, nullable=False)
     # No foreign key: the plan it came from is deleted after its day when nobody confirmed it.
     from_plan_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
-    # The stored template the plan is on, null in a plan that creates its own.
+    # The stored template the plan is on, null in a plan that creates its own, also once that
+    # one is stored: its id is in the record of the steps.
     template_id: Mapped[uuid.UUID | None] = mapped_column(Uuid(as_uuid=True), nullable=True)
     # Of the stored template, or of the planned one.
     template_name: Mapped[str] = mapped_column(Text, nullable=False)

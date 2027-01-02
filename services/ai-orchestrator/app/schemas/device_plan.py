@@ -36,6 +36,13 @@ class DraftPlanRequest(BaseModel):
     text: str = Field(min_length=1, max_length=TEXT_MAX_LENGTH)
 
 
+class DraftDevicesRequest(BaseModel):
+    """Devices on the template the plan of the path creates."""
+
+    topology_type: TopologyType
+    text: str = Field(min_length=1, max_length=TEXT_MAX_LENGTH)
+
+
 class RefinePlanRequest(BaseModel):
     remark: str = Field(min_length=1, max_length=REMARK_MAX_LENGTH)
 
@@ -254,8 +261,8 @@ class PlanSummary(BaseModel):
     confirmed_at: datetime | None
     finished_at: datetime | None
     from_plan_id: uuid.UUID | None = Field(
-        description="The plan this one was refined or made again from; if open, it can still be "
-        "confirmed. Null for a draft."
+        description="The plan this one was refined or made again from, or whose new template its "
+        "devices were drafted on; if open, it can still be confirmed. Null for any other draft."
     )
 
 

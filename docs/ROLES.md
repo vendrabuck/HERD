@@ -1700,6 +1700,7 @@ POST /api/ai/admin/plans/template/proposal             # admin or superadmin
 POST /api/ai/admin/plans/template                      # admin or superadmin
 GET  /api/ai/admin/plans                               # admin or superadmin, own and confirmed plans
 GET  /api/ai/admin/plans/{plan_id}                     # admin or superadmin, own or confirmed plan
+POST /api/ai/admin/plans/{plan_id}/devices             # the admin who made the plan
 POST /api/ai/admin/plans/{plan_id}/refine              # the admin who made the plan
 POST /api/ai/admin/plans/{plan_id}/confirm             # the admin who made the plan
 POST /api/ai/admin/plans/{plan_id}/again               # the admin who made the plan
