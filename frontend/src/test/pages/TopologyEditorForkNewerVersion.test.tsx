@@ -493,6 +493,40 @@ describe("Reload", () => {
     expect(new Set(fork.booked.map((id) => id.toLowerCase()))).toEqual(new Set(["a", "b", "c", "d"]));
   });
 
+  it.each([
+    ["the Commit added", false, ["a", "b", "c"]],
+    ["somebody else booked meanwhile", true, ["a", "b", "c", "d"]],
+  ])("after an add with no answer, the next Commit knows a device %s", async (_who, isBookedMeanwhile, left) => {
+    const fork = start({ booked: ["a", "b", "c"] });
+    fork.undrawn = ["d"];
+    await openEditor(fork);
+    draw(fork, "ab", "cd");
+    if (isBookedMeanwhile) fork.booked.push("d");
+    let isStored = false;
+    server.use(
+      http.patch(
+        `/api/reservations/${fork.rid}`,
+        async ({ request }) => {
+          fork.booked = ((await request.json()) as { device_ids: string[] }).device_ids;
+          isStored = true;
+          return new HttpResponse(null, { status: 502 });
+        },
+        { once: true },
+      ),
+    );
+    fireEvent.click(commitButton());
+    await waitFor(() => expect(isStored).toBe(true));
+    await waitFor(() => expect(commitButton()).toBeEnabled());
+    expect(fork.saves).toEqual([]);
+    fork.anotherEditorCommits("ab", "bc");
+    fork.versions.at(-1)!.canvas.nodes = fork.canvas().nodes.filter((n) => n.id !== "d");
+    expect((await commit(fork)).status).toBe(409);
+    press("Reload");
+    await closes();
+    await commit(fork);
+    await waitFor(() => expect(fork.booked).toEqual(left));
+  });
+
   it("that fails keeps the dialog and the drawing", async () => {
     const fork = await refused();
     fork.answerNextRestore = () => HttpResponse.json({ detail: "Version not found" }, { status: 404 });

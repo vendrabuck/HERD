@@ -392,10 +392,17 @@ async def test_the_migration_says_what_each_draft_was_made_from(engine, sessions
         "an edited one of an older release": ({"n": 9}, "ACTIVE", 1),
         "one that holds a NUL": ({**two, "note": "\0", "draftOfVersion": 2}, "ACTIVE", 2),
         "no object": ([1], "ACTIVE", 1),
+        "no object, with the name in it": (["draftOfVersion"], "ACTIVE", 1),
         "none": (None, "ACTIVE", 1),
         "an archived one": (three, "ARCHIVED", 1),
+        "an archived one that names its version": (
+            {**two, "draftOfVersion": 2},
+            "ARCHIVED",
+            1,
+        ),
     }
     module = _migration()
+    module._BATCH = 2  # So that the drafts that name a version take more than one.
     ids = {name: uuid.uuid4() for name in drafts}
     async with sessions() as db:
         for name, (draft, status, _from) in drafts.items():
