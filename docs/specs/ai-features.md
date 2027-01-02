@@ -4384,14 +4384,16 @@ plan yet.
   Enforced in: `services/ai-orchestrator/app/services/device_plan_groups.py` (`planned_groups`, `refuse_taken`, `GROUP_NAME_MAX_LENGTH`, `GROUP_DESCRIPTION_MAX_LENGTH`, `GROUP_DEVICES_MAX`); `services/ai-orchestrator/app/services/device_plan_group_flow.py` (`_stored_names`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`stored_groups`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_groups_that_cannot_be_made_make_no_plan`, `test_a_name_that_is_not_letter_by_letter_a_stored_one_is_free`, `test_a_blank_description_is_none`, `test_half_a_character_is_refused`, `test_a_name_on_a_later_page_of_the_list_is_found`, `test_names_that_cannot_be_read_make_no_plan`); `tests/unit/test_planned_group_parity.py` (`test_both_services_hold_the_same_bounds_and_the_same_sentence`, `test_a_name_the_check_calls_free_is_created_as_planned_and_a_taken_one_refused`); `tests/integration/test_admin_assistant_groups.py` (`test_the_check_of_a_name_is_what_inventory_does_with_it`)
 - **AI-NEW-27.** A request that puts devices in a group holds only ids of devices its own confirm
-  created, each once, and goes only to a group the same confirm created. The request of a plan, the
-  plan, and its answer have no place to name either by an id. A device's id is taken from inventory's
-  list of the devices on the plan's template, created by the person since the devices' step was
-  marked, for a row that is `created`; it is on record before the first group is marked. A group's
-  id is taken from the answer of its create, when that names this person's group of this name, or
-  after a lost answer by AI-NEW-30; on a 409 there is none, and no device is sent. Devices are put
-  only in a group that had, where HERD read it, no device, no user group, the planned description,
-  and no change by anybody. \
+  created, each once, and goes only to a group the same confirm created; the one exception, which
+  touches nothing that was there before the confirm, is something the same person makes under a
+  planned name while the confirm runs (section 10). The request of a plan, the plan, and its answer
+  have no place to name either by an id. A device's id is taken from inventory's list of the devices
+  on the plan's template, created by the person since the devices' step was marked, for a row that
+  is `created`; it is on record before the first group is marked. A group's id is taken from the
+  answer of its create, when that names this person's group of this name, or after a lost answer by
+  AI-NEW-30; on a 409 there is none, and no device is sent. Devices are put only in a group that
+  had, where HERD read it, no device, no user group, the planned description, and no change by
+  anybody. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_groups.py` (`created_ids`, `member_ids`, `end_of_create`, `settled_group`, `fillable_id`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`_store_ids`, `_read_ids`, `_fill`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_members`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_an_answer_that_names_a_group_this_confirm_did_not_create`, `test_a_name_taken_between_the_review_and_the_create_gets_no_member`, `test_a_group_found_after_a_lost_answer_is_filled_only_as_it_was_created`, `test_a_group_renamed_or_deleted_after_its_create_is_not_looked_for_by_name`, `test_a_device_this_confirm_did_not_create_is_in_no_request`, `test_no_other_group_and_no_stored_device_is_touched_by_any_end`, `test_the_parts_are_written_in_order_each_once_and_exactly_as_shown`, `test_five_hundred_devices_in_one_group_and_in_five`); `tests/unit/test_planned_group_parity.py` (`test_inventorys_real_answers_read_as_what_they_are`); `tests/integration/test_admin_assistant_groups.py` (`test_a_group_name_taken_after_the_review_gains_no_device`)
 - **AI-NEW-28.** Who sees the devices. A new group has no user group, so only administrators see its
@@ -4406,8 +4408,9 @@ plan yet.
 - **AI-NEW-29.** The confirm has to name all three counts in `writes` (AI-NEW-14), also for groups on a
   stored template. It goes on after the devices: those without an answer are looked for at once; in a
   plan that creates its template that is read once more (AI-NEW-22), and where it changed or could
-  not be read no group is created; the ids are read; and then one group after the other, its create
-  and its members, each marked before it is sent (AI-NEW-7) and sent once. Not side by side: each
+  not be read no group is created (a stored template is not read again: its import refuses the rows
+  after a change, and the groups get the devices created before it); the ids are read; and then one
+  group after the other, its create and its members, each marked before it is sent (AI-NEW-7) and sent once. Not side by side: each
   request writes the memberships of `No Pool` too. The plan is done after the last step and not
   before. The groups are in the plan as they will be sent and under its fingerprint, which leaves
   them out of a plan that has none, so that one keeps the fingerprint it was stored with. The
@@ -4415,7 +4418,7 @@ plan yet.
   other plan's answer has neither key, and Create with AI refuses an answer with `new_groups` as one
   it cannot show. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `writes_of`, `_write_devices`, `_tell_of_a_changed_template`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`write_groups`, `_create`, `_fill`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_group`, `send_members`); `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/schemas/device_plan.py` (`PlanSummary`, `PlanResponse`); `frontend/src/lib/devicePlans.ts` (`isWhole`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_a_confirm_that_does_not_name_every_count_writes_nothing`, `test_the_fingerprint_covers_the_groups_and_leaves_them_out_of_a_plan_without_any`, `test_groups_altered_in_the_store_are_another_plan`, `test_a_template_that_changed_is_told_and_stops_the_groups`, `test_the_plan_is_done_only_after_the_last_member_step`, `test_only_the_last_write_of_a_confirm_makes_the_plan_done`, `test_every_request_for_a_group_carries_the_callers_token_and_no_other`, `test_no_typed_password_is_in_a_request_for_a_group_or_in_the_record`); `services/ai-orchestrator/tests/test_device_plan_groups_live_pg.py` (`test_two_confirms_at_the_same_moment_send_each_request_once`, `test_no_connection_is_held_in_any_wait_for_the_groups`, `test_a_plan_with_groups_reads_back_exactly_as_it_was_shown`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan that creates device groups, %s, is none the page can show, and the list still reads it`); `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`a plan that creates a device group is in the list, and opened it is neither shown nor confirmed`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_a_confirm_that_does_not_name_every_count_writes_nothing`, `test_the_fingerprint_covers_the_groups_and_leaves_them_out_of_a_plan_without_any`, `test_groups_altered_in_the_store_are_another_plan`, `test_a_template_that_changed_is_told_and_stops_the_groups`, `test_a_template_changed_before_the_devices_leaves_the_groups_untried`, `test_a_stored_template_changed_after_its_devices_stops_no_group`, `test_the_plan_is_done_only_after_the_last_member_step`, `test_only_the_last_write_of_a_confirm_makes_the_plan_done`, `test_every_request_for_a_group_carries_the_callers_token_and_no_other`, `test_no_typed_password_is_in_a_request_for_a_group_or_in_the_record`); `services/ai-orchestrator/tests/test_device_plan_groups_live_pg.py` (`test_two_confirms_at_the_same_moment_send_each_request_once`, `test_no_connection_is_held_in_any_wait_for_the_groups`, `test_a_plan_with_groups_reads_back_exactly_as_it_was_shown`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan that creates device groups, %s, is none the page can show, and the list still reads it`); `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`a plan that creates a device group is in the list, and opened it is neither shown nor confirmed`)
 - **AI-NEW-30.** Each group, and each of its rows as a member, says one of: `created`, for a member
   that it is in the group; `refused`, a 4xx, with inventory's reason, in which a device is named and
   not its id; `not_known`, a lost answer, a 5xx, or an answer that is not the one to this request; and
@@ -4897,6 +4900,12 @@ written.
   when it is as a create leaves it, with the planned description (AI-NEW-27). Between the create of
   a group and the request that puts the devices in it, somebody can give a user group access to it;
   its people then see the devices. Neither touches anything that was there before the confirm.
+- The same holds for a device. One that the confirming person makes on the plan's template under the
+  name of a row, by hand or with another plan, after the mark of the devices' step counts as the
+  plan's when the answer of the import was lost, or when the one the import created is deleted or
+  renamed before HERD reads the ids. It is then put in the row's group and leaves `No Pool`, and the
+  people who saw it by their access to `No Pool` do not see it that way any more (AI-NEW-27,
+  AI-PLAN-14).
 - A group whose create had no answer, and that HERD found only when the plan was opened again, stays
   empty: a later opening sends nothing (AI-NEW-31). A device that somebody deletes before its group
   is filled makes inventory refuse the whole request for that group (INV-GRP-7), and the others are

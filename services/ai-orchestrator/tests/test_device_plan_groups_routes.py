@@ -613,7 +613,11 @@ class TestTheIds:
             ("refused, the person's own, made by hand since the mark", False),
             ("lost, another person's", False),
             ("lost, the person's own from before", False),
+            ("changed, the person's own, made by hand since the mark", False),
             ("lost, created", True),
+            # Another device than the import's, which HERD cannot tell from it (section 10).
+            ("lost, the person's own, made by hand since the mark", True),
+            ("created, then replaced by the same person", True),
             ("created, then replaced by another person", False),
             ("created, then replaced on another template", False),
             ("created, then deleted, and an older one of the person's given its name", False),
@@ -640,10 +644,13 @@ class TestTheIds:
                 at = None if "by hand" in whose else before
                 world.inventory.store("leaf-02", person, at, on())
                 rows = honest.json()["rows"]
-                rows[1] |= {"action": "reject", "reason": "Device with name 'leaf-02' exists"}
+                action = "update" if what == "changed" else "reject"
+                rows[1] |= {"action": action, "reason": "Device with name 'leaf-02' exists"}
                 honest = httpx.Response(200, json={"dry_run": False, "rows": rows})
             if whose == "then replaced by another person":
                 world.inventory.store("leaf-02", OTHER_ADMIN, template_id=on())
+            if whose == "then replaced by the same person":
+                world.inventory.store("leaf-02", ADMIN, template_id=on())
             if whose == "then replaced on another template":
                 world.inventory.store("leaf-02", ADMIN, template_id=str(uuid.uuid4()))
             if whose.startswith("then deleted, and an older one"):
@@ -665,6 +672,28 @@ class TestTheIds:
         assert (group, first) == (CREATED, CREATED)
         assert second[0] == ("created" if is_member else "not_tried")
         assert (await world.get(made)).json() == done
+
+    async def test_a_device_that_is_not_known_is_in_no_request(self, world):
+        """Its answer was lost and its name could not be read, and then the ids could be."""
+        made = await world.grouped(await _plan(world))
+        reads = []
+
+        def lost_row(_sent, honest):
+            rows = honest.json()["rows"]
+            rows[1] |= {"action": "reject", "reason": "the row could not be imported"}
+            return httpx.Response(200, json={"dry_run": False, "rows": rows})
+
+        def not_read_at_first(_request, honest):
+            reads.append(1)
+            return honest if len(reads) > 1 else httpx.Response(503)
+
+        world.inventory.on_import, world.inventory.on_list = lost_row, not_read_at_first
+        world.inventory.on_search = lambda *_: httpx.Response(503)
+        done = (await world.confirm_all(made)).json()
+        assert [outcome for outcome, _ in outcomes(done)] == ["created", "not_known"]
+        first = world.inventory.devices["leaf-01"]["id"]
+        assert [ids for _, ids in _member_requests(world)] == [[first]]
+        assert _ends(done) == [(CREATED, [CREATED, ("not_tried", groups.DEVICE_NOT_FOUND_TEXT)])]
 
     async def test_no_other_group_and_no_stored_device_is_touched_by_any_end(self, world):
         """Each request of the groups lost, refused, or answered, with stored ones beside them."""
@@ -833,6 +862,16 @@ class TestTheEnds:
         assert found["new_groups"][0]["group_id"] == kept[0]["id"]
         assert (await world.get(made)).json() == found and _member_requests(world) == []
 
+    async def test_another_admin_who_opens_the_plan_learns_the_same(self, world):
+        """Whose a group is, is asked of the person who confirmed, and not of the reader."""
+        made = await world.grouped(await _plan(world))
+        world.inventory.on_group = lambda *_: httpx.ReadTimeout("x")
+        world.inventory.on_groups = lambda *_: httpx.Response(503)
+        await world.confirm_all(made)
+        world.inventory.on_groups = None
+        read = (await world.get(made, OTHER_ADMIN)).json()
+        assert _ends(read) == [(CREATED, [("not_tried", groups.GROUP_NOT_KNOWN_TEXT)] * 2)]
+
     async def test_a_group_gets_the_devices_that_were_created(self, world):
         plan = await _plan(world, devices=4)
         made = await world.grouped(plan, _named("None", [3, 4]), _named("Leaves", [1, 2]))
@@ -935,6 +974,35 @@ class TestTheTemplateAfterTheDevices:
             not_tried = ("not_tried", groups.TEMPLATE_CHANGED_NO_GROUP_TEXT)
             assert _ends(done)[0][0] == not_tried
         assert done["finished_at"] and (await world.get(made)).json() == done
+
+    @pytest.mark.parametrize("creates_template", [False, True])
+    async def test_a_template_changed_before_the_devices_leaves_the_groups_untried(
+        self, world, creates_template
+    ):
+        made = await world.grouped(await _plan(world, creates_template=creates_template))
+
+        def touch():
+            for stored in (*world.inventory.templates.values(), world.inventory.template):
+                stored["updated_at"] = "2030-01-01T00:00:00Z"
+                stored["modified_by"] = str(OTHER_ADMIN)
+
+        world.inventory.before_import = touch
+        done = (await world.confirm_all(made)).json()
+        assert [outcome for outcome, _ in outcomes(done)] == ["refused", "refused"]
+        assert _ends(done)[0][0] == ("not_tried", groups.NO_DEVICE_CREATED_TEXT)
+        assert done["problem"] == (TEMPLATE_CHANGED_MEANWHILE_TEXT if creates_template else None)
+        assert _sent(world)[-1] == "devices" and (await world.get(made)).json() == done
+
+    async def test_a_stored_template_changed_after_its_devices_stops_no_group(self, world):
+        made = await world.grouped(await _plan(world))
+
+        def touch(_sent, honest):
+            world.inventory.template["updated_at"] = "2030-01-01T00:00:00Z"
+            return honest
+
+        world.inventory.on_import = touch
+        done = (await world.confirm_all(made)).json()
+        assert _ends(done) == [(CREATED, [CREATED, CREATED])] and done["problem"] is None
 
     @pytest.mark.parametrize("with_groups", [False, True])
     @pytest.mark.parametrize(

@@ -90,8 +90,7 @@ DEVICES_NOT_FOUND_TEXT = (
     "HERD did not find any of the new devices in the inventory, so nothing was sent."
 )
 TEMPLATE_CHANGED_NO_GROUP_TEXT = (
-    "The new template was changed, renamed, or deleted while the devices were being created, so "
-    "nothing was sent."
+    "The new template was changed, renamed, or deleted after HERD created it, so nothing was sent."
 )
 TEMPLATE_UNREAD_NO_GROUP_TEXT = (
     "HERD could not read the new template again after the devices, so nothing was sent."
