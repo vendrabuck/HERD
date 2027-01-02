@@ -22,6 +22,7 @@ from app.database import Base, engine, get_db
 from app.dependencies.auth import get_current_user_payload
 from app.main import app
 from app.models.outbox import OutboxEvent
+from app.models.owed_release import OwedRelease
 from app.models.reservation import Reservation, ReservationStatus
 from app.routers.reservations import bearer_scheme
 from app.services import reservation_service
@@ -770,8 +771,10 @@ def statuses(network, one_template):
     sent: list[str] = []
 
     def written(request):
-        sent.append(json.loads(request.content)["status"])
-        return httpx.Response(200, json={"missing": []})
+        body = json.loads(request.content)
+        sent.append(body["status"])
+        answer = {"device_ids": body["device_ids"], "write_number": body["write_number"]}
+        return httpx.Response(200, json=answer)
 
     network.post(f"{INV}/devices/status/batch").mock(side_effect=written)
     return sent
@@ -786,7 +789,7 @@ def _the_device_is(network, exclusive: bool) -> None:
         "exclusive": exclusive,
     }
     network.post(f"{INV}/devices/batch").respond(200, json={"items": [device]})
-    network.get(f"{INV}/internal/devices/{DEVICE}").respond(200, json=device)
+    network.get(f"{INV}/devices/{DEVICE}/internal").respond(200, json=device)
 
 
 async def _rows_and_events() -> tuple[list[Reservation], list[str]]:
@@ -822,8 +825,11 @@ async def test_a_booking_whose_topology_is_deleted_meanwhile_is_refused(
     (row,), events = await _rows_and_events()
     assert (row.status, events) == (ReservationStatus.FAILED, [])
     assert row.ended_at is not None
-    assert "RESERVED" not in statuses
+    # The release its hold owes, of a device that nothing was written for.
+    assert statuses == (["AVAILABLE"] if exclusive and starts_in == NOW else [])
     assert forks.call_count == 0
+    async with Session() as db:
+        assert await db.scalar(select(func.count()).select_from(OwedRelease)) == 0
 
 
 UNUSABLE = {
