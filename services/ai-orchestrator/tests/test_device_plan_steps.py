@@ -12,6 +12,7 @@ import json
 import time
 import uuid
 from datetime import UTC, datetime, timedelta
+from types import SimpleNamespace
 
 import httpx
 import pytest
@@ -36,7 +37,7 @@ from app.services.device_plan_results import (
     results_of_import,
 )
 from app.services.device_plan_steps import DEVICES, Step, read_steps
-from sqlalchemy import select, update
+from sqlalchemy import DateTime, literal, select, update
 
 from tests._plan_world import (
     ADMIN,
@@ -501,6 +502,27 @@ async def test_a_plan_is_not_closed_while_any_marked_step_may_still_be_sent(worl
     assert (await _listed(world, plan))["state"] == "confirmed"
     await let_time_pass(AsyncSessionLocal, plan, 10)
     assert (await world.get(plan)).json()["state"] == "done"
+
+
+async def test_a_plan_is_closed_at_the_end_of_its_last_steps_time_and_not_before(
+    world, monkeypatch
+):
+    """To the microsecond: the database's clock stands where the test puts it, since SQLite's
+    own counts whole seconds and goes on while a test runs."""
+    at = datetime(2027, 1, 1, 9, 30, tzinfo=UTC)
+    clock = SimpleNamespace(
+        now=lambda: literal(at, DateTime(timezone=True)), count=store.func.count
+    )
+    monkeypatch.setattr(store, "func", clock)
+    plan = await world.plan()
+    short_of_it = timedelta(seconds=30, microseconds=-1)
+    for step in (TEMPLATE, DEVICES):
+        assert await _mark(plan, step) is not None
+        at += short_of_it
+        assert (await _listed(world, plan))["state"] == "confirmed"
+        assert (await world.get(plan)).json()["state"] == "confirmed"
+    at += timedelta(microseconds=1)
+    assert (await _listed(world, plan))["state"] == "done"
 
 
 async def test_no_step_is_marked_twice_out_of_turn_or_for_somebody_else(world):
