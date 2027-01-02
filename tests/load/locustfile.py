@@ -1759,7 +1759,7 @@ def _slow_drivers_quitting(environment, **kwargs):
 # --- device plans (issues #2592, #2608, and #2622) ------------------------------------
 #
 # A run of its own, `make test-load-device-plans`, for the reason of the section above: each
-# round creates and deletes 550 devices, which would move the times the p95 budgets of
+# round creates and deletes 1100 devices, which would move the times the p95 budgets of
 # `make test-load` were derived from. Its rows have no budget; `_device_plans_quitting`
 # judges them against fixed limits. It needs a stack on the AI mock, whose
 # `herd-ai-mock:slow` directive holds an answer back; the tables bring their own mapping, so
@@ -1792,6 +1792,12 @@ TEMPLATE_PATH = f"{PLANS_PATH}/template"
 TEMPLATE_SECTIONS, TEMPLATE_FIELDS = 10, 60
 PLAN_TEMPLATE_ROW = "/api/ai/admin/plans/template [60 fields]"
 CONFIRM_TEMPLATE_ROW = "/api/ai/admin/plans/[id]/confirm [a template]"
+# Devices on a template of TEMPLATE_FIELDS fields that the same plan creates: the two steps of
+# the confirm, with the read of the template between them.
+ON_PLANNED_50_ROW = "/api/ai/admin/plans/[id]/devices [50 devices]"
+CONFIRM_BOTH_50_ROW = "/api/ai/admin/plans/[id]/confirm [a template and 50 devices]"
+ON_PLANNED_500_ROW = "/api/ai/admin/plans/table [500 devices on a planned template]"
+CONFIRM_BOTH_500_ROW = "/api/ai/admin/plans/[id]/confirm [a template and 500 devices]"
 # (method, row): the p95 the run fails above, in ms.
 DEVICE_PLAN_LIMITS_MS = {
     ("GET", BESIDE_DRAFTS_ROW): 1000,
@@ -1804,6 +1810,9 @@ DEVICE_PLAN_LIMITS_MS = {
     # Found: 56 and 80 ms (2027-01-01).
     ("POST", PLAN_TEMPLATE_ROW): 300,
     ("POST", CONFIRM_TEMPLATE_ROW): 300,
+    ("POST", CONFIRM_BOTH_50_ROW): 5000,
+    ("POST", ON_PLANNED_500_ROW): 30000,
+    ("POST", CONFIRM_BOTH_500_ROW): 30000,
 }
 
 
@@ -1812,7 +1821,8 @@ class DevicePlanner(HerdUser):
     reads the caller's quota until all are done; then drafts PLANNED_DEVICES devices and
     confirms them, listing devices meanwhile, and deletes them; then the same with
     TABLE_DEVICES devices from a table, listing devices beside the draft too; then plans a new
-    template of TEMPLATE_FIELDS fields, confirms it beside the same lists, and deletes it.
+    template of TEMPLATE_FIELDS fields, confirms it beside the same lists, and deletes it; then
+    both kinds of devices again, each on such a template that the same confirm creates.
 
     Abstract unless HERD_LOAD_DEVICE_PLANS=1 (see the section comment above). on_start
     creates a driver and a template with no password field, which on_stop deletes, and
@@ -1877,8 +1887,8 @@ class DevicePlanner(HerdUser):
         for path in reversed(self._made):
             self._auth_delete(path, name=PLAN_SETUP_ROW)
 
-    def _delete_devices(self):
-        params = {"template_id": self._template_id, "limit": 500}
+    def _delete_devices(self, template_id: str | None = None):
+        params = {"template_id": template_id or self._template_id, "limit": 500}
         listed = self._auth_get("/api/inventory/devices", params=params, name=PLAN_SETUP_ROW)
         for device in listed.json()["items"] if listed.status_code == 200 else []:
             self._auth_delete(f"/api/inventory/devices/{device['id']}", name=PLAN_SETUP_ROW)
@@ -1907,14 +1917,15 @@ class DevicePlanner(HerdUser):
         with self._auth_post(PLANS_PATH, name=DRAFT_50_ROW, json=body, catch_response=True) as resp:
             return self._planned(resp)
 
-    def _table(self, name: str) -> dict:
-        """The form of a table of TABLE_DEVICES devices that brings its own mapping."""
+    def _table(self, name: str, base: dict | None = None) -> dict:
+        """The form of a table of TABLE_DEVICES devices that brings its own mapping, for the
+        stored template or for the one the plan `base` creates."""
         lines = [f"{name}-{n},192.0.{n // 250}.{n % 250}" for n in range(TABLE_DEVICES)]
         mapping = {"name_column": 1, "fields": [{"column": 2, "field": "ip"}]}
         return {
             "files": {"file": ("devices.csv", "\n".join(["name,ip", *lines]), "text/csv")},
             "data": {
-                "template_id": self._template_id,
+                **({"plan_id": base["id"]} if base else {"template_id": self._template_id}),
                 "topology_type": "PHYSICAL",
                 "header_line": "1",
                 "mapping": json.dumps(mapping),
@@ -1984,12 +1995,65 @@ class DevicePlanner(HerdUser):
         plan = self._plan_template(f"load-{run}-template")
         if plan is not None:
             self._until_done(self._list_beside_the_confirm, self._confirm_template, plan)
+        lines = [f"load-{run}-e{n} 192.0.2.{n}" for n in range(PLANNED_DEVICES)]
+        self._create_both(f"load-{run}-both-50", self._draft_on, lines, self._confirm_both_50)
+        name = f"load-{run}-both-500"
+        self._create_both(name, self._table_on, f"load-{run}-u", self._confirm_both_500)
 
-    def _plan_template(self, name: str) -> dict | None:
+    def _create_both(self, name: str, draft, devices, confirm):
+        """Plan a template and then `devices` on it, confirm both at once, and delete them."""
+        base = self._plan_template(name, has_address=True)
+        plan = base and self._until_done(self._list_beside_the_table, draft, base, devices)
+        template_id = plan and self._until_done(self._list_beside_the_table, confirm, plan)
+        if template_id:
+            self._delete_devices(template_id)
+            self._auth_delete(f"/api/inventory/templates/{template_id}", name=PLAN_SETUP_ROW)
+
+    def _draft_on(self, base: dict, lines: list[str]) -> dict | None:
+        path = f"{PLANS_PATH}/{base['id']}/devices"
+        body = {"topology_type": "PHYSICAL", "text": "\n".join(lines)}
+        with self._auth_post(path, name=ON_PLANNED_50_ROW, json=body, catch_response=True) as resp:
+            return self._planned(resp)
+
+    def _table_on(self, base: dict, name: str) -> dict | None:
+        table = self._table(name, base)
+        with self._auth_post(
+            TABLE_PATH, name=ON_PLANNED_500_ROW, catch_response=True, **table
+        ) as resp:
+            return self._planned(resp)
+
+    def _confirm_both_50(self, plan: dict) -> str | None:
+        """Confirm the template and its devices. The id of the template it created."""
+        path, body = f"{PLANS_PATH}/{plan['id']}/confirm", self._all_of(plan)
+        with self._auth_post(
+            path, name=CONFIRM_BOTH_50_ROW, json=body, catch_response=True
+        ) as resp:
+            return self._created_both(resp, plan)
+
+    def _confirm_both_500(self, plan: dict) -> str | None:
+        path, body = f"{PLANS_PATH}/{plan['id']}/confirm", self._all_of(plan)
+        with self._auth_post(
+            path, name=CONFIRM_BOTH_500_ROW, json=body, catch_response=True
+        ) as resp:
+            return self._created_both(resp, plan)
+
+    @staticmethod
+    def _all_of(plan: dict) -> dict:
+        writes = {"template": 1, "devices": plan["devices"], "groups": 0}
+        return {"fingerprint": plan["fingerprint"], "writes": writes}
+
+    def _created_both(self, resp, plan: dict) -> str | None:
+        self._created(resp, plan)
+        return resp.json()["new_template"]["template_id"] if resp.status_code == 200 else None
+
+    def _plan_template(self, name: str, has_address: bool = False) -> dict | None:
         fields = [
             {"key": f"k{n}", "label": f"Field {n}", "type": "number", "default": n, "secret": False}
             for n in range(TEMPLATE_FIELDS)
         ]
+        if has_address:
+            address = {"key": "ip", "label": "IP", "type": "string", "required": True}
+            fields[0] = {**address, "secret": False}
         size = TEMPLATE_FIELDS // TEMPLATE_SECTIONS
         sections = [
             {"name": f"Section {n}", "fields": fields[n * size : (n + 1) * size]}
