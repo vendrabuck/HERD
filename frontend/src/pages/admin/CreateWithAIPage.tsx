@@ -25,10 +25,10 @@ import type { DevicePlan, DevicePlanTableColumns } from "@/types/devicePlan.type
 
 /**
  * Administration, Create with AI (ADR 0020, issues #2592, #2608, and #2622; AI-PLAN-18 to
- * AI-PLAN-25, AI-TABLE-14 to AI-TABLE-20, AI-NEW-25 to AI-NEW-31): an administrator describes
- * devices or gives a table, plans a new template for them where there is none, reads the stored
- * plan, and confirms it once. The page needs `admin_assistant` of the AI status; opened by its address while that is off, it
- * says so and asks nothing of the plans.
+ * AI-PLAN-32, AI-TABLE-14 to AI-TABLE-20): an administrator describes devices or gives a table,
+ * plans a new template for them where there is none, reads the stored plan, and confirms it
+ * once. The page needs `admin_assistant` of the AI status; opened by its address while that is
+ * off, it says so and asks nothing of the plans.
  */
 export function CreateWithAIPage() {
   const status = useAIStatus();

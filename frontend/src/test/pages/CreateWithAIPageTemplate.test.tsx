@@ -81,7 +81,7 @@ async function pickDriver(user: User, name = /eos-ssh/) {
   await user.selectOptions(screen.getByLabelText("Driver"), await screen.findByRole("option", { name }));
 }
 
-describe("Create with AI: the form of a new template (AI-NEW-25, AI-NEW-26)", () => {
+describe("Create with AI: the form of a new template (AI-PLAN-26, AI-PLAN-27)", () => {
   it("is found beside the template of a draft, and sends what the person corrected and answered", async () => {
     const service = fakeService();
     const { user } = renderCreateWithAI();
@@ -268,7 +268,7 @@ describe("Create with AI: the form of a new template (AI-NEW-25, AI-NEW-26)", ()
   });
 });
 
-describe("Create with AI: a proposal or a plan of a template that does not come (AI-NEW-25, AI-PLAN-24, AI-PLAN-25)", () => {
+describe("Create with AI: a proposal or a plan of a template that does not come (AI-PLAN-26, AI-PLAN-24, AI-PLAN-25)", () => {
   const PROPOSAL_ENDS: [string, Answer, string | RegExp][] = [
     ["refused for its size", coded(422, "too_many_fields", "The text describes more than 60 fields."), "The text describes more than 60 fields."],
     ["unreadable", coded(502, "proposal_unreadable", "The assistant's answer could not be read as a template, so nothing was proposed. Try again."), /nothing was proposed/],
@@ -379,7 +379,7 @@ function textsOf({ name, vendor, model, part_number, description, driver_name, s
 }
 const templateCard = async () => (await screen.findByText("New template", { selector: "h3" })).closest("div.shadow-sm") as HTMLElement;
 
-describe("Create with AI: a plan with a new template is shown whole (AI-NEW-28)", () => {
+describe("Create with AI: a plan with a new template is shown whole (AI-PLAN-29)", () => {
   it.each(Array.from({ length: 20 }, (_each, seed) => seed))("every part of a generated template is on screen as it is stored (%i)", async (seed) => {
     const new_template = generatedTemplate(seed);
     fakeService(planOfTemplate({ new_template, template_name: new_template.name }));
@@ -451,7 +451,7 @@ describe("Create with AI: a plan with a new template is shown whole (AI-NEW-28)"
   });
 });
 
-describe("Create with AI: devices on a template that is not created yet (AI-NEW-27)", () => {
+describe("Create with AI: devices on a template that is not created yet (AI-PLAN-28)", () => {
   it("are described on the plan of the template, and the new plan holds both", async () => {
     const service = fakeService(planOfTemplate());
     const { user } = renderCreateWithAI(PLAN_A);
@@ -544,11 +544,15 @@ describe("Create with AI: devices on a template that is not created yet (AI-NEW-
     // The columns were read for that template, so another one's form does not show them.
     await user.click(screen.getByRole("link", { name: "Back to all plans" }));
     expect(await screen.findByLabelText("Table")).toHaveValue(TABLE);
+    await user.selectOptions(screen.getByLabelText("Template"), await screen.findByRole("option", { name: /Leaf switch/ }));
     expect(screen.queryByRole("heading", { name: "Columns HERD read" })).toBeNull();
+    await user.click(button("Read the columns"));
+    await screen.findByRole("heading", { name: "Columns HERD read" });
+    expect(tables.sentColumns.at(-1)?.plan_id).toBeUndefined();
   });
 });
 
-describe("Create with AI: changing the template of a plan (AI-NEW-27)", () => {
+describe("Create with AI: changing the template of a plan (AI-PLAN-28)", () => {
   it("goes back to the form with the answers the person gave, while it still is that template", async () => {
     const service = fakeService();
     const { user } = renderCreateWithAI(undefined, NEW);
@@ -586,7 +590,7 @@ describe("Create with AI: changing the template of a plan (AI-NEW-27)", () => {
   });
 });
 
-describe("Create with AI: every end of a plan with a new template (AI-NEW-30)", () => {
+describe("Create with AI: every end of a plan with a new template (AI-PLAN-31)", () => {
   const LABELS: Record<DevicePlanOutcome, string> = {
     created: "Created",
     refused: "Refused",
@@ -679,7 +683,7 @@ describe("Create with AI: every end of a plan with a new template (AI-NEW-30)", 
   });
 });
 
-describe("Create with AI: a confirm that takes long (AI-NEW-30, AI-PLAN-25)", () => {
+describe("Create with AI: a confirm that takes long (AI-PLAN-31, AI-PLAN-25)", () => {
   const writing = (made: DevicePlan): DevicePlan => ({ ...made, state: "confirmed", confirmed_by: "alice", confirmed_at: new Date().toISOString() });
 
   it.each([
@@ -758,7 +762,7 @@ describe("Create with AI: a confirm that takes long (AI-NEW-30, AI-PLAN-25)", ()
   });
 });
 
-describe("Create with AI: a password typed for a device on a new template (AI-NEW-31, ADM-4)", () => {
+describe("Create with AI: a password typed for a device on a new template (AI-PLAN-32, ADM-4)", () => {
   const SECRET = "typed-hunter2-&-value";
   /** Every request of the page, whole, in the order it was sent. */
   function requests(): { url: string; text: string }[] {
@@ -820,6 +824,5 @@ describe("Create with AI: a password typed for a device on a new template (AI-NE
     await flushPending();
     expect(leaks(SECRET, client)).toEqual([]);
     expect(sent.filter(({ url, text }) => (url + text).includes(SECRET))).toEqual([]);
-    act(() => window.history.back());
   });
 });

@@ -92,7 +92,7 @@ function useDeviceDrivers(driverId: string) {
   return { query, isLoaded, offered, isPicked: offered.some((driver) => driver.id === driverId) };
 }
 
-/** The whole template as the person gives it. Nothing is planned while a question is open (AI-NEW-25, AI-NEW-26). */
+/** The whole template as the person gives it. Nothing is planned while a question is open (AI-PLAN-26, AI-PLAN-27). */
 export function TemplateForm({
   template,
   onPlan,

@@ -13,7 +13,7 @@ import type { DevicePlan, PlannedTemplate, PlannedTemplateField, PlannedTemplate
 /**
  * The template a plan creates, above its devices since it is written first: every part of it as
  * it will be stored, the driver by its name, and for each field the person's answer. Under its
- * title what became of it, in the service's own words (AI-NEW-28, AI-NEW-30).
+ * title what became of it, in the service's own words (AI-PLAN-29, AI-PLAN-31).
  */
 export function NewTemplate({ plan, template }: { plan: DevicePlan; template: PlannedTemplate }) {
   return (

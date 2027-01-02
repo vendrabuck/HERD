@@ -36,7 +36,7 @@ const without = (part: string) => {
   return { ...planOfBoth(), new_template: planned } as never;
 };
 
-describe("which plans with a new template the page shows (AI-NEW-28)", () => {
+describe("which plans with a new template the page shows (AI-PLAN-29)", () => {
   const fromTable = { rows: [row(1, { source: rowSource(2) })], source_table: sourceTable() };
   const shown: [string, DevicePlan][] = [
     ["a template alone", planOfTemplate()],
@@ -80,6 +80,7 @@ describe("which plans with a new template the page shows (AI-NEW-28)", () => {
     ["a template that is null", { ...planOfBoth(), new_template: null }],
     ["a template of another name than the plan's", { ...planOfBoth(), template_name: "Another" }],
     ["no topology type beside devices", planOfBoth({ topology_type: null })],
+    ["no topology type and no devices on a stored template", { ...plan({ rows: [] }), topology_type: null }],
     ["no end of its template, although it is done", planOfTemplate({ state: "done" })],
     ["a row with a part nobody knows", planOfBoth({ rows: [{ ...row(1), group: "Leaves" } as never] })],
     ["a template with a part nobody knows", withTemplate(planOfBoth(), { icon: "x" })],
@@ -98,7 +99,7 @@ describe("which plans with a new template the page shows (AI-NEW-28)", () => {
   });
 });
 
-describe("what the button counts and the confirm sends (AI-NEW-29)", () => {
+describe("what the button counts and the confirm sends (AI-PLAN-30)", () => {
   const out = row(2, { refused: "x" });
   const cells: [string, DevicePlan, string, object | undefined][] = [
     ["a template", planOfTemplate(), "1 template", { template: 1, devices: 0, groups: 0 }],
@@ -120,7 +121,7 @@ describe("what the button counts and the confirm sends (AI-NEW-29)", () => {
   });
 });
 
-describe("what became of a plan with a new template (AI-NEW-30)", () => {
+describe("what became of a plan with a new template (AI-PLAN-31)", () => {
   it.each([
     ["created", "Template: created"],
     ["refused", "Template: refused"],
@@ -174,7 +175,7 @@ describe("what became of a plan with a new template (AI-NEW-30)", () => {
   });
 });
 
-describe("devices on a template that is not created yet (AI-NEW-27)", () => {
+describe("devices on a template that is not created yet (AI-PLAN-28)", () => {
   it("are drafted on the plan, with the fields the person answered for", () => {
     expect(templateOfPlan(plan())).toBeNull();
     const made = templateOfPlan(planOfTemplate({ id: "p-1" }));

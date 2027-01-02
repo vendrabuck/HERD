@@ -12,7 +12,7 @@ import type {
 import type { DeviceTemplate } from "@/types/template.types";
 
 /**
- * The new device template a person gives on Create with AI (AI-NEW-25 to AI-NEW-28), apart from
+ * The new device template a person gives on Create with AI (AI-PLAN-26 to AI-PLAN-29), apart from
  * how the form draws it. Nothing but the person answers whether a field holds a secret, types a
  * default, picks the driver, or says "exclusive": `formOfProposal` has no place to take one of
  * them from. `templateRequest` is the one way from the form to a request, and gives none while

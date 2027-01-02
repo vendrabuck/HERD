@@ -28,8 +28,8 @@ import type {
 import type { DeviceTemplate } from "@/types/template.types";
 
 /**
- * What the Create with AI page (AI-PLAN-18 to AI-PLAN-25) says and decides about a plan
- * of devices, apart from how it draws it.
+ * What the Create with AI page (AI-PLAN-18 to AI-PLAN-32) says and decides about a plan
+ * of devices or of a new template, apart from how it draws it.
  */
 
 export const CREATE_WITH_AI_PATH = "/admin/create-with-ai";

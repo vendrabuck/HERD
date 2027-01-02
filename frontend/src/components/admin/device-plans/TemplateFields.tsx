@@ -38,7 +38,7 @@ const HINT_TEXT = {
 
 type Change = (change: (draft: TemplateDraft) => TemplateDraft) => void;
 
-/** The sections of a new template and their fields, each with the question only the person answers (AI-NEW-26). */
+/** The sections of a new template and their fields, each with the question only the person answers (AI-PLAN-27). */
 export function TemplateSections({ draft, onChange }: { draft: TemplateDraft; onChange: Change }) {
   // What the person just added takes the focus; what a proposal brings does not.
   const [added, setAdded] = useState<number | null>(null);

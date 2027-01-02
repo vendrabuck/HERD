@@ -13,7 +13,7 @@ import { server } from "../mocks/server";
 import { ALICE } from "./accountChange";
 import { Elsewhere, LocationProbe } from "./routerProbes";
 
-/** The Create with AI page on a stand-in for ai-orchestrator's routes (AI-PLAN-18 to -25, AI-NEW-25 to -31). */
+/** The Create with AI page on a stand-in for ai-orchestrator's routes (AI-PLAN-18 to -32). */
 
 export const PLAN_A = "aaaaaaaa-1111-4111-8111-111111111111";
 export const PLAN_B = "bbbbbbbb-2222-4222-8222-222222222222";

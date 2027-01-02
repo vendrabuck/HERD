@@ -67,7 +67,7 @@ export function ConfirmBar({
   /** What changed since the plan before is not marked yet, so the list is not whole. */
   isReadingEarlier: boolean;
 }) {
-  // What the button says and what its press sends are this one object (AI-NEW-29).
+  // What the button says and what its press sends are this one object (AI-PLAN-30).
   const writes = writesOf(plan);
   const accepted = writes.devices;
   const isAny = writes.template + accepted > 0;

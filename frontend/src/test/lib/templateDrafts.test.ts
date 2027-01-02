@@ -57,7 +57,7 @@ const withTexts = (draft: TemplateDraft): TemplateDraft => ({
   model: draft.model || "M",
 });
 
-describe("a proposal fills the structure and answers nothing (AI-NEW-25, AI-NEW-26)", () => {
+describe("a proposal fills the structure and answers nothing (AI-PLAN-26, AI-PLAN-27)", () => {
   it("of 300 generated ones, whatever they propose: no answer, no default, no driver, and exclusive as it was", () => {
     for (const seed of SEEDS) {
       const proposed = generatedProposal(seed);
@@ -120,7 +120,7 @@ describe("a proposal fills the structure and answers nothing (AI-NEW-25, AI-NEW-
   });
 });
 
-describe("what is asked and what is sent (AI-NEW-26)", () => {
+describe("what is asked and what is sent (AI-PLAN-27)", () => {
   // The fifteen cells: each kind with no answer, with yes, and with no.
   it.each(KINDS.flatMap((type) => [null, true, false].map((secret) => [type, secret] as const)))("a field of the kind %s answered %s", (type, secret) => {
     const draft = formOf({ type, secret, choices: "a\nb", defaultText: type === "number" ? "5" : type === "boolean" ? "true" : "a" });
@@ -215,7 +215,7 @@ describe("what is asked and what is sent (AI-NEW-26)", () => {
   });
 });
 
-describe("back to the form from a plan (AI-NEW-27)", () => {
+describe("back to the form from a plan (AI-PLAN-28)", () => {
   /** What the service plans of a request. */
   const plannedOf = (draft: TemplateDraft): PlannedTemplate => {
     const given = templateRequest(draft, true);
