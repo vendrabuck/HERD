@@ -502,6 +502,20 @@ async def report_stored_field_keys(session_factory) -> None:
             )
 
 
+async def _judge_merged_recipe(
+    db: AsyncSession, template: DeviceTemplate, update_data: dict
+) -> None:
+    """The create-time rules of the driver and the hypervisor (TemplateCreate's
+    validate_sections plus the connection-type rule), on the MERGED result of an update
+    that names either, so an update cannot clear a device template's driver or a dynamic
+    template's hypervisor, or attach a hypervisor to a non-dynamic template (issue
+    #1018). template_type is immutable after create."""
+    driver_id = update_data.get("driver_id", template.driver_id)
+    hypervisor_id = update_data.get("hypervisor_id", template.hypervisor_id)
+    _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
+    await _validate_driver_connection_type(db, template.template_type, driver_id)
+
+
 async def update_template(
     db: AsyncSession,
     template_id: uuid.UUID,
@@ -522,16 +536,8 @@ async def update_template(
         template = await _lock_template_row(db, template_id)
         if template is None:
             return None
-    # template_type is immutable after create. Whenever the driver or the
-    # hypervisor changes, re-run the create-time rules (TemplateCreate's
-    # validate_sections plus the connection-type rule) on the MERGED result, so
-    # an update cannot clear a device template's driver or a dynamic template's
-    # hypervisor, or attach a hypervisor to a non-dynamic template (issue #1018).
     if names_recipe:
-        driver_id = update_data.get("driver_id", template.driver_id)
-        hypervisor_id = update_data.get("hypervisor_id", template.hypervisor_id)
-        _validate_driver_and_hypervisor_presence(template.template_type, driver_id, hypervisor_id)
-        await _validate_driver_connection_type(db, template.template_type, driver_id)
+        await _judge_merged_recipe(db, template, update_data)
     # Only sections that do not name the template's fields make the update read its
     # devices and ports (INV-TPL-35).
     row_keys: dict[str, bool] = {}

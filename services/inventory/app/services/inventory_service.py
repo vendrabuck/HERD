@@ -101,6 +101,25 @@ def _same_json(stored: Any, sent: Any) -> bool:
     return stored is None and sent is None
 
 
+def _defined_fields(template: DeviceTemplate) -> dict[str, dict]:
+    """The template's field definitions by key, in order. A template whose stored
+    sections do not name its fields (INV-TPL-34) defines none."""
+    if not sections_name_their_fields(template.sections):
+        return {}
+    return {field["key"]: field for section in template.sections for field in section["fields"]}
+
+
+def _is_empty(value: Any) -> bool:
+    return value is None or value == ""
+
+
+def _fill_defaults(fields: dict[str, dict], field_data: dict[str, Any]) -> None:
+    """Give each missing or empty field of `field_data` its definition's default."""
+    for key, defn in fields.items():
+        if _is_empty(field_data.get(key)) and defn.get("default") is not None:
+            field_data[key] = defn["default"]
+
+
 def validate_field_data(
     template: DeviceTemplate,
     field_data: dict[str, Any],
@@ -120,11 +139,7 @@ def validate_field_data(
     spelling, into `field_data`. An update that leaves such a key out removes it.
     A template whose stored sections do not name its fields (INV-TPL-34) defines none.
     """
-    all_fields: dict[str, dict] = {}
-    if sections_name_their_fields(template.sections):
-        for section in template.sections:
-            for field in section["fields"]:
-                all_fields[field["key"]] = field
+    all_fields = _defined_fields(template)
 
     # Check for unknown keys
     if not allow_unknown:
@@ -145,23 +160,19 @@ def validate_field_data(
         for key in undefined:
             field_data[key] = kept[key]
 
-    # Apply defaults for missing/empty fields
-    for key, defn in all_fields.items():
-        missing = key not in field_data or field_data[key] is None or field_data[key] == ""
-        if missing and defn.get("default") is not None:
-            field_data[key] = defn["default"]
+    _fill_defaults(all_fields, field_data)
 
     for key, defn in all_fields.items():
         value = field_data.get(key)
 
         # Required check
-        if defn.get("required") and (value is None or value == ""):
+        if defn.get("required") and _is_empty(value):
             raise HTTPException(
                 status_code=422,
                 detail=f"Required field missing: {key}",
             )
 
-        if value is None or value == "":
+        if _is_empty(value):
             continue
 
         # Type check
