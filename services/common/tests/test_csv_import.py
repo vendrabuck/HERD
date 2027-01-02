@@ -1,23 +1,30 @@
-"""Unit tests for the shared import CSV reader (issue #1574).
+"""Unit tests for the shared import CSV reader (issues #1574 and #2611).
 
 Before the reader existed, each importer wrapped its text in `io.StringIO(text)`
 and iterated `csv.DictReader` with no handler: a cell over the csv module's field
 limit (131,072 characters by default) or a bare carriage return outside quotes
-raised `csv.Error`, and the route answered 500.
+raised `csv.Error`, and the route answered 500. It then read a file whose quotation marks
+do not match, or whose rows are broken, as rows the file does not hold: `_MALFORMED` is the
+table of what is refused instead, `_READ_AS_WRITTEN` of what looks odd and is not.
 """
 
 import csv
 import io
+import json
 import random
 import threading
+import time
 
 import pytest
 from fastapi import HTTPException
 from herd_common import csv_import
 from herd_common.csv_import import (
+    CSV_MALFORMED_DETAIL,
     CSV_UNREADABLE_DETAIL,
+    CsvMarkNotClosed,
     CsvRowUnreadable,
     CsvSpaceBeforeMark,
+    CsvTextAfterMark,
     read_csv_rows,
     read_csv_table,
 )
@@ -37,6 +44,10 @@ def test_the_detail_is_fixed_and_names_only_a_line():
     assert CSV_UNREADABLE_DETAIL.format(line=7) == (
         "Invalid CSV: line 7 could not be read; fix it and retry"
     )
+    assert CSV_MALFORMED_DETAIL.format(line=7, why="it has a fault") == (
+        "Invalid CSV: the row that begins on line 7 could not be read: it has a fault. "
+        "Nothing was imported; fix the file and retry"
+    )
 
 
 @pytest.mark.parametrize("ending", ["\n", "\r\n", "\r"], ids=["lf", "crlf", "cr"])
@@ -52,14 +63,6 @@ def test_a_cr_only_file_without_a_final_line_end_reads():
     assert read_csv_rows("name,model\ra,m1\rb,m2") == [
         {"name": "a", "model": "m1"},
         {"name": "b", "model": "m2"},
-    ]
-
-
-def test_a_bare_cr_in_an_unquoted_cell_ends_the_line():
-    """The way a spreadsheet reads it: the cell's text after the CR starts a new row."""
-    assert read_csv_rows("name,model\r\na\rb,m1\r\n") == [
-        {"name": "a", "model": None},
-        {"name": "b", "model": "m1"},
     ]
 
 
@@ -242,35 +245,202 @@ def test_two_overlapping_reads_never_put_the_limit_back_under_each_other(monkeyp
     assert results["second"] == [{"name": long_cell}]
 
 
-# What the csv module reads without complaint, pinned so a change in a later Python
-# shows up here rather than as a surprise in an importer.
+# --- A file that is not well formed (issue #2611) -----------------------------------------
+
+_OPEN = "a quotation mark is opened and not closed"
+_SPACE = "a space or a tab stands before the quotation mark that opens a cell"
+_BROKEN = "a carriage return inside it breaks it in two"
+_LONG = "it has text in more cells than the header line has"
+
+
+def _after(line: int) -> str:
+    return (
+        f"text follows a closing quotation mark on line {line}, "
+        "so a mark is missing or in the wrong place"
+    )
+
+
+_MALFORMED = {
+    "open, first cell of the first row": ('n,m\n"abc,m1\nb,m2\n', 2, _OPEN),
+    "open, a middle row": ('n,m\na,m1\nb,"m2\nc,m3\n', 3, _OPEN),
+    "open, last cell of the last row": ('n,m\na,m1\nb,"m2\n', 3, _OPEN),
+    "open, last cell, no last line end": ('n,m\na,m1\nb,"m2', 3, _OPEN),
+    "open, nothing after the mark": ('n,m\na,"', 2, _OPEN),
+    "open, its last mark is an escaped one": ('n,m\na,"m""', 2, _OPEN),
+    "open, in the header": ('n,"m\na,m1\n', 1, _OPEN),
+    "open, after empty lines": ('n,m\n\n\na,"m1\n', 4, _OPEN),
+    "open, after a cell of three lines": ('n,m\n"a\nb\nc",m1\nd,"m2\n', 5, _OPEN),
+    "open, crlf": ('n,m\r\na,m1\r\nb,"m2\r\n', 3, _OPEN),
+    "open, cr": ('n,m\ra,m1\rb,"m2\r', 3, _OPEN),
+    "text after a mark": ('n,m\n"ab"c,m1\n', 2, _after(2)),
+    "text after a mark, last cell, no line end": ('n,m\na,"b"c', 2, _after(2)),
+    "a space after a mark": ('n,m\n"ab" ,m1\n', 2, _after(2)),
+    "text after a mark, in the header": ('"n"x,m\na,m1\n', 1, _after(1)),
+    "open, and a later cell is quoted": ('n,m\n"abc,m1\nb,m2\nc,"m3"\n', 2, _after(4)),
+    "a mark inside a quoted cell": ('n,m\na,m1\n"19" rack",m2\n', 3, _after(3)),
+    "a space before a mark": ('n,m\na, "b"\n', 2, _SPACE),
+    "a tab before a mark": ('n,m\n\t"a",b\n', 2, _SPACE),
+    "a space before a mark, in the header": ('n, "m"\na,b\n', 1, _SPACE),
+    "a space before a mark, no other row": ('n, "m"', 1, _SPACE),
+    "a space before a mark that a comma splits": ('n,m,o,p\na, "b, c",,\n', 2, _SPACE),
+    "a carriage return in the first cell": ("n,m\r\na\rb,m1\r\n", 2, _BROKEN),
+    "a carriage return in the last cell": ("n,m\na,m1\rx\nb,m2\n", 2, _BROKEN),
+    "a carriage return in a later row": ("n,m,o\na,1,2\n\nb,1\r1,2\n", 4, _BROKEN),
+    "a carriage return, and a quoted line break": ('n,m,o\n"a\nb",1,1\nc,2\r2,2\n', 4, _BROKEN),
+    "a carriage return after a quoted one": ('n,m,o\n"a\rb",1,1\nc,2\r2,2\n', 4, _BROKEN),
+    "a carriage return in the row after one that ends in one": (
+        "n,m,o\na,1,1\rb,2\r2,2\n",
+        # The row that is whole is named: its successor, which has too few cells, may be its rest.
+        2,
+        _BROKEN,
+    ),
+    "text past the header": ("n,m\na,m1\nb,m2,extra\n", 3, _LONG),
+    "text past the header after an empty cell": ("n,m\na,m1,,extra\n", 2, _LONG),
+    "text past the header, lines counted": ('n,m\n\n"a\nb",m1\nb,m2,x\n', 5, _LONG),
+    "a line above the header": ("My devices\nn,m\na,m1\n", 2, _LONG),
+    "text under an empty first line": ("\nn,m\na,m1\n", 2, _LONG),
+}
+
+
+@pytest.mark.parametrize("case", _MALFORMED)
+def test_a_file_that_is_not_well_formed_is_refused_with_the_line_and_the_reason(case):
+    text, line, why = _MALFORMED[case]
+    with pytest.raises(HTTPException) as exc:
+        read_csv_rows(text)
+    assert exc.value.status_code == 422
+    assert exc.value.detail == CSV_MALFORMED_DETAIL.format(line=line, why=why)
+    assert exc.value.__suppress_context__ is True
+
+
+# What looks odd and is read as it is written, pinned so a change here, or in a later
+# Python, shows up as a failure rather than as a surprise in an importer.
+_READ_AS_WRITTEN = {
+    "empty": ("", []),
+    "header only": ("n,m\n", []),
+    "only line ends": ("\r\n\r\n", []),
+    "a nul": ("n,m\na\x00b,m1\n", [("a\x00b", "m1")]),
+    "a mark inside an unquoted cell": ('n,m\n19" rack,m1\n', [('19" rack', "m1")]),
+    "json in an unquoted cell": ('n,m\na,{"k": 1}\n', [("a", '{"k": 1}')]),
+    "a quoted space and mark": ('n,m\n" ""a""",", ""b"" "\n', [(' "a"', ', "b" ')]),
+    "a space before a cell with no mark": ("n,m\na, m1\n", [("a", " m1")]),
+    "unicode line separators": ("n,m\na\u2028b\x85c,m1\n", [("a\u2028b\x85c", "m1")]),
+    "a row with fewer cells": ("n,m\na\nb,m2\n", [("a", None), ("b", "m2")]),
+    "empty lines": ("n,m\n\na,m1\n\n\nb,m2\n\n", [("a", "m1"), ("b", "m2")]),
+    "cr and a short row": ("n,m\ra\rb,m2\r", [("a", None), ("b", "m2")]),
+    "cr cr lf": ("n,m\r\r\na\r\r\nb,m2\r\r\n", [("a", None), ("b", "m2")]),
+    "lf, and whole rows that end in cr": ("n,m\na,m1\rb,m2\rc,m3\n", "a1 b2 c3"),
+    "lf, and a short row that ends in cr cr lf": ("n,m\na\r\r\nb,m2\n", [("a", None), ("b", "m2")]),
+    "a cr at the end of the file": ("n,m\na,m1\nb\r", [("a", "m1"), ("b", None)]),
+    "a quoted cr in a short row": ('n,m\n"a\rb"\nc,m2\n', [("a\rb", None), ("c", "m2")]),
+}
+
+
+@pytest.mark.parametrize("case", _READ_AS_WRITTEN)
+def test_what_only_looks_malformed_is_read_as_it_is_written(case):
+    text, rows = _READ_AS_WRITTEN[case]
+    if isinstance(rows, str):
+        rows = [(n, f"m{m}") for n, m in rows.split()]
+    assert read_csv_rows(text) == [dict(zip(("n", "m"), row, strict=True)) for row in rows]
+
+
+def test_empty_cells_past_the_header_are_left_to_the_caller():
+    """A file whose lines end in separators, as some tools write them."""
+    assert read_csv_rows("n,m\na,m1,\nb,m2,, \n") == [
+        {"n": "a", "m": "m1", None: [""]},
+        {"n": "b", "m": "m2", None: ["", " "]},
+    ]
+
+
+# The characters that mean something to CSV, and some that only look as if they did.
+_CELL = "ab1 ,\"'\n\r\t;=\u00e9\u2028\ufeff\U0001f5a7"
+
+
+def _cell(chosen: random.Random) -> str:
+    if chosen.random() < 0.2:
+        return json.dumps({"k": "".join(chosen.choices(_CELL, k=4)), "l": [1, "", ", x"]})
+    return "".join(chosen.choices(_CELL, k=chosen.randrange(7)))
+
+
+def test_every_file_the_csv_module_writes_is_read_back_as_it_was():
+    """3,000 random files, written as both exporters write theirs (`csv.DictWriter` as it
+    comes) and with the other line ends and quoting, with and without a last line end."""
+    chosen = random.Random("files")
+    for _ in range(3000):
+        columns = [f"c{n}" for n in range(chosen.randrange(1, 6))]
+        rows = [
+            {column: _cell(chosen) for column in columns} for _ in range(chosen.randrange(0, 7))
+        ]
+        ending = chosen.choice(["\r\n", "\r\n", "\n", "\r"])
+        quoting = chosen.choice([csv.QUOTE_MINIMAL, csv.QUOTE_MINIMAL, csv.QUOTE_ALL])
+        out = io.StringIO(newline="")
+        writer = csv.DictWriter(out, columns, lineterminator=ending, quoting=quoting)
+        writer.writeheader()
+        writer.writerows(rows)
+        text = out.getvalue()
+        if chosen.random() < 0.3:
+            text = text.removesuffix(ending)
+        assert read_csv_rows(text) == rows, text
+
+
+def test_a_mark_left_open_anywhere_in_a_written_file_is_refused_at_its_row():
+    """A quotation mark typed before each unquoted cell of 300 random files in turn. The cells
+    do not begin with a separator or a line end: after such a cell's own mark the one left open
+    would be closed rightly, and no reading can tell."""
+    chosen = random.Random("marks")
+    tried = 0
+    for _ in range(300):
+        width = chosen.randrange(1, 5)
+        table = [[f"c{n}" for n in range(width)]]
+        for _ in range(chosen.randrange(1, 6)):
+            table.append(["x" + _cell(chosen) for _ in range(width)])
+        line = 1
+        for at, row in enumerate(table):
+            for column in range(width):
+                if any(char in row[column] for char in ',"\r\n'):
+                    continue
+                cells = [[_written(cell) for cell in line_of] for line_of in table]
+                cells[at][column] = '"' + cells[at][column]
+                with pytest.raises(HTTPException) as exc:
+                    read_csv_rows("".join(",".join(line_of) + "\r\n" for line_of in cells))
+                begins = f"Invalid CSV: the row that begins on line {line} could not be read: "
+                assert exc.value.detail.startswith(begins)
+                assert exc.value.detail[len(begins) :].startswith((_OPEN, "text follows a closing"))
+                tried += 1
+            line += len(io.StringIO(",".join(map(_written, row)), newline="").readlines())
+    assert tried > 1000
+
+
+def _written(cell: str) -> str:
+    out = io.StringIO(newline="")
+    csv.writer(out, lineterminator="").writerow([cell, ""])
+    return out.getvalue().removesuffix(",")
+
+
 @pytest.mark.parametrize(
-    ("text", "rows"),
+    "file",
     [
-        ("", []),
-        ("name,model\n", []),
-        ("name,model\na\x00b,m1\n", [{"name": "a\x00b", "model": "m1"}]),
-        ('name,model\n"abc,m1\n', [{"name": "abc,m1\n", "model": None}]),
-        ('name,model\n"abc', [{"name": "abc", "model": None}]),
-        ('name,model\nab"c,m1\n', [{"name": 'ab"c', "model": "m1"}]),
-        ('name,model\n"ab"c,m1\n', [{"name": "abc", "model": "m1"}]),
-        ("name,model\na,m1,extra\n", [{"name": "a", "model": "m1", None: ["extra"]}]),
-        ("name,model\na b\x85c,m1\n", [{"name": "a b\x85c", "model": "m1"}]),
+        lambda n: 'n,m\n"a,1\n' + "b,2\n" * n,
+        lambda n: "n,m\n" + "b,2\n" * n + '"a"x,1\n',
+        lambda n: "n,m\n" + "b,2\n" * n + "a,1,x\n",
+        lambda n: "n,m\n" + 'b," ""2"\n' * n + 'a, "1"\n',
+        lambda n: "n,m\n" + "b,2\r" * n + "a\n",
+        lambda n: 'n,m\n"' + "a," * n,
     ],
-    ids=[
-        "empty",
-        "header_only",
-        "nul",
-        "unterminated_quote",
-        "unterminated_quote_at_eof",
-        "quote_inside_unquoted_cell",
-        "text_after_a_closing_quote",
-        "extra_cell",
-        "unicode_line_separators",
-    ],
+    ids=["open", "text after", "long", "space", "return", "open in one line"],
 )
-def test_input_the_csv_module_reads_leniently(text, rows):
-    assert read_csv_rows(text) == rows
+def test_a_refusal_costs_time_in_proportion_to_the_file(file):
+    """Eight times the rows, at most sixteen times the CPU time (the best of five)."""
+
+    def best(text: str) -> float:
+        times = []
+        for _ in range(5):
+            started = time.process_time()
+            with pytest.raises(HTTPException):
+                read_csv_rows(text)
+            times.append(time.process_time() - started)
+        return min(times)
+
+    assert best(file(160_000)) < 16 * best(file(20_000))
 
 
 # --- The reader of a table whose layout is not known (issue #2608) ------------------------
@@ -316,18 +486,23 @@ def test_an_empty_line_is_a_row_of_no_cells_and_keeps_the_count():
 
 
 @pytest.mark.parametrize(
-    ("text", "line"),
+    ("text", "line", "kind"),
     [
-        ('a,b\n"c,d\ne,f\n', 2),
-        ('a,b\nc,"', 2),
-        ('"a\nb",c\n"d"e,f\n', 3),
-        ('"a" ,b', 1),
+        ('a,b\n"c,d\ne,f\n', 2, CsvMarkNotClosed),
+        ('a,b\nc,"', 2, CsvMarkNotClosed),
+        ('"a\nb",c\n"d"e,f\n', 3, CsvTextAfterMark),
+        ('"a" ,b', 1, CsvTextAfterMark),
     ],
 )
-def test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on(text, line):
+def test_a_quotation_mark_against_the_rules_names_the_line_the_row_began_on(text, line, kind):
     with pytest.raises(CsvRowUnreadable) as raised:
         read_csv_table(text, ",")
-    assert raised.value.line == line
+    assert (type(raised.value), raised.value.line) == (kind, line)
+
+
+def test_a_table_is_not_judged_by_how_many_cells_a_row_has():
+    text = "a,b\nc\rd,e,f\n"
+    assert [row.cells for row in read_csv_table(text, ",")] == [["a", "b"], ["c"], ["d", "e", "f"]]
 
 
 @pytest.mark.parametrize(
