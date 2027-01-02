@@ -1631,6 +1631,15 @@ def _set_aside(rows: list, outcome_of, frozen: bool, results: list[dict]) -> lis
     return retryable
 
 
+async def _free_to_drive(db, rows: list, outcome_of, results: list[dict]) -> list:
+    """The rows of one ledger no other pass holds now; each other one is reported `in_progress`."""
+    if not rows:
+        return []
+    free = await claimable_row_ids(db, type(rows[0]), [row.id for row in rows])
+    results.extend(outcome_of(row, "in_progress") for row in rows if row.id not in free)
+    return [row for row in rows if row.id in free]
+
+
 async def reattempt_reservation(
     reservation_id: uuid.UUID | str,
     get_db_session,
@@ -1697,23 +1706,9 @@ async def reattempt_reservation(
     # reader that says which of them are free right now.
     claims = WiringRowClaims()
     async with get_db_session() as db:
-        free_l1 = await claimable_row_ids(db, L1ConnectionAssignment, [r.id for r in retryable])
-        free_l2 = await claimable_row_ids(db, L2PortAssignment, [r.id for r in retryable_l2])
-        free_l3 = await claimable_row_ids(db, RouteAssignment, [r.id for r in retryable_l3])
-
-    for row in retryable:
-        if row.id not in free_l1:
-            results.append(_outcome(row, "in_progress"))
-    for row in retryable_l2:
-        if row.id not in free_l2:
-            results.append(_l2_outcome(row, "in_progress"))
-    for row in retryable_l3:
-        if row.id not in free_l3:
-            results.append(_l3_outcome(row, "in_progress"))
-
-    retryable = [row for row in retryable if row.id in free_l1]
-    retryable_l2 = [row for row in retryable_l2 if row.id in free_l2]
-    retryable_l3 = [row for row in retryable_l3 if row.id in free_l3]
+        retryable = await _free_to_drive(db, retryable, _outcome, results)
+        retryable_l2 = await _free_to_drive(db, retryable_l2, _l2_outcome, results)
+        retryable_l3 = await _free_to_drive(db, retryable_l3, _l3_outcome, results)
 
     # One reader per layer's pass, as the tick opens them (WIRE-ORDER-12). A layer with
     # no rows opens none: its pass would return [] before any read.
