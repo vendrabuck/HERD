@@ -96,7 +96,6 @@ class CsvRowUnreadable(Exception):
     """The row that began on ``line`` cannot be read as what it says. Raised as itself when
     the csv module refuses the row for another reason than those of the classes below."""
 
-    detail = CSV_UNREADABLE_DETAIL
     why = ""
 
     def __init__(self, line: int, reached: int | None = None) -> None:
@@ -107,14 +106,14 @@ class CsvRowUnreadable(Exception):
 
     def __str__(self) -> str:
         if not self.why:
-            return self.detail.format(line=self.reached)
-        return self.detail.format(line=self.line, why=self.why.format(reached=self.reached))
+            return CSV_UNREADABLE_DETAIL.format(line=self.reached)
+        why = self.why.format(reached=self.reached)
+        return CSV_MALFORMED_DETAIL.format(line=self.line, why=why)
 
 
 class CsvMarkNotClosed(CsvRowUnreadable):
     """A quotation mark opens a cell, and none closes it up to the end of the file."""
 
-    detail = CSV_MALFORMED_DETAIL
     why = "a quotation mark is opened and not closed"
 
 
@@ -122,7 +121,6 @@ class CsvTextAfterMark(CsvRowUnreadable):
     """Text follows the mark that closes a cell. A mark left open also reads so: the next one
     in the file closes its cell, and what was meant to be quoted follows."""
 
-    detail = CSV_MALFORMED_DETAIL
     why = (
         "text follows a closing quotation mark on line {reached}, "
         "so a mark is missing or in the wrong place"
@@ -134,7 +132,6 @@ class CsvSpaceBeforeMark(CsvRowUnreadable):
     the quotation mark that was meant to open it, so the marks would become a part of the cell,
     and a separator between them would split it."""
 
-    detail = CSV_MALFORMED_DETAIL
     why = "a space or a tab stands before the quotation mark that opens a cell"
 
 
@@ -142,14 +139,12 @@ class CsvRowBroken(CsvRowUnreadable):
     """A carriage return alone ends the row, in a file whose header line ends otherwise, and the
     row or the one after it is shorter than the header."""
 
-    detail = CSV_MALFORMED_DETAIL
     why = "a carriage return inside it breaks it in two"
 
 
 class CsvRowTooLong(CsvRowUnreadable):
     """The row has text in a cell beyond those the header line names."""
 
-    detail = CSV_MALFORMED_DETAIL
     why = "it has text in more cells than the header line has"
 
 

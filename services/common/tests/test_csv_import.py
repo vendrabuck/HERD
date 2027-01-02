@@ -123,8 +123,17 @@ def _refusing(monkeypatch, limit: int) -> None:
         ('name,model\n"a\nb\nc",m1\nabcdefghijkl,m2\n', 5),
         ("name,model\ra,m1\rabcdefghijkl,m2\r", 3),
         ('name,model\n"abcdefghijkl",m1\n', 2),
+        ('name,model\n"a\nb",abcdefghijkl\n', 3),
     ],
-    ids=["header", "first_row", "fourth_line", "after_a_multiline_cell", "cr_lines", "quoted"],
+    ids=[
+        "header",
+        "first_row",
+        "fourth_line",
+        "after_a_multiline_cell",
+        "cr_lines",
+        "quoted",
+        "last_line_of_its_row",
+    ],
 )
 def test_a_csv_error_answers_the_fixed_422_naming_the_line(monkeypatch, text, line):
     _refusing(monkeypatch, 8)
@@ -283,6 +292,7 @@ _MALFORMED = {
     "a space before a mark, in the header": ('n, "m"\na,b\n', 1, _SPACE),
     "a space before a mark, no other row": ('n, "m"', 1, _SPACE),
     "a space before a mark that a comma splits": ('n,m,o,p\na, "b, c",,\n', 2, _SPACE),
+    "a space before a mark, and so a cell too many": ('n,m\na, "b, c"\n', 2, _SPACE),
     "a carriage return in the first cell": ("n,m\r\na\rb,m1\r\n", 2, _BROKEN),
     "a carriage return in the last cell": ("n,m\na,m1\rx\nb,m2\n", 2, _BROKEN),
     "a carriage return in a later row": ("n,m,o\na,1,2\n\nb,1\r1,2\n", 4, _BROKEN),
@@ -294,6 +304,7 @@ _MALFORMED = {
         2,
         _BROKEN,
     ),
+    "a carriage return, and a cell too many": ("n,m\na\rb,m1,x\n", 2, _BROKEN),
     "text past the header": ("n,m\na,m1\nb,m2,extra\n", 3, _LONG),
     "text past the header after an empty cell": ("n,m\na,m1,,extra\n", 2, _LONG),
     "text past the header, lines counted": ('n,m\n\n"a\nb",m1\nb,m2,x\n', 5, _LONG),
@@ -322,6 +333,10 @@ _READ_AS_WRITTEN = {
     "a mark inside an unquoted cell": ('n,m\n19" rack,m1\n', [('19" rack', "m1")]),
     "json in an unquoted cell": ('n,m\na,{"k": 1}\n', [("a", '{"k": 1}')]),
     "a quoted space and mark": ('n,m\n" ""a""",", ""b"" "\n', [(' "a"', ', "b" ')]),
+    "a short row, and a quoted space and mark": (
+        'n,m\na\n" ""b""",m2\n',
+        [("a", None), (' "b"', "m2")],
+    ),
     "a space before a cell with no mark": ("n,m\na, m1\n", [("a", " m1")]),
     "unicode line separators": ("n,m\na\u2028b\x85c,m1\n", [("a\u2028b\x85c", "m1")]),
     "a row with fewer cells": ("n,m\na\nb,m2\n", [("a", None), ("b", "m2")]),
@@ -330,6 +345,7 @@ _READ_AS_WRITTEN = {
     "cr cr lf": ("n,m\r\r\na\r\r\nb,m2\r\r\n", [("a", None), ("b", "m2")]),
     "lf, and whole rows that end in cr": ("n,m\na,m1\rb,m2\rc,m3\n", "a1 b2 c3"),
     "lf, and a short row that ends in cr cr lf": ("n,m\na\r\r\nb,m2\n", [("a", None), ("b", "m2")]),
+    "an empty line that ends in cr, and a short row": ("n,m\n\ra\n", [("a", None)]),
     "a cr at the end of the file": ("n,m\na,m1\nb\r", [("a", "m1"), ("b", None)]),
     "a quoted cr in a short row": ('n,m\n"a\rb"\nc,m2\n', [("a\rb", None), ("c", "m2")]),
 }
@@ -348,6 +364,10 @@ def test_empty_cells_past_the_header_are_left_to_the_caller():
     assert read_csv_rows("n,m\na,m1,\nb,m2,, \n") == [
         {"n": "a", "m": "m1", None: [""]},
         {"n": "b", "m": "m2", None: ["", " "]},
+    ]
+    assert read_csv_rows('n,m\na,m1,\n" ""b""",m2\n') == [
+        {"n": "a", "m": "m1", None: [""]},
+        {"n": ' "b"', "m": "m2"},
     ]
 
 
