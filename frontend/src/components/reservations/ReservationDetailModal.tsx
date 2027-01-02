@@ -48,6 +48,7 @@ import { ValuesWithheldBadge } from "@/components/devices/ValuesWithheldBadge";
 import { HELD_CONTROL_CLASS, holdControl } from "@/hooks/useReadAfterAction";
 import { usePurposeCategoryEdit } from "@/hooks/usePurposeCategoryEdit";
 import { useReservationLocks } from "@/hooks/useReservationLocks";
+import { ReservationDevicesList } from "./ReservationDevicesList";
 import { ReservationInventoryTab } from "./ReservationInventoryTab";
 import { ReservationRoutesTab } from "./ReservationRoutesTab";
 import { ReservationStatusTab } from "./ReservationStatusTab";
@@ -429,22 +430,7 @@ export function ReservationDetailModal({ reservation: snapshot, deviceNames, onC
                 {reservation.topology_type}
               </span>
             </div>
-            <div>
-              <span className="text-gray-500">Devices ({reservation.device_ids.length})</span>
-              <ul className="mt-1 space-y-0.5">
-                {reservation.device_ids.map((id) => {
-                  const label = names.label(id);
-                  return (
-                    <li
-                      key={id}
-                      className={`font-mono text-xs ${label.named ? "text-gray-700" : "text-gray-500"}`}
-                    >
-                      {label.text}
-                    </li>
-                  );
-                })}
-              </ul>
-            </div>
+            <ReservationDevicesList deviceIds={reservation.device_ids} label={names.label} />
             {dynamicRequests.length > 0 && (
               <div>
                 <span className="text-gray-500">
