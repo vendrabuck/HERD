@@ -872,6 +872,7 @@ async def test_the_other_routes_answer_a_plan_without_devices_on_purpose(world, 
     assert _refusal(refine) == (409, "plan_has_no_devices") and not world.model.calls
     again = await world.client.post(f"/admin/plans/{plan['id']}/again", headers=headers())
     assert _refusal(again) == (409, "nothing_left" if is_done else "plan_not_finished")
+    assert is_done == ("To try the template again, plan it again." in again.text)
     assert len(world.inventory.requests) == asked and await _count() == 1
     listed = await _listed(world, plan)
     parts = ("id", "state", "template_name", "creates_template", "topology_type", "devices")
