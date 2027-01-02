@@ -347,15 +347,31 @@ describe("a canvas that lacks an instance takes none off", () => {
     expect(await commit(lab)).toEqual(["save", ["a", "vm1", "vm2"]]);
   });
 
+  const withoutInstances = (ids: string[]) =>
+    HttpResponse.json({ items: ids.filter((id) => !isVm(id)).map(inInventory) });
+
   it.each([
     ["inventory answers it", null],
-    ["inventory leaves it out", () => HttpResponse.json({ items: [] })],
+    ["inventory leaves it out", withoutInstances],
   ])("when its node is gone from the canvas all the same and %s", async (_when, inventory) => {
     const lab = startLab(full());
     await openEditor();
     takeOffBehindThePage("vm1");
     takeOffBehindThePage("a");
     lab.inventory = inventory;
+    expect(await commit(lab)).toEqual(["save", ["b", "vm1", "vm2"]]);
+  });
+
+  // The nodes of this lab say an id and a name alone, so only inventory tells what they are.
+  it.each([
+    ["left it out", withoutInstances],
+    ["did not answer", () => HttpResponse.json({}, { status: 503 })],
+  ])("when inventory %s as the page opened, and leaves it out of the Commit's read", async (_when, opening) => {
+    const lab = startLab(full());
+    lab.inventory = opening;
+    await openEditor();
+    await pressDelete("a", "vm1");
+    lab.inventory = withoutInstances;
     expect(await commit(lab)).toEqual(["save", ["b", "vm1", "vm2"]]);
   });
 

@@ -54,8 +54,7 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
   const heldRef = useRef(new Set<string>());
   const restoredRef = useRef(new Set<string>());
   const savedRef = useRef<ForkVersionSummary | null>(null);
-  // Every dynamic instance a canvas of this page drew, which inventory may leave out of an
-  // answer.
+  // Every dynamic instance a canvas of this page drew, known whatever inventory answers.
   const instancesRef = useRef(new Set<string>());
 
   return useMemo(() => {
@@ -144,8 +143,13 @@ export function useCanvasDevicesHeld(reservationId: string | null) {
         }
         const leaving = undrawn.filter((id) => isHeld(id) || takenOffBefore.includes(id));
         if (leaving.length === 0 || !reservation.dynamic_requests?.length) return leaving;
-        const read = (await readDevices(leaving)).filter(isInstanceDevice).map((d) => same(d.id));
-        return leaving.filter((id) => !read.includes(same(id)) && !instancesRef.current.has(same(id)));
+        // One that inventory leaves out may be an instance: it does not answer an account for
+        // those while it cannot ask who holds them. So only one it names as another kind goes.
+        const read = new Map((await readDevices(leaving)).map((d) => [same(d.id), d]));
+        return leaving.filter((id) => {
+          const device = read.get(same(id));
+          return device && !isInstanceDevice(device) && !instancesRef.current.has(same(id));
+        });
       },
     };
   }, [queryClient, reservationId]);
