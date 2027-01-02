@@ -851,6 +851,23 @@ describe("Create with AI: a confirm that takes long (AI-PLAN-31, AI-PLAN-25)", (
     expect(leaks("typed-once", client)).toEqual([]);
   });
 
+  it.each([
+    ["of a template alone", planOfTemplate(), "the template is being created"],
+    ["of both", planOfBoth(), "the template and its devices are being created"],
+  ])("one %s that is answered while it is still written is told in a toast to a person who left", async (_what, made, said) => {
+    const service = fakeService(made);
+    let open = () => {};
+    service.answers.confirm = () => new Promise<Response>((resolve) => (open = () => resolve(HttpResponse.json(writing(made)))));
+    const { user } = renderCreateWithAI(PLAN_A);
+    const confirm = await screen.findByRole("button", { name: /^Create 1 template/ });
+    if (made.devices > 0) await user.type(await passwordBox(), "typed");
+    await user.click(confirm);
+    await waitFor(() => expect(service.bodiesOf("confirm")).toHaveLength(1));
+    await user.click(screen.getByRole("link", { name: "Back to all plans" }));
+    await act(async () => open());
+    await waitFor(() => expect(toastCalls.map(([told]) => toastText(told))).toEqual([`Create with AI: ${said}.`]));
+  });
+
   it("a page opened in the middle goes on reading, and shows a problem that is known a little later", async () => {
     const service = fakeService(writing(planOfBoth()));
     vi.useFakeTimers({ shouldAdvanceTime: true });

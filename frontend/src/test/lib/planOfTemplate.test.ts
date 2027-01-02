@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import {
+  beingCreatedText,
   confirmBody,
   confirmLostElsewhereText,
   confirmLostText,
@@ -151,6 +152,11 @@ describe("what became of a plan with a new template (AI-PLAN-31)", () => {
     expect(confirmLostText(planOfTemplate())).toMatch(/^No usable answer came back, so the template may have been created\. This page keeps reading/);
     expect(confirmLostText(planOfBoth())).toMatch(/so the template and its devices may have been created\./);
     expect(confirmLostElsewhereText(planOfBoth())).toMatch(/so the template and its devices may have been created\. Open the plan/);
+    expect([plan(), planOfTemplate(), planOfBoth()].map(beingCreatedText)).toEqual([
+      "the devices are being created",
+      "the template is being created",
+      "the template and its devices are being created",
+    ]);
     expect(planGoneText(planOfTemplate())).toMatch(/look for the template in the inventory before you plan again\.$/);
   });
 

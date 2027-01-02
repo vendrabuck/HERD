@@ -268,6 +268,10 @@ export const NEW_PLAN_LOST_TEXT = answerLostText("the plan may have been made, o
 const whatIsCreated = (plan: DevicePlan) =>
   plan.new_template === undefined ? "the devices" : plan.devices === 0 ? "the template" : "the template and its devices";
 
+/** For a person who left a plan whose confirm was answered while it is still being written. */
+export const beingCreatedText = (plan: DevicePlan) =>
+  `${whatIsCreated(plan)} ${plan.new_template !== undefined && plan.devices === 0 ? "is" : "are"} being created`;
+
 const confirmLost = (what: string) => `No usable answer came back, so ${what} may have been created.`;
 
 const KEEPS_READING_TEXT =

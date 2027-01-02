@@ -4,6 +4,7 @@ import toast from "react-hot-toast";
 import { devicePlanKey, useConfirmDevicePlan } from "@/api/devicePlans";
 import { useOneSend } from "@/hooks/useOneSend";
 import {
+  beingCreatedText,
   confirmBody,
   confirmLostElsewhereText,
   confirmLostText,
@@ -49,7 +50,7 @@ export function useConfirmPlan(plan: DevicePlan, onDone: () => void, onLost: () 
         onWritten();
         if (done.problem !== null) {
           toastErrorUntilDismissed(`Create with AI: ${done.problem}`, { className: BREAK_ANYWHERE_CLASS });
-        } else toast.success(`Create with AI: ${endSummary(done) || "the devices are being created"}.`);
+        } else toast.success(`Create with AI: ${endSummary(done) || beingCreatedText(done)}.`);
       } catch (err: unknown) {
         const isLost = REFUSES_WITH_A_CODE(err);
         if (isLost) onLost();
