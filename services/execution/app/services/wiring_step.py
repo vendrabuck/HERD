@@ -248,12 +248,12 @@ async def _not_started(
 async def _is_settled_under_the_claim(
     db: AsyncSession, model, row_id: uuid.UUID | None, claims: WiringRowClaims, settle
 ) -> bool:
-    """A retried removal is checked at its own call, under the claim the pass just took, since
-    a batch is driven row by row (WIRE-LEDGER-16): True when `settle`, the layer's rule at the
-    call, released the row with no driver call, which joins `claims.superseded`. False when the
-    pass holds the row no more, and the start itself then refuses it (`_may_take`). False with
-    nothing asked when no retry drives the row: a save and a teardown make this check at the
-    row's own step."""
+    """A retried disconnect is checked at its own call, under the claim the pass just took,
+    since a batch is driven row by row (WIRE-LEDGER-16): True when `settle`, the layer's rule at
+    the call, released the row with no driver call, which joins `claims.superseded`. False when
+    the pass holds the row no more, and the start itself then refuses it (`_may_take`). False
+    with nothing asked when no retry drives the row: a save and a teardown make this check at
+    the row's own step. `start_l2_removal` asks its layer's rule inside the start."""
     if row_id is None:
         return False
     async with write_guard(db, model, row_id, claims) as writable:
@@ -410,24 +410,17 @@ async def start_l2_removal(
     the port's row on it. None when nothing may be driven (`_may_take`), and when the port has
     no such row: nothing then says that it may be in the number.
 
-    A retry's row (`row_id`) is claimed first, and two rules are asked under the claim: the
-    own-number rule (`settle_removal_if_number_held`), and that no other pass is joining the
-    port in the same number (WIRE-L2-10; the claim is given back). A save asks both at the row's
-    park, and a teardown the first, since a join that lands after its removal is owed as one
-    more."""
+    A retry's row (`row_id`) is claimed first. Then two rules are asked and the start is
+    written, all under one lock of the port's rows: that no other pass is joining the port in
+    the same number (WIRE-L2-10; the claim is given back), and the own-number rule
+    (`settle_removal_if_number_held`; the row joins `claims.superseded`). A join that lands
+    meanwhile is seen by the one rule or by the other, since its row cannot go from started to
+    `ACTIVE` between the two. A save asks both at the row's park, and a teardown the second
+    alone, since a join that lands after its removal is owed as one more."""
     model = L2PortAssignment
     res, switch = as_uuid(reservation_id), as_uuid(switch_device_id)
     va, number = as_uuid(allocation[0]), allocation[1]
     if not await claims.claim(db, model, row_id, intended="RELEASED"):
-        return None
-
-    async def _settle() -> bool:
-        row = await db.get(model, row_id, populate_existing=True)
-        return row.vlan_assignment_id == va and await settle_removal_if_number_held(
-            db, row, number, own_claim=claims.held.get(row_id)
-        )
-
-    if await _is_settled_under_the_claim(db, model, row_id, claims, _settle):
         return None
     for _round in range(LIVE_ROW_ROUNDS):
         rows = await live_rows_of_port(db, res, switch, port)
@@ -440,6 +433,12 @@ async def start_l2_removal(
         key = membership_key(row) if row is not None else ()
         if not _may_take(row, key, "RELEASED", row_id, claims, holds):
             return await _not_started(db, model, row_id, claims)
+        if row_id is not None and await settle_removal_if_number_held(
+            db, row, number, own_claim=claims.held[row_id]
+        ):
+            await db.commit()
+            claims.superseded.add(row_id)
+            return None
         step = await commit_start(
             db,
             row,

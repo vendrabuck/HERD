@@ -811,8 +811,7 @@ class WiringRowClaims:
     retry drives (as on main).
 
     `superseded` holds the release rows the pass settled with no driver call once it had
-    claimed them (`wiring_step._is_settled_under_the_claim`, WIRE-LEDGER-16); the read-back
-    reports them `superseded`.
+    claimed them (`wiring_step`, WIRE-LEDGER-16); the read-back reports them `superseded`.
 
     `left_by_error` (issue #2232) holds the rows still as loaded after their reservation's
     L2 apply raised anything but a TransientUpstreamError; the tick reports their number.

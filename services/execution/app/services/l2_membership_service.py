@@ -2212,8 +2212,8 @@ async def settle_removal_if_number_held(
     pass must not drive the removal of `vlan_id` from this row's port, False when it may.
 
     Three callers, each holding the row's lock in `db` when it calls this. A retry pass
-    (`nats_consumer._apply_one_vlan_action`) calls it for a release row it claimed, inside
-    `write_guard` under that claim, before the removal's driver call. The terminal
+    (`wiring_step.start_l2_removal`) calls it for a release row it claimed, in the transaction
+    that writes the removal's start, after it asked who else joins the port. The terminal
     teardown (`_teardown_ledger_rows`) calls it inside the `write_guard` that locks the
     row, before the row's park, for each row it would park and remove: a row that owes
     a lost join's removal (JOIN_UNDO_PENDING_REMOVAL) or a landed join's
@@ -2235,8 +2235,9 @@ async def settle_removal_if_number_held(
     as it stands. Either way the caller neither parks nor removes it. False, with
     nothing written, when `vlan_id` is None (a row with no resolvable number is never
     settled here) and when no such membership exists. A membership on the port in
-    another number does not count. The check and the removal the pass drives after a False
-    are two steps, as in the undo.
+    another number does not count. A join that is started and has not landed is no membership
+    yet: a caller that other passes' joins can meet asks for one first, under the lock of the
+    port's rows (`another_pass_drives`, WIRE-L2-10).
     """
     if vlan_id is None:
         return False

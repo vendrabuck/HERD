@@ -47,6 +47,7 @@ from sqlalchemy import delete, text, update
 from sqlalchemy.ext.asyncio import async_sessionmaker
 
 from tests._held_allocation_stage import P1, P2
+from tests._held_at_each_statement import StatementGate, ended_or_blocked
 from tests._one_pass_stage import (
     APPLIED,
     HELD,
@@ -106,15 +107,20 @@ async def makers(schema):
             await engine.dispose()
 
 
-@pytest.fixture
-async def stage(makers):
-    staged = TwoPassStage(makers[0])
-    staged.maker_of[RETRY] = makers[1]
+async def _seeded(save, retry) -> TwoPassStage:
+    """A reservation of its own, each pass on its session maker."""
+    staged = TwoPassStage(save)
+    staged.maker_of[RETRY] = retry
     await staged.seed()
-    async with makers[0]() as s:  # so no start commits before it takes its locks
+    async with save() as s:  # so no start commits before it takes its locks
         await hold_wiring_state(s, staged.a)
         await s.commit()
     return staged
+
+
+@pytest.fixture
+async def stage(makers):
+    return await _seeded(*makers)
 
 
 @pytest.mark.parametrize("order", ORDERS)
@@ -328,6 +334,47 @@ async def test_a_park_and_a_start_on_two_rows_of_one_number(makers, schema, stag
         assert started is None and parked.id == stale
         assert (await stage.facts(stale))[:2] == REMOVAL
         assert (await stage.facts(pending))[-1] is None
+
+
+# --- a join that lands beside each step of a removal in its number ---
+
+
+@pytest.mark.parametrize("channel", ["retry", "by_hand"])
+async def test_a_join_that_lands_at_any_step_of_a_removal_keeps_its_port(makers, schema, channel):
+    """The add of a save is on the wire when a retry of the port's owed removal, on another
+    allocation of the number, begins. The retry is held before its first statement or commit,
+    in the next round before its second, and so on to its last, while the switch answers the
+    add and the save records it."""
+    names = {who: f"{who}{schema[-12:]}" for who in (SAVE, RETRY)}
+    engines = {who: engine_on(PG_DSN, schema, name) for who, name in names.items()}
+    passes = [async_sessionmaker(engine, expire_on_commit=False) for engine in engines.values()]
+    wrong, settled, step, held = [], [], 0, True
+    try:
+        while held:
+            step += 1
+            stage = await _seeded(*passes)
+            owed = await stage.owes(P1, await stage.beside_n1(stage.vlan, older=False))
+            with stage.switches(), StatementGate(engines[RETRY], step) as gate:
+                add = stage.on(SAVE, "add_to_vlan", P1)
+                save = asyncio.create_task(stage.commit(P1, P2))
+                await add.until_sent()
+                removal = asyncio.create_task(getattr(stage, channel)())
+                held = await gate.until_it_stops(removal)
+                add.let_it_go()
+                await ended_or_blocked(save, makers[0], names[SAVE])
+                gate.let_go()
+                await asyncio.wait_for(asyncio.gather(removal, save), WAIT_SECONDS)
+                wrong += [(step, found) for found in await stage.left_out()]
+                settled.append((await stage.facts(owed))[0] == "RELEASED")
+                await stage.retry()
+                assert (await stage.facts(owed))[0] == "RELEASED"
+        assert wrong == []
+        # The early steps see the join recorded and settle the row, the late ones see it under
+        # way and leave the row to the next pass.
+        assert set(settled) == {True, False}
+    finally:
+        for engine in engines.values():
+            await engine.dispose()
 
 
 # --- many ports at once ---

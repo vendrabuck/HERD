@@ -10,6 +10,7 @@ answers, and what the fork asks for is so.
 
 import asyncio
 import uuid
+from contextlib import ExitStack
 from datetime import datetime, timedelta, timezone
 from unittest.mock import patch
 
@@ -17,7 +18,7 @@ import pytest
 from app.config import settings
 from app.database import Base
 from app.models.l2_port_assignment import L2PortAssignment
-from app.services import nats_consumer
+from app.services import nats_consumer, wiring_step
 from app.services.l2_membership_service import (
     JOIN_UNDO_PENDING_REMOVAL,
     LANDED_JOIN_PENDING_REMOVAL,
@@ -163,6 +164,42 @@ async def test_a_removal_waits_for_a_join_in_its_number(stage, older, number, an
         join.let_it_go()
         assert await save == APPLIED
         assert await stage.left_out() == []
+        await stage.settle()
+
+
+@pytest.mark.parametrize("lands", ["before_the_rows_are_read", "after_the_first_answer"])
+async def test_a_join_that_lands_between_two_questions_keeps_its_port(stage, lands):
+    """A retry's removal asks who joins the port and whether the port holds the number. A join
+    that lands goes from the one answer to the other, so the started join is asked for first:
+    one that lands after that answer was seen by it, and one before it holds the number."""
+    owed = await stage.owes(P1, await stage.beside_n1(stage.vlan, older=False))
+    questions = ("another_pass_drives", "settle_removal_if_number_held")
+    with stage.switches(), ExitStack() as stack:
+        join = stage.on(SAVE, "add_to_vlan", P1)
+        save = asyncio.create_task(stage.commit(P1, P2))
+
+        def _landing(name, *, before):
+            real = getattr(wiring_step, name)
+
+            async def _call(*args, **kwargs):
+                answer = None if before else await real(*args, **kwargs)
+                join.let_it_go()
+                assert await save == APPLIED
+                return await real(*args, **kwargs) if before else answer
+
+            return patch.object(wiring_step, name, new=_call)
+
+        if lands == "before_the_rows_are_read":
+            stack.enter_context(_landing("live_rows_of_port", before=True))
+        else:
+            for name in questions:
+                stack.enter_context(_landing(name, before=False))
+        await join.until_sent()
+        await stage.retry()
+        assert [call for call in stage.driven if call[1] == "remove_from_vlan"] == []
+        assert await stage.left_out() == []
+        settled = (await stage.facts(owed))[0] == "RELEASED"
+        assert settled == (lands == "before_the_rows_are_read")
         await stage.settle()
 
 
