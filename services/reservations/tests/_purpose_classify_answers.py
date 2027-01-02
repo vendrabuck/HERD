@@ -24,9 +24,10 @@ Most expected values come from the rule text in `docs/specs/reservations.md`, no
 `app/services/purpose_service.py`:
 
 - RES-PURPOSE-6: a feature-off answer (403 with the disabled marker, or 404), a
-  transient answer (429, 502, 503, 504, or a transport error other than a timeout), or
-  a 403 without the marker ends the tick and counts no attempt.
-- RES-PURPOSE-7: a timeout, any other non-200, or a 200 whose body is not a usable
+  transient answer (a 429 or a 5xx other than 500 with no `reason` of the row's own, or a
+  transport error other than a read timeout), or a 403 without the marker ends the tick and
+  counts no attempt.
+- RES-PURPOSE-7: a read timeout, any other non-200, or a 200 whose body is not a usable
   suggestion counts one attempt on that row and the tick continues.
 - RES-PURPOSE-8: a 200 whose body is a usable suggestion stores it verbatim.
 - RES-PURPOSE-13: Classify now answers 200 with the outcome word for every outcome
@@ -44,16 +45,22 @@ the object and its string `top_category`, and the classifier refuses these as we
 because the store, Postgres's `json` operators, or the response models would refuse
 them later (see `_suggestion_refusal`).
 
-The outcome words are the six `classify_purpose_one`'s docstring names: `ok`,
-`feature_off`, `forbidden`, `timeout`, `transient`, `failed`.
+The outcome words are the ten `classify_purpose_one`'s docstring names: `ok`,
+`feature_off`, `forbidden`, `timeout`, `transient`, `failed`, `unusable`,
+`model_timeout`, `owner_quota`, `request_refused`. Classify now answers the last three as
+`transient`, `transient`, and `failed`.
+
+`REFUSALS_WITH_A_REASON` holds every word of the shared `PurposeRefusal` (issue #2648), by
+hand, with the status ai-orchestrator sends it under (its own
+`tests/test_purpose_refusal_reasons.py` runs the route for each pair).
 
 Enumerated from the library rather than listed by hand, so a member added later is
 covered without an edit here: every `http.HTTPStatus` member the rules do not name is
 "any other non-200" (each sent with a well-formed suggestion body, so a status read as
-a success would store it); every subclass of `httpx.TimeoutException` defined in the
-`httpx` package is a timeout; every other subclass of `httpx.TransportError` defined
-in the `httpx` package, plus `ProbeTransportError`, is a transport error other than a
-timeout.
+a success would store it); every member above 500 is an answer of something in between;
+every subclass of `httpx.RequestError` defined in the `httpx` package, plus
+`ProbeTransportError`, says that nothing could be asked or that nobody knows, except
+`httpx.ReadTimeout`, the one timeout of a request that was sent whole.
 
 Kept out of the test files so the single-row tests, the sweep tests, and the
 Classify now tests run over the same table.
@@ -68,12 +75,41 @@ from datetime import datetime, timezone
 
 import httpx
 
-OUTCOME_WORDS = frozenset({"ok", "feature_off", "forbidden", "timeout", "transient", "failed"})
+OUTCOME_WORDS = frozenset(
+    {
+        "ok",
+        "feature_off",
+        "forbidden",
+        "timeout",
+        "transient",
+        "failed",
+        "unusable",
+        "model_timeout",
+        "owner_quota",
+        "request_refused",
+    }
+)
 
 # The outcomes RES-PURPOSE-6 says end the tick.
 TICK_ENDING = frozenset({"feature_off", "transient", "forbidden"})
-# The outcomes RES-PURPOSE-7 says count one attempt on the row.
-COUNTS_AN_ATTEMPT = frozenset({"timeout", "failed"})
+# The outcomes RES-PURPOSE-7 says count one attempt on the row. `owner_quota` is in neither
+# set: the row waits, and the rows of other owners are asked for. Nor is `request_refused`: the
+# sweep counts it when the tick ends, if the provider answered for another row of it.
+COUNTS_AN_ATTEMPT = frozenset({"timeout", "failed", "unusable", "model_timeout"})
+
+# Every (reason, status) ai-orchestrator's internal route refuses with, and the outcome.
+REFUSALS_WITH_A_REASON = (
+    ("answer_unusable", 502, "unusable"),
+    # The model answered, and the retry did not reach the provider.
+    ("answer_unusable", 503, "unusable"),
+    ("answer_cut", 502, "unusable"),
+    ("model_timeout", 502, "model_timeout"),
+    ("owner_quota", 429, "owner_quota"),
+    ("request_refused", 502, "request_refused"),
+    ("not_configured", 503, "transient"),
+    ("provider_unreachable", 503, "transient"),
+    ("provider_error", 502, "transient"),
+)
 
 SUGGESTION_BODY = {
     "distribution": [
@@ -123,8 +159,9 @@ LEGACY_FEATURE_OFF_DETAIL = "Purpose classification is disabled"
 
 # The status codes RES-PURPOSE-6 and RES-PURPOSE-8 name; every other status is
 # "any other non-200" (RES-PURPOSE-7).
-_NAMED_STATUSES = frozenset({200, 403, 404, 429, 502, 503, 504})
-TRANSIENT_STATUSES = (429, 502, 503, 504)
+# 521 and 599 are no members of `http.HTTPStatus`; proxies send such codes.
+TRANSIENT_STATUSES = (429, *(s.value for s in http.HTTPStatus if s > 500), 521, 599)
+_NAMED_STATUSES = frozenset({200, 403, 404, *TRANSIENT_STATUSES})
 
 
 class ProbeTransportError(httpx.TransportError):
@@ -150,16 +187,10 @@ def _defined_in_httpx(cls: type) -> bool:
     return cls.__module__ == "httpx" or cls.__module__.startswith("httpx.")
 
 
-def _timeout_classes() -> list[type]:
-    return [c for c in _subclasses(httpx.TimeoutException) if _defined_in_httpx(c)]
-
-
-def _non_timeout_transport_classes() -> list[type]:
-    timeouts = set(_subclasses(httpx.TimeoutException))
-    named = [
-        c for c in _subclasses(httpx.TransportError) if c not in timeouts and _defined_in_httpx(c)
-    ]
-    return [*named, ProbeTransportError]
+def _nothing_asked_classes() -> list[type]:
+    """Every way the call can raise but the read timeout."""
+    named = [c for c in _subclasses(httpx.RequestError) if _defined_in_httpx(c)]
+    return [c for c in named if c is not httpx.ReadTimeout] + [ProbeTransportError]
 
 
 @dataclass(frozen=True)
@@ -178,6 +209,11 @@ class Answer:
     @property
     def counts_attempt(self) -> bool:
         return self.outcome in COUNTS_AN_ATTEMPT
+
+    @property
+    def classify_now_word(self) -> str:
+        words = {"model_timeout": "transient", "owner_quota": "transient"}
+        return {**words, "request_refused": "failed"}.get(self.outcome, self.outcome)
 
 
 def _response(status: int, **kwargs) -> Callable[[], httpx.Response]:
@@ -336,6 +372,32 @@ def _answers() -> list[Answer]:
         Answer(f"{code}-transient", _response(code, text="unavailable"), "transient")
         for code in TRANSIENT_STATUSES
     ]
+    cases += [
+        Answer(
+            f"{status}-{reason}",
+            _response(status, json={"detail": "refused", "reason": reason}),
+            outcome,
+        )
+        for reason, status, outcome in REFUSALS_WITH_A_REASON
+    ]
+    # No word of ours, whatever stands in its place: an orchestrator of before issue #2648
+    # sends none, and one newer than this service may send a word it does not know.
+    cases += [
+        Answer(f"502-{name}", _response(502, **body), "transient")
+        for name, body in {
+            "no-reason": {"json": {"detail": "AI classification failed"}},
+            "unknown-reason": {"json": {"detail": "x", "reason": "a_later_word"}},
+            "reason-of-another-case": {"json": {"detail": "x", "reason": "ANSWER_CUT"}},
+            "reason-null": {"json": {"detail": "x", "reason": None}},
+            "reason-list": {"json": {"detail": "x", "reason": ["answer_cut"]}},
+            "reason-object": {"json": {"detail": "x", "reason": {"answer_cut": 1}}},
+            "reason-inside-the-detail": {"json": {"detail": {"reason": "answer_cut"}}},
+            "a-sentence-that-names-it": {"json": {"detail": "answer_cut"}},
+            "body-is-a-list": {"json": ["answer_cut"]},
+            "body-is-the-word": {"json": "answer_cut"},
+            "body-is-deep": {"content": b"[" * DEEP + b"]" * DEEP},
+        }.items()
+    ]
     # Each carries a well-formed suggestion body, so a status read as a success
     # (any 2xx, say) would store it rather than fail on the body.
     cases += [
@@ -343,10 +405,9 @@ def _answers() -> list[Answer]:
         for s in http.HTTPStatus
         if s.value not in _NAMED_STATUSES
     ]
-    cases += [Answer(f"raise-{c.__name__}", _raise(c), "timeout") for c in _timeout_classes()]
+    cases.append(Answer("raise-ReadTimeout", _raise(httpx.ReadTimeout), "timeout"))
     cases += [
-        Answer(f"raise-{c.__name__}", _raise(c), "transient")
-        for c in _non_timeout_transport_classes()
+        Answer(f"raise-{c.__name__}", _raise(c), "transient") for c in _nothing_asked_classes()
     ]
     return cases
 

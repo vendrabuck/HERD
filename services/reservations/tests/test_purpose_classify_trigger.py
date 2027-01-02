@@ -166,7 +166,7 @@ async def test_trigger_200_ok_stores_suggestion():
 @pytest.mark.asyncio
 async def test_trigger_200_timeout_bumps_attempts():
     rid = await _insert()
-    call = AsyncMock(side_effect=httpx.TimeoutException("timed out"))
+    call = AsyncMock(side_effect=httpx.ReadTimeout("timed out"))
     with patch("app.services.purpose_service.call_service", call):
         async with _client_as(ADMIN_ID) as ac:
             resp = await ac.post(f"/admin/purpose-review/{rid}/classify")
@@ -326,7 +326,8 @@ async def test_trigger_answers_the_outcome_word_for_every_answer(answer):
     """RES-PURPOSE-13 over every answer class in `tests/_purpose_classify_answers.py`:
     Classify now answers 503 `{"error": "purpose_classification_disabled"}` for a
     feature-off answer and 200 with exactly the reservation id, the rule's outcome
-    word, and the stored suggestion (null unless one was stored) for every other. The
+    word (`transient` for a model that ran out of time and for the owner's quota), and the
+    stored suggestion (null unless one was stored) for every other. The
     row's attempt count moves by one exactly where RES-PURPOSE-7 counts an attempt,
     and a second eligible row is left as it was."""
     bystander = await _insert(purpose_classify_requested_at=NOW - timedelta(minutes=30))
@@ -344,7 +345,7 @@ async def test_trigger_answers_the_outcome_word_for_every_answer(answer):
         assert resp.status_code == 200, resp.text
         assert resp.json() == {
             "reservation_id": str(rid),
-            "outcome": answer.outcome,
+            "outcome": answer.classify_now_word,
             "purpose_suggestion": answer.stores,
         }
     call.assert_awaited_once()

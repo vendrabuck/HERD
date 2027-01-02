@@ -82,8 +82,6 @@ services/execution/app/services/nats_consumer.py::_reconcile_l2_memberships 114 
 
 services/execution/app/services/nats_consumer.py::_reconcile_l3_adjacency 146 36 122041ab
 
-services/execution/app/services/nats_consumer.py::_release_orphaned_allocations 104 21 6b776684
-
 services/execution/app/services/nats_consumer.py::_teardown_attempt 145 18 fa71e9dd
 
 services/execution/app/services/nats_consumer.py::_teardown_ledger_rows 177 55 c2343785
@@ -111,8 +109,6 @@ services/inventory/app/routers/apply_jobs.py::_validate_reservation_for_job 67 2
 services/inventory/app/services/inventory_service.py::validate_field_data 55 22 9c5e1392
 
 services/reservations/app/routers/reservations.py::get_my_reservations 115 9 7486b8dd
-
-services/reservations/app/services/purpose_service.py::classify_purpose_one 142 15 b3896de1
 
 services/reservations/app/services/reporting_service.py::report_to_csv 107 21 5d836e98
 

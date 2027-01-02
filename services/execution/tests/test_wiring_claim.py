@@ -81,6 +81,7 @@ from app.services.wiring_claim import (
     claim_budget,
     claimable_row_ids,
     l3_call_margin,
+    one_call_margin,
     write_guard,
 )
 from app.services.wiring_retry_service import reattempt_reservation
@@ -426,6 +427,19 @@ def test_the_l3_margin_covers_a_call_and_its_result_and_is_shorter_than_a_claim(
                 margin = l3_call_margin() // timedelta(milliseconds=1)
                 assert margin == max(2 * call, call + 60_000), timeout
                 assert margin < claim_budget() // timedelta(milliseconds=1), timeout
+
+
+@pytest.mark.parametrize("install", [False, True])
+def test_a_delete_s_margin_is_one_call_and_is_left_after_any_login(install):
+    """At every driver timeout (WIRE-VLAN-14): the margin is one call at its worst with its
+    allowance, 91.6 s at the defaults, and a hold of one claim budget has more than that left
+    after a login at its worst."""
+    with patch.object(settings, "allow_driver_pip_install", install):
+        for timeout in range(1, 3601):
+            with patch.object(settings, "execution_timeout_seconds", timeout):
+                call = _worst_case_action_ms(timeout) + ALLOWANCE_MS + install * INSTALL_MS
+                assert one_call_margin() == timedelta(milliseconds=call), timeout
+                assert claim_budget() > one_call_margin() + timedelta(milliseconds=call), timeout
 
 
 # --- A claimed row is invisible to the other channel's per-tick select --------

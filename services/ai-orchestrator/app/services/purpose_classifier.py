@@ -11,6 +11,7 @@ the caller, never a fixed enum baked in here.
 from __future__ import annotations
 
 import logging
+import math
 from typing import TYPE_CHECKING, Any
 
 from app.services.llm_provider import AIError, ToolSchema, Usage
@@ -89,8 +90,8 @@ def normalize_distribution(raw: dict[str, Any], categories: list[str]) -> dict[s
     ensures every supplied category appears (missing ones get 0.0 and sort
     last), and caps the rationale at RATIONALE_CHAR_CAP characters. Returns
     None when there is nothing usable to normalize (no recognized category,
-    or every recognized score is non-positive), which the caller treats as
-    a retry-then-502 case.
+    every recognized score is non-positive, or the scores have no finite sum),
+    which the caller treats as a retry-then-502 case.
     """
     raw_distribution = raw.get("distribution")
     if not isinstance(raw_distribution, list):
@@ -102,16 +103,16 @@ def normalize_distribution(raw: dict[str, Any], categories: list[str]) -> dict[s
         if not isinstance(item, dict):
             continue
         category = item.get("category")
-        if category not in known:
+        if not isinstance(category, str) or category not in known:
             continue
         try:
             probability = float(item.get("probability", 0))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         scores[category] = max(0.0, probability)
 
     total = sum(scores.values())
-    if total <= 0:
+    if total <= 0 or not math.isfinite(total):
         return None
 
     ordered = sorted(scores.items(), key=lambda kv: kv[1], reverse=True)
@@ -143,13 +144,13 @@ async def classify_purpose(
                 categories=categories, signals_block=signals_block
             )
         except AIError as exc:
-            # Issue #1034: carry earlier attempts' tokens (and any the failing
-            # call reported) on the error the route maps.
-            spent = Usage()
-            spent.add(total_usage)
-            if exc.usage is not None:
-                spent.add(exc.usage)
-            exc.usage = spent
+            # Issue #1034: carry an earlier attempt's tokens (and any the failing
+            # call reported) on the error the route maps. With no earlier attempt the
+            # error stays as it is: its `usage` is None only when no request was answered.
+            if attempt > 1:
+                if exc.usage is not None:
+                    total_usage.add(exc.usage)
+                exc.usage = total_usage
             raise
         total_usage.add(usage)
         normalized = normalize_distribution(raw, categories)

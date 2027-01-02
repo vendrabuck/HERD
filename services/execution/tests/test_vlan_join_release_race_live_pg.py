@@ -940,7 +940,9 @@ async def test_the_trim_reads_and_writes_in_one_critical_section(
         trim_engine, _ = tagged("trim")
         writer_engine, writer_app = tagged("writer")
         ts = pending.session(_gated_maker(trim_engine, gate))
-        trim = pending.task(vlan_service.trim_allocation_definitions(ts, alloc, [deleted]))
+        trim = pending.task(
+            vlan_service.settle_deletes(ts, alloc, [deleted], vlan_service.NumberHold(None))
+        )
         await asyncio.wait_for(gate.inside.wait(), COORDINATION_TIMEOUT)
 
         async def _append():

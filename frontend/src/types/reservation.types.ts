@@ -660,7 +660,13 @@ export interface WiringRetryResponse {
 // UI in issue #822). The endpoint answers 200 for every classifier outcome;
 // `outcome` says whether the attempt produced a suggestion. The disabled
 // feature (503) and the two 409 refusals arrive as errors, not as outcomes.
-export type PurposeClassifyOutcome = "ok" | "timeout" | "transient" | "failed" | "forbidden";
+export type PurposeClassifyOutcome =
+  | "ok"
+  | "timeout"
+  | "transient"
+  | "failed"
+  | "unusable"
+  | "forbidden";
 
 export interface PurposeClassifyResponse {
   reservation_id: string;
