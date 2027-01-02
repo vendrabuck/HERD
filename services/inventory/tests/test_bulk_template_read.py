@@ -41,12 +41,12 @@ SECTIONS = [
     }
 ]
 CHANGED = (
-    "template 'Leaf' was changed after it was read for this row; plan the row again on the "
-    "template as it is now"
+    "the row names template 'Leaf', and the template that was read for it was changed since; "
+    "plan the row again on the template as it is now"
 )
 GONE = (
-    "the template that was read for this row, 'Leaf', does not exist any more; plan the row "
-    "again on another template"
+    "the row names template 'Leaf', and the template that was read for it does not exist any "
+    "more; plan the row again on another template"
 )
 ANOTHER = (
     "the row names template {name!r}, which is not the template that was read for it; plan the "
@@ -262,6 +262,22 @@ async def test_a_row_that_names_another_template_is_refused_and_the_others_are_n
         ("reject", ANOTHER.format(name="None such")),
     ]
     assert set(await _devices()) == {"old", "b"}
+
+
+@pytest.mark.parametrize("is_gone", [False, True], ids=["changed", "gone"])
+async def test_a_reason_never_says_that_the_template_a_row_names_is_the_one_read(
+    client, leaf, is_gone
+):
+    """`Spine` is as it was, and the reason of a row that names it says that of `Leaf`, not of
+    `Spine`: the id and the version are judged before the name."""
+    await _change(leaf, description="x")
+    read = _read(uuid.uuid4() if is_gone else leaf)
+    [(action, reason)] = _ends(await _import(client, [_row("a", template_name="Spine")], **read))
+    its = "does not exist any more" if is_gone else "was changed since"
+    assert action == "reject"
+    assert reason.startswith(
+        f"the row names template 'Spine', and the template that was read for it {its};"
+    )
 
 
 async def test_the_other_refusals_of_a_row_stay_what_they_were(client, leaf):

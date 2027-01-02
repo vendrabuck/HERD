@@ -377,8 +377,8 @@ async def test_a_file_that_names_its_template_is_written_only_while_that_has_not
         for dry_run in ("true", "false"):
             assert end(await send(second, before, dry_run=dry_run)) == (
                 "reject",
-                f"template '{body['name']}' was changed after it was read for this row; plan "
-                "the row again on the template as it is now",
+                f"the row names template '{body['name']}', and the template that was read for it "
+                "was changed since; plan the row again on the template as it is now",
             )
         half = await admin_client.post(
             "/inventory/devices/import",

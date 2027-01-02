@@ -197,14 +197,16 @@ DEVICE_ON_ANOTHER_TEMPLATE_REASON = (
 
 # The rows of a device import that names the template it was made from (`TemplateRead`),
 # where that template is not the one the row would be written on. `{name!r}` is the row's
-# `template_name`. Each ends with what to do: a page shows the reason as it is.
+# `template_name`, which can be another template's: the first two say only that the row names
+# it, never that it is the one that changed. Each ends with what to do: a page shows the
+# reason as it is.
 TEMPLATE_CHANGED_REASON = (
-    "template {name!r} was changed after it was read for this row; plan the row again on the "
-    "template as it is now"
+    "the row names template {name!r}, and the template that was read for it was changed since; "
+    "plan the row again on the template as it is now"
 )
 TEMPLATE_GONE_REASON = (
-    "the template that was read for this row, {name!r}, does not exist any more; plan the row "
-    "again on another template"
+    "the row names template {name!r}, and the template that was read for it does not exist any "
+    "more; plan the row again on another template"
 )
 ANOTHER_TEMPLATE_READ_REASON = (
     "the row names template {name!r}, which is not the template that was read for it; plan the "

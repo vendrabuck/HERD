@@ -125,12 +125,12 @@ def template(**changes: Any) -> dict[str, Any]:
 
 # Inventory's reasons for a row whose template is not the one the import names (INV-BULK-34).
 CHANGED_SINCE = (
-    "template '{name}' was changed after it was read for this row; plan the row again on the "
-    "template as it is now"
+    "the row names template '{name}', and the template that was read for it was changed since; "
+    "plan the row again on the template as it is now"
 )
 GONE_SINCE = (
-    "the template that was read for this row, '{name}', does not exist any more; plan the row "
-    "again on another template"
+    "the row names template '{name}', and the template that was read for it does not exist any "
+    "more; plan the row again on another template"
 )
 ONE_TEMPLATE = {"template": 1, "devices": 0, "groups": 0}
 DRIVER_ID = "d21e0000-0000-4000-8000-000000000001"

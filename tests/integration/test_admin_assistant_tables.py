@@ -196,8 +196,8 @@ async def test_a_template_changed_while_its_devices_are_written_gets_no_more_of_
     assert 0 < created < 500
     refused = (
         "refused",
-        f"template '{template['name']}' was changed after it was read for this row; plan the "
-        "row again on the template as it is now",
+        f"the row names template '{template['name']}', and the template that was read for it was "
+        "changed since; plan the row again on the template as it is now",
     )
     ends = [(row["result"], row["reason"]) for row in done["rows"]]
     assert ends == [("created", None)] * created + [refused] * (500 - created)
