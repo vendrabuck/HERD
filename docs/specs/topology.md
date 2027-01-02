@@ -3689,7 +3689,7 @@ reservation's fork opens read-only.
   Pinned by: `frontend/src/test/pages/TopologyEditorCommitDeviceSet.test.tsx` (`%s, which the canvas does not hold (issue #2320)`, `a device the person took off the canvas leaves the reservation (issue #2320)`, `a device the person did not take off stays (issue #2320)`, `a Commit that would leave no device is refused before anything is sent`); `tests/integration/test_device_set_patch_wiring.py` (`test_a_device_added_again_joined_after_the_version_that_draws_it`); `tests/integration/test_dynamic_resources.py` (`test_an_instance_a_commits_canvas_lacks_stays_booked_and_drawn`); `tests/e2e/test_live_edit_removal_playwright.py` (`test_a_booked_device_the_canvas_never_drew_stays_through_a_commit`); `tests/e2e/test_live_edit_older_canvas_playwright.py` (`test_an_instance_committed_in_another_tab_stays_when_an_older_canvas_is_committed`)
 - **TOPO-INST-4.** In live edit no Commit takes a dynamic instance off the reservation, since
   that destroys the machine; only Edit Resources does (issue #2652).
-  - Delete leaves the node of an instance the reservation holds where it is, with the lines only
+  - Delete leaves the node of an instance the reservation booked and holds where it is, with the lines only
     it would have taken, and takes the rest of the selection. The toast reads `<name> stays on
     the canvas: this reservation made it, and only Edit Resources on the reservation gives it
     up.`, or for several `<n> dynamic instances stay on the canvas: this reservation made them,

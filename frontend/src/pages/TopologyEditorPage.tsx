@@ -768,7 +768,9 @@ function TopologyEditorInner() {
     (node: Node<CanvasNodeData>) =>
       isLiveEdit &&
       isInstanceNode(node) &&
-      (liveReservation?.device_ids.includes((node.data as DeviceNodeData).device.id) ?? true),
+      (liveReservation === null ||
+        (!!liveReservation.dynamic_requests?.length &&
+          liveReservation.device_ids.includes((node.data as DeviceNodeData).device.id))),
     [isLiveEdit, liveReservation],
   );
   const handleBeforeDelete = useCallback<OnBeforeDelete<Node<CanvasNodeData>, RenderEdge>>(

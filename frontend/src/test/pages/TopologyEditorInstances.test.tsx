@@ -63,9 +63,11 @@ interface Start {
   /** False: a server that stores a canvas as it was sent, without the instances it lacks. */
   draws?: boolean;
   topology?: string | null;
+  /** How many dynamic requests it has; one for each instance when not given. */
+  requests?: number;
 }
 
-function startLab({ booked, draft, saved, draws = true, topology = null }: Start) {
+function startLab({ booked, draft, saved, draws = true, topology = null, requests }: Start) {
   const lab = {
     booked: [...booked],
     draft,
@@ -87,7 +89,7 @@ function startLab({ booked, draft, saved, draws = true, topology = null }: Start
     owner_name: "u",
     device_ids: lab.booked,
     device_added_at: Object.fromEntries(lab.booked.map((id) => [id, AT])),
-    dynamic_requests: booked.filter(isVm).map((id) => ({ id: `r-${id}`, template_id: "t" })),
+    dynamic_requests: booked.filter(isVm).slice(0, requests).map((id) => ({ id: `r-${id}`, template_id: "t" })),
     topology_id: topology,
     topology_type: "PHYSICAL",
     purpose: "p",
@@ -284,6 +286,14 @@ describe("Delete", () => {
     await pressDelete("a");
     expect(onScreen()).toEqual(["b", "vm1", "vm2"]);
     expect(errorTexts()).toEqual([]);
+  });
+
+  it("takes a device of that kind from a reservation that booked no instance", async () => {
+    const lab = startLab({ ...full(), requests: 0 });
+    await openEditor();
+    await pressDelete("vm1");
+    expect(onScreen()).toEqual(["a", "b", "vm2"]);
+    expect(await commit(lab)).toEqual(["save", ["a", "b", "vm2"]]);
   });
 
   it("takes an instance the reservation does not hold any more", async () => {
