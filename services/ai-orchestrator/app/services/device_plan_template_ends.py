@@ -82,7 +82,8 @@ TEMPLATE_UNREAD_TEXT = (
 # import has refused every row that came after the change.
 TEMPLATE_CHANGED_MEANWHILE_TEXT = (
     "Somebody changed, renamed, or deleted the new template after HERD created it. This plan "
-    "created no device on it after that. Check the template before you plan more devices on it."
+    "created no device on it after that. Check the template and the devices this plan created "
+    "on it before you plan more."
 )
 
 # What the devices of the plan say when they were not tried because of their template.
