@@ -2,6 +2,7 @@ import { useState, type Dispatch, type SetStateAction } from "react";
 import { onlineManager, useQueryClient } from "@tanstack/react-query";
 import type { Node } from "@xyflow/react";
 import toast from "react-hot-toast";
+import { fetchDevicesByIds } from "@/api/inventory";
 import {
   readReservationAgain,
   readReservationDeviceIds,
@@ -20,6 +21,7 @@ import {
   COMMIT_MAY_BE_STORED_TEXT,
   COMMIT_MAY_BE_STORED_TOAST_ID,
   COMMIT_WITHOUT_NEW_DEVICES_TEXT,
+  DEVICES_UNREAD_COMMIT_TEXT,
   NO_DEVICE_COMMIT_TEXT,
   OFFLINE_COMMIT_TEXT,
   OFFLINE_COMMIT_TOAST_ID,
@@ -151,10 +153,18 @@ async function devicesTakenOff(commit: Commit): Promise<string[] | null> {
   let removed: string[];
   let unread = COMMITTED_CANVAS_UNREAD_TEXT;
   try {
-    removed = await devicesHeld.takenOff(reservation, deviceIds, () => {
-      unread = RESERVATION_UNREAD_COMMIT_TEXT;
-      return commit.readReservation();
-    });
+    removed = await devicesHeld.takenOff(
+      reservation,
+      deviceIds,
+      () => {
+        unread = RESERVATION_UNREAD_COMMIT_TEXT;
+        return commit.readReservation();
+      },
+      (ids) => {
+        unread = DEVICES_UNREAD_COMMIT_TEXT;
+        return fetchDevicesByIds(ids);
+      },
+    );
   } catch {
     toast.error(unread);
     return null;

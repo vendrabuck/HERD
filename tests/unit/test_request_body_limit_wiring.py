@@ -230,6 +230,7 @@ LARGE_JSON_ROUTES = {
     ("cabling", "POST", "/templates"): LARGE_JSON_BODY_BYTES,
     ("cabling", "PUT", "/templates/{template_id}"): LARGE_JSON_BODY_BYTES,
     ("cabling", "POST", "/connections/bulk"): LARGE_JSON_BODY_BYTES,
+    ("cabling", "POST", "/internal/forks"): LARGE_JSON_BODY_BYTES,
     ("cabling", "PUT", "/internal/forks/{reservation_id}/canvas"): LARGE_JSON_BODY_BYTES,
     ("cabling", "POST", "/internal/forks/{reservation_id}/save"): LARGE_JSON_BODY_BYTES,
     ("execution", "POST", "/execute"): LARGE_JSON_BODY_BYTES,
@@ -323,9 +324,6 @@ UNBOUNDED_AT_THE_DEFAULT = {
     ("auth", "POST", "/admin/federated-identities/rewrite-issuer"): "two issuer URLs and a flag",
     ("auth", "PUT", "/users/{user_id}/federated-identity"): "an issuer, a subject, and an id",
     ("auth", "POST", "/tokens/exchange"): "one token",
-    ("cabling", "POST", "/internal/forks"): (
-        "reservations' bounded call: three ids and at most 250 member device ids (11 KB)"
-    ),
     ("cabling", "POST", "/internal/forks/{reservation_id}/prune-devices"): (
         "reservations' bounded call: at most 250 device ids (10 KB)"
     ),
@@ -740,9 +738,17 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("transport", "the cabling fork forwarder; its callers are classified"),
     (
         "services/reservations/app/services/reservation_service.py",
-        "_create_reservation_fork.send",
+        "_create_reservation_fork.post",
         'post POST f"{settings.cabling_service_url}/internal/forks"',
-    ): ("bounded", (11000, "three ids, a number, and at most 250 member device ids")),
+    ): (
+        "bounded",
+        (
+            None,
+            "at most 250 member device ids, and for each of at most 50 instances an id, two "
+            "names of at most 255 characters, and two fixed values (under 130 KB), to a route "
+            "that takes LARGE_JSON_BODY_BYTES",
+        ),
+    ),
     (
         "services/reservations/app/services/reservation_service.py",
         "_execution_wiring_call",
@@ -755,9 +761,17 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
     ): ("bounded", (10000, "a reservation's device ids, at most 250")),
     (
         "services/reservations/app/services/reservation_service.py",
-        "_lazy_create_reservation_fork.send",
+        "_lazy_create_reservation_fork.post",
         "_cabling_fork_call POST /internal/forks",
-    ): ("bounded", (11000, "three ids, a number, and at most 250 member device ids")),
+    ): (
+        "bounded",
+        (
+            None,
+            "at most 250 member device ids, and for each of at most 50 instances an id, two "
+            "names of at most 255 characters, and two fixed values (under 130 KB), to a route "
+            "that takes LARGE_JSON_BODY_BYTES",
+        ),
+    ),
     (
         "services/reservations/app/services/reservation_service.py",
         "_prune_removed_devices_from_fork.send",

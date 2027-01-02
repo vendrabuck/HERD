@@ -1,6 +1,6 @@
 import type { Node } from "@xyflow/react";
 import type { CanvasNodeData, DeviceNodeData } from "@/types/topology.types";
-import { isDeviceNode, isDynamicPlaceholder, isNetworkElement } from "@/lib/canvasNodes";
+import { isDeviceNode, isDynamicPlaceholder, isInstanceNode, isNetworkElement } from "@/lib/canvasNodes";
 import {
   UNKNOWN_DEVICE_LABEL,
   UNKNOWN_TEMPLATE_LABEL,
@@ -30,7 +30,7 @@ export interface ConnectionRefusal {
  * toolbar's "Connect selected" (which shows it as the button's disabled
  * reason), so the keyboard path can never allow a pair the pointer path
  * refuses, or the reverse. Checked in this order: a dynamic placeholder on
- * either end, two network elements, a node with no device, and two devices of
+ * either end, a dynamic instance on either end, two network elements, a node with no device, and two devices of
  * different topology types. A device and a network element are allowed (the
  * attach dialog, ADR 0012), as are two devices of one topology type (the
  * wiring dialog).
@@ -41,8 +41,14 @@ export function connectionRefusal(
 ): ConnectionRefusal | null {
   if (isDynamicPlaceholder(source) || isDynamicPlaceholder(target)) {
     return {
-      message: "Dynamic placeholders have no ports until the reservation activates",
+      message: "Dynamic placeholders have no ports, so no line can be drawn to one",
       toastId: "dynamic-placeholder",
+    };
+  }
+  if (isInstanceNode(source) || isInstanceNode(target)) {
+    return {
+      message: "Dynamic instances have no ports, so no line can be drawn to one",
+      toastId: "dynamic-instance",
     };
   }
   if (isNetworkElement(source) && isNetworkElement(target)) {

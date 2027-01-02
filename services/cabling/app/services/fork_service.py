@@ -41,6 +41,7 @@ cable; it is not this module's concern.
 import copy
 import logging
 import uuid
+from collections.abc import Sequence
 
 from fastapi import HTTPException
 from herd_common.fork_parent import FORK_PARENT_VERSION_GONE_ERROR
@@ -55,9 +56,15 @@ from app.models.fork import (
     ReservationFork,
 )
 from app.models.topology import Topology, TopologyVersion
+from app.schemas.fork import InstanceDevice
 from app.services.canvas_nodes import strip_device_nodes
 from app.services.canvas_shape import require_readable_canvas
 from app.services.fork_device_set import take_device_set
+from app.services.fork_instances import (
+    canvas_with_instances,
+    draw_in_existing_fork,
+    keep_instances,
+)
 from app.services.fork_save_service import (
     PATH_CHOICE_ATTEMPTS,
     RestartPathChoice,
@@ -175,6 +182,7 @@ async def create_fork(
     member_device_ids: set[uuid.UUID],
     created_by: str = "system",
     device_set_number: int | None = None,
+    instances: Sequence[InstanceDevice] = (),
 ) -> ReservationFork:
     """Create (or return the existing) fork for a reservation.
 
@@ -212,11 +220,42 @@ async def create_fork(
 
     ``device_set_number`` is that of the set ``member_device_ids`` is; a lower one than
     cabling was told refuses the create (``fork_device_set``), also of a first fork.
-    """
-    existing = await _fork_of(db, reservation_id)
-    if existing is not None:
-        return existing
 
+    ``instances`` are the members a dynamic request made, which no parent draws: the new
+    fork draws them, and so does the draft of one that exists (``fork_instances``).
+    """
+    fork, made = await _fork_of(db, reservation_id), False
+    if fork is None:
+        fork, made = await _make_fork(
+            db,
+            reservation_id,
+            parent_topology_id,
+            parent_version_id,
+            member_device_ids,
+            created_by,
+            device_set_number,
+            instances,
+        )
+    if instances and not made:
+        await draw_in_existing_fork(
+            db, reservation_id, instances, member_device_ids, device_set_number
+        )
+        await db.refresh(fork)
+    return fork
+
+
+async def _make_fork(
+    db: AsyncSession,
+    reservation_id: uuid.UUID,
+    parent_topology_id: uuid.UUID | None,
+    parent_version_id: uuid.UUID | None,
+    member_device_ids: set[uuid.UUID],
+    created_by: str,
+    device_set_number: int | None,
+    instances: Sequence[InstanceDevice],
+) -> tuple[ReservationFork, bool]:
+    """The fork of a reservation that had none when ``create_fork`` looked, and True; or
+    the one another create made meanwhile, and False."""
     parent_canvas, pinned_version_id = await _resolve_parent_canvas(
         db, parent_topology_id, parent_version_id
     )
@@ -237,6 +276,10 @@ async def create_fork(
     )
     await assert_endpoints_are_members_of_the_newest_set(
         db, forked_canvas, member_device_ids, reservation_id, device_set_number
+    )
+
+    forked_canvas = canvas_with_instances(
+        forked_canvas, {i.id: i.as_drawn() for i in instances if i.id in member_device_ids}
     )
 
     # ADR 0014 phase 1 (issue #34), R4: tolerant parse, no gate, no inventory call.
@@ -260,7 +303,7 @@ async def create_fork(
         # row just taken makes the two take turns, and its ports are no other booking's.
         existing = await _fork_of(db, reservation_id)
         if existing is not None:
-            return existing
+            return existing, False
         await lock_port_claims(db, specs)
         try:
             await check_claims_after_choice(db, fork_id, specs, path_context)
@@ -312,6 +355,7 @@ async def create_fork(
             for route in routes:
                 db.add(l3_row_from_spec(fork.id, device_id, route, created_by))
         await _snapshot_connections(db, fork.id, specs, created_by)
+        await keep_instances(db, fork.id, instances, member_device_ids)
         db.add(
             ForkVersion(
                 fork_id=fork.id,
@@ -332,7 +376,7 @@ async def create_fork(
         existing = await _fork_of(db, reservation_id)
         if existing is None:
             raise
-        return existing
+        return existing, False
 
     await db.refresh(fork)
-    return fork
+    return fork, True

@@ -151,10 +151,16 @@ describe("the edit helpers by caller and status (issue #2164)", () => {
       expect(canViewAsBuiltAs(reservation, user)).toBe(want.asBuilt);
       expect(canCancelAs(reservation, user)).toBe(want.cancel);
       expect(canReleaseAs(reservation, user)).toBe(want.release);
-      // No topology, no fork to edit or view, whoever asks.
+      // No topology and no instance: nothing is drawn to edit or view, whoever asks.
       const noTopology = { ...reservation, topology_id: null };
-      expect(canEditForkAs(noTopology, user)).toBe(false);
-      expect(canViewAsBuiltAs(noTopology, user)).toBe(false);
+      for (const dynamic_requests of [undefined, []]) {
+        expect(canEditForkAs({ ...noTopology, dynamic_requests }, user)).toBe(false);
+        expect(canViewAsBuiltAs({ ...noTopology, dynamic_requests }, user)).toBe(false);
+      }
+      // Instances are drawn with no topology too (RES-FORK-19, issue #2652).
+      const instances = { ...noTopology, dynamic_requests: [{ id: "r-1", template_id: "t-1" }] };
+      expect(canEditForkAs(instances, user)).toBe(want.fork);
+      expect(canViewAsBuiltAs(instances, user)).toBe(want.asBuilt);
     });
   });
 });

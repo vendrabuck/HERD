@@ -2025,13 +2025,13 @@ def device_set_read(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_create_reservation_fork_skips_when_no_topology():
+async def test_no_fork_is_created_at_activation_with_no_topology_and_no_instance():
     """No parent topology means no fork at activation (Decision 3 Case A skip).
 
     The cabling client must not even be constructed.
     """
     with patch("app.services.reservation_service.httpx.AsyncClient") as mock_client:
-        await _create_reservation_fork(uuid.uuid4(), None)
+        assert await _create_reservation_fork_best_effort(uuid.uuid4(), None)
     mock_client.assert_not_called()
 
 
