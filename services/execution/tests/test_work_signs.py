@@ -268,6 +268,27 @@ async def test_a_step_that_overruns_is_said_once_until_it_returns(sessions, monk
     assert set(after[:-1]) == {"making"} and after[-1] == "finished"
 
 
+async def test_a_second_step_that_overruns_is_said_too(sessions, monkeypatch):
+    monkeypatch.setattr(work_signs, "BETWEEN_STEPS_SECONDS", 0)
+
+    async def handle():
+        for overrun in (1, 2):
+            work_signs.allow(-1)
+
+            async def said(overrun=overrun):
+                stages = [stage for _, stage, _ in await _signs(sessions)]
+                return stages.count("stalled") == overrun
+
+            await _until(said)
+            given = len(await _signs(sessions))
+            work_signs.allow(3600)
+            await _until(_at_least(sessions, given + 1))
+        return "ack"
+
+    carrier = work_signs.WorkSigns(EVERY)
+    assert await carrier.carry(json.dumps(_event()).encode(), sessions, handle) == "ack"
+
+
 async def test_another_event_that_overruns_gives_no_sign(sessions, monkeypatch):
     monkeypatch.setattr(work_signs, "BETWEEN_STEPS_SECONDS", -1)
 
