@@ -1,5 +1,6 @@
 """A booking that names the revision of the topology its caller saw (issues #2427 and #2553;
-RES-TOPO-7, RES-TOPO-8, RES-TOPO-9).
+RES-TOPO-7, RES-TOPO-8, RES-TOPO-9), and one whose topology is deleted meanwhile (issue #2669;
+RES-TOPO-10, RES-TOPO-11).
 
 Through the create route, with nothing patched between it and the network: respx answers for
 inventory and cabling. The two mixed-version tables are here from this service's side: a
@@ -44,6 +45,8 @@ OWNER = uuid.uuid4()
 DEVICE, OTHER = str(uuid.uuid4()), str(uuid.uuid4())
 TOPOLOGY = str(uuid.uuid4())
 VERSION = str(uuid.uuid4())
+# What a booking asks cabling once its row is stored.
+STAYS = f"{CAB}/topologies/{TOPOLOGY}/stored/internal"
 SEEN = 5
 
 CHANGED = {
@@ -71,7 +74,8 @@ async def setup_db():
 
 @pytest.fixture
 def network(monkeypatch):
-    """Inventory answers one shared device; no other call is answered."""
+    """Inventory answers one shared device, and cabling that the topology is still stored; no
+    other call is answered."""
     monkeypatch.setattr(settings, "internal_api_token", "token-2427")
     with respx.mock(assert_all_called=False) as router:
         device = {
@@ -82,6 +86,7 @@ def network(monkeypatch):
             "exclusive": False,
         }
         router.post(f"{INV}/devices/batch").respond(200, json={"items": [device]})
+        router.get(STAYS).respond(200, json={"topology_id": TOPOLOGY})
         yield router
 
 
@@ -195,25 +200,24 @@ async def test_a_changed_topology_is_said_to_be_changed_whatever_its_canvas_hold
     assert await _nothing_written()
 
 
-@pytest.mark.parametrize("seen", [0, SEEN])
-async def test_a_topology_that_is_gone_is_refused_only_when_a_revision_was_named(
+@pytest.mark.parametrize("seen", [0, SEEN, None])
+async def test_a_topology_that_is_gone_is_refused_whatever_revision_was_named(
     network, client, seen
 ):
     _cabling_answers(network, 404, {"detail": "Topology not found"})
-    named = await _book(client, topology_revision=seen)
-    assert named.status_code == 409
-    assert named.json() == {"detail": GONE}
+    resp = await _book(client, topology_revision=seen)
+    assert resp.status_code == 409
+    assert resp.json() == {"detail": GONE}
     assert await _nothing_written()
 
-    assert (await _book(client)).status_code == 201
 
-
+@pytest.mark.parametrize("seen", [SEEN, None])
 @pytest.mark.parametrize("body", [{"detail": "Not Found"}, {}, ["Topology not found"]])
 async def test_a_404_that_is_not_cablings_own_does_not_say_the_topology_is_gone(
-    network, client, body
+    network, client, body, seen
 ):
     _cabling_answers(network, 404, body)
-    resp = await _book(client, topology_revision=SEEN)
+    resp = await _book(client, topology_revision=seen)
     assert resp.status_code == 503
     assert resp.json() == {"detail": "Cabling validation returned 404"}
     assert await _nothing_written()
@@ -740,3 +744,293 @@ def test_the_scan_sees_a_fork_create_that_leaves_the_version_out():
         'client.get(f"{url}/internal/forks", params=page)',
     ):
         assert _bodies_of_fork_creates(ast.parse(other)) == [], other
+
+
+# --- the topology is deleted while it is booked (issue #2669) ------------------------------------
+
+TOPOLOGY_GONE = httpx.Response(404, json={"detail": "Topology not found"})
+LIVE = {
+    ReservationStatus.PENDING,
+    ReservationStatus.PENDING_PROVISION,
+    ReservationStatus.ACTIVE,
+}
+# What a booking has beside its topology. An exclusive device is set RESERVED, and an instance
+# is asked for, only once cabling has answered.
+CARRIES = {
+    "a shared device": (False, {}),
+    "an exclusive device": (True, {}),
+    "an instance": (False, AN_INSTANCE),
+    "both": (True, AN_INSTANCE),
+}
+
+
+@pytest.fixture
+def statuses(network, one_template):
+    """Each status sent to inventory for a device."""
+    sent: list[str] = []
+
+    def written(request):
+        sent.append(json.loads(request.content)["status"])
+        return httpx.Response(200, json={"missing": []})
+
+    network.post(f"{INV}/devices/status/batch").mock(side_effect=written)
+    return sent
+
+
+def _the_device_is(network, exclusive: bool) -> None:
+    device = {
+        "id": DEVICE,
+        "name": "sw-1",
+        "topology_type": "PHYSICAL",
+        "status": "AVAILABLE",
+        "exclusive": exclusive,
+    }
+    network.post(f"{INV}/devices/batch").respond(200, json={"items": [device]})
+    network.get(f"{INV}/internal/devices/{DEVICE}").respond(200, json=device)
+
+
+async def _rows_and_events() -> tuple[list[Reservation], list[str]]:
+    async with Session() as db:
+        rows = (await db.execute(select(Reservation))).scalars().all()
+        subjects = (await db.execute(select(OutboxEvent.subject))).scalars().all()
+        return list(rows), sorted(s.removeprefix("herd.reservations.") for s in subjects)
+
+
+@pytest.mark.parametrize("named", [{"topology_revision": SEEN}, {}], ids=["revision", "none"])
+@pytest.mark.parametrize("starts_in", [NOW, TOMORROW], ids=["now", "scheduled"])
+@pytest.mark.parametrize("carries", CARRIES)
+async def test_a_booking_whose_topology_is_deleted_meanwhile_is_refused(
+    network, forks, client, statuses, named, starts_in, carries
+):
+    """Cabling judges the topology, then deletes it: its delete asks this service just before
+    the booking is stored, and nothing blocks it yet. From then on the topology is gone."""
+    exclusive, fields = CARRIES[carries]
+    _the_device_is(network, exclusive)
+
+    async def judged_then_deleted(_request):
+        headers = {"X-Internal-Token": settings.internal_api_token}
+        asked = await client.get(f"/internal/by-topology/{TOPOLOGY}", headers=headers)
+        assert asked.json() == []
+        network.get(STAYS).mock(return_value=TOPOLOGY_GONE)
+        return httpx.Response(200, json=_judged())
+
+    network.post(f"{CAB}/topologies/{TOPOLOGY}/validate/internal").mock(
+        side_effect=judged_then_deleted
+    )
+    booked = await _book(client, starts_in=starts_in, **named, **fields)
+    assert (booked.status_code, booked.json()) == (409, {"detail": GONE})
+    (row,), events = await _rows_and_events()
+    assert (row.status, events) == (ReservationStatus.FAILED, [])
+    assert row.ended_at is not None
+    assert "RESERVED" not in statuses
+    assert forks.call_count == 0
+
+
+UNUSABLE = {
+    "no answer": httpx.ConnectError("refused"),
+    "late": httpx.ReadTimeout("too late"),
+    "a 500": httpx.Response(500),
+    "a 403": httpx.Response(403, json={"detail": "Invalid internal token"}),
+    "a 404 of a cabling without the route": httpx.Response(404, json={"detail": "Not Found"}),
+    "a 404 with no body": httpx.Response(404),
+    "a list": httpx.Response(200, json=[TOPOLOGY]),
+    "an empty object": httpx.Response(200, json={}),
+    "another topology": httpx.Response(200, json={"topology_id": OTHER}),
+    "not JSON": httpx.Response(200, content=b"<html>"),
+    "a 204": httpx.Response(204),
+}
+
+
+@pytest.mark.parametrize("starts_in", [NOW, TOMORROW], ids=["now", "scheduled"])
+@pytest.mark.parametrize("answer", UNUSABLE)
+async def test_a_cabling_that_does_not_say_is_a_503_and_books_nothing(
+    network, forks, client, statuses, answer, starts_in
+):
+    """Not knowing is neither "gone", which would send the caller to another topology, nor
+    "there"."""
+    _the_device_is(network, True)
+    _cabling_answers(network, body=_judged())
+    said = UNUSABLE[answer]
+    network.get(STAYS).mock(
+        **{"side_effect" if isinstance(said, Exception) else "return_value": said}
+    )
+    resp = await _book(client, starts_in=starts_in, topology_revision=SEEN)
+    assert resp.status_code == 503
+    assert "abling" in resp.json()["detail"]
+    (row,), events = await _rows_and_events()
+    assert (row.status, events) == (ReservationStatus.FAILED, [])
+    assert "RESERVED" not in statuses
+    assert forks.call_count == 0
+
+
+@pytest.mark.parametrize("starts_in", [NOW, TOMORROW], ids=["now", "scheduled"])
+@pytest.mark.parametrize("carries", CARRIES)
+async def test_cabling_is_asked_once_with_the_row_stored_and_before_anything_is_done_for_it(
+    network, forks, client, statuses, starts_in, carries
+):
+    """A delete can see the row by then, so a topology that is there stays there."""
+    exclusive, fields = CARRIES[carries]
+    _the_device_is(network, exclusive)
+    _cabling_answers(network, body=_judged())
+    forks.respond(201, json={"fork_id": str(uuid.uuid4()), "version_number": 1})
+    seen = []
+
+    async def asked(_request):
+        (row,), events = await _rows_and_events()
+        seen.append((row.status, events, list(statuses), forks.call_count))
+        return httpx.Response(200, json={"topology_id": TOPOLOGY})
+
+    network.get(STAYS).mock(side_effect=asked)
+    resp = await _book(client, starts_in=starts_in, **fields)
+    assert resp.status_code == 201, resp.text
+    stored = ReservationStatus.PENDING if starts_in else ReservationStatus.PENDING_PROVISION
+    assert seen == [(stored, [], [], 0)]
+
+    (row,), events = await _rows_and_events()
+    if starts_in:
+        assert (row.status, events, statuses) == (ReservationStatus.PENDING, [], [])
+    elif fields:
+        assert (row.status, events) == (
+            ReservationStatus.PENDING_PROVISION,
+            ["provision_requested"],
+        )
+    else:
+        assert row.status == ReservationStatus.ACTIVE
+        assert events == ["created", "wiring_changed"]
+    assert statuses == (["RESERVED"] if exclusive and not starts_in else [])
+
+
+async def test_a_booking_without_a_topology_asks_nothing(network, client):
+    asked = network.get(url__regex=rf"{CAB}/.*").respond(500)
+    resp = await _book(client, starts_in=NOW, topology_id=None)
+    assert (resp.status_code, resp.json()["status"]) == (201, ReservationStatus.ACTIVE.value)
+    assert asked.call_count == 0
+
+
+async def _moved_to(status: ReservationStatus) -> None:
+    """Another writer moves the one row there is."""
+    async with Session() as db:
+        await db.execute(update(Reservation).values(status=status))
+        await db.commit()
+
+
+@pytest.mark.parametrize(
+    ("answer", "starts_in", "moved_to", "said"),
+    [
+        ("there", NOW, ReservationStatus.CANCELLED, 201),
+        ("gone", NOW, ReservationStatus.CANCELLED, 409),
+        ("a 500", NOW, ReservationStatus.CANCELLED, 503),
+        ("gone", TOMORROW, ReservationStatus.CANCELLED, 409),
+        ("a 500", TOMORROW, ReservationStatus.CANCELLED, 503),
+        # The sweep began to start it, and asks for itself.
+        ("a 500", TOMORROW, ReservationStatus.PENDING_PROVISION, 201),
+        ("gone", TOMORROW, ReservationStatus.PENDING_PROVISION, 409),
+    ],
+)
+async def test_a_row_another_writer_moved_meanwhile_is_left_as_it_is(
+    network, forks, client, statuses, answer, starts_in, moved_to, said
+):
+    answers = {
+        "there": httpx.Response(200, json={"topology_id": TOPOLOGY}),
+        "gone": TOPOLOGY_GONE,
+        "a 500": httpx.Response(500),
+    }
+    _cabling_answers(network, body=_judged())
+
+    async def moved_first(_request):
+        await _moved_to(moved_to)
+        return answers[answer]
+
+    network.get(STAYS).mock(side_effect=moved_first)
+    resp = await _book(client, starts_in=starts_in, topology_revision=SEEN)
+    assert resp.status_code == said, resp.text
+    if said == 201:
+        assert resp.json()["status"] == moved_to.value
+    (row,), events = await _rows_and_events()
+    assert (row.status, events, statuses, forks.call_count) == (moved_to, [], [], 0)
+
+
+async def _due(**columns) -> uuid.UUID:
+    """A scheduled booking of the topology whose start has come."""
+    start = datetime.now(timezone.utc) - timedelta(minutes=1)
+    async with Session() as db:
+        row = Reservation(
+            user_id=OWNER,
+            topology_id=uuid.UUID(TOPOLOGY),
+            topology_type="PHYSICAL",
+            start_time=start,
+            end_time=start + timedelta(hours=2),
+            status=ReservationStatus.PENDING,
+            **columns,
+        )
+        row.add_devices([uuid.UUID(DEVICE)], {})
+        db.add(row)
+        await db.commit()
+        return row.id
+
+
+async def test_a_scheduled_start_finds_its_topology_gone_and_tells_the_owner_once(
+    network, forks, statuses
+):
+    _the_device_is(network, True)
+    network.get(STAYS).mock(return_value=TOPOLOGY_GONE)
+    await _due()
+    for _ in range(3):
+        await expiration._run_expiration_cycle()
+    (row,), events = await _rows_and_events()
+    assert (row.status, events) == (ReservationStatus.FAILED, ["failed"])
+    assert row.ended_at is not None
+    assert "RESERVED" not in statuses
+    assert forks.call_count == 0
+
+
+@pytest.mark.parametrize("answer", UNUSABLE)
+async def test_a_scheduled_start_waits_while_cabling_does_not_say(network, forks, statuses, answer):
+    _the_device_is(network, True)
+    forks.respond(201, json={"fork_id": str(uuid.uuid4()), "version_number": 1})
+    said = UNUSABLE[answer]
+    network.get(STAYS).mock(
+        **{"side_effect" if isinstance(said, Exception) else "return_value": said}
+    )
+    await _due()
+    await expiration._run_expiration_cycle()
+    (row,), events = await _rows_and_events()
+    assert (row.status, events) == (ReservationStatus.PENDING, [])
+    assert "RESERVED" not in statuses
+
+    network.get(STAYS).mock(
+        return_value=httpx.Response(200, json={"topology_id": TOPOLOGY}), side_effect=None
+    )
+    await expiration._run_expiration_cycle()
+    (row,), events = await _rows_and_events()
+    assert (row.status, events) == (ReservationStatus.ACTIVE, ["created", "wiring_changed"])
+    assert statuses[-1] == "RESERVED"
+
+
+async def test_a_start_cancelled_while_cabling_answers_tells_nobody_it_failed(
+    network, forks, statuses
+):
+    async def cancelled_first(_request):
+        await _moved_to(ReservationStatus.CANCELLED)
+        return TOPOLOGY_GONE
+
+    network.get(STAYS).mock(side_effect=cancelled_first)
+    await _due()
+    await expiration._run_expiration_cycle()
+    (row,), events = await _rows_and_events()
+    assert (row.status, events) == (ReservationStatus.CANCELLED, [])
+
+
+async def test_an_edit_of_a_booking_whose_topology_is_gone_is_judged_by_no_canvas(network, client):
+    """As before: a reservation that exists is not refused an edit because there is nothing to
+    judge it by."""
+    _cabling_answers(network, 404, {"detail": "Topology not found"})
+    rid = await _due()
+    async with Session() as db:
+        later = datetime.now(timezone.utc) + timedelta(days=1)
+        await db.execute(
+            update(Reservation).values(start_time=later, end_time=later + timedelta(hours=1))
+        )
+        await db.commit()
+    answer = await client.patch(f"/{rid}", json={"device_ids": [DEVICE]})
+    assert answer.status_code == 200, answer.text

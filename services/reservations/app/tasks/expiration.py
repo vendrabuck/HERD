@@ -26,6 +26,7 @@ from app.services.fork_instances import forget_instances_told, instances_drawn
 from app.services.purpose_service import classify_purpose_one, stamp_purpose_classify_requested
 from app.services.reservation_service import (
     DeviceStatusWriteFailed,
+    TopologyGone,
     _archive_reservation_fork_best_effort,
     _claim_provision_transition,
     _claim_status_transition,
@@ -46,15 +47,17 @@ from app.services.reservation_service import (
     _stamp_pending_prune_attempt,
     clear_fork_membership_refused,
     end_fork_and_release_devices,
+    fail_before_its_start,
     is_fork_membership_refused,
     name_live_instance_devices,
     owe_held_devices_shown_available,
     prune_fork_membership_refused,
     release_owed_devices,
+    require_stored_topology,
     reserve_devices,
     stage_wiring_changed,
 )
-from app.services.upstream_failure import failure_label, traceback_for
+from app.services.upstream_failure import UpstreamUnavailable, failure_label, traceback_for
 
 # Terminal reservation statuses whose fork the standing reconciler may archive.
 TERMINAL_STATUSES = (
@@ -135,6 +138,81 @@ async def _run_reminder_cycle() -> None:
         await db.commit()
 
 
+async def _defer_activation(
+    reservation_id: uuid.UUID, device_ids: list[uuid.UUID], reason: str
+) -> None:
+    """Give a claimed reservation back to PENDING, so that a later tick tries again
+    (retry-next-tick policy), and release `device_ids`.
+
+    A compare-and-swap (issue #899): a cancel that won meanwhile keeps its CANCELLED and this
+    is a no-op write."""
+    async with AsyncSessionLocal() as db:
+        await _claim_provision_transition(db, reservation_id, ReservationStatus.PENDING)
+        await db.commit()
+    # PENDING holds nothing (issue #897), so the revert stored that the row's devices are
+    # owed, whatever was answered: a same-tick predecessor's release left them alone BECAUSE
+    # this row held them as PENDING_PROVISION (issue #898). A claim of the row on a later
+    # tick re-flips them.
+    await _release_exclusive_devices_best_effort(
+        reservation_id,
+        device_ids,
+        "reservation_activation_revert_failed",
+        context_label="failed activation",
+    )
+    logger.warning(
+        "Scheduled activation deferred for %s: %s; retry next tick",
+        reservation_id,
+        reason,
+        extra={
+            "action": "scheduled_activation_deferred",
+            "reservation_id": str(reservation_id),
+        },
+    )
+
+
+async def _its_topology_stays(
+    reservation_id: uuid.UUID, topology_id: uuid.UUID, device_ids: list[uuid.UUID]
+) -> bool:
+    """Whether a claimed reservation may start as far as its topology goes (RES-TOPO-11).
+
+    Its booking asked this too, and a topology that a stored reservation names is not deleted
+    (TOPO-DEL-2), so it is gone here only for a booking whose process stopped before it could
+    ask, or one from before RES-TOPO-10. Nobody waits for an answer then: the reservation ends
+    FAILED with reservation.failed, and its owner is told. While cabling does not say, the
+    start waits for a later tick, as it does for inventory.
+    """
+    try:
+        await require_stored_topology(topology_id)
+    except TopologyGone:
+        async with AsyncSessionLocal() as db:
+            res = await db.get(Reservation, reservation_id)
+            if res is None or res.status != ReservationStatus.PENDING_PROVISION:
+                return False
+            failed = await fail_before_its_start(
+                db,
+                res,
+                device_ids,
+                "reservation_topology_gone_release_failed",
+                tell_owner=True,
+                context_label="topology gone",
+            )
+        if failed:
+            logger.warning(
+                "Reservation %s not started: its topology was deleted",
+                reservation_id,
+                extra={
+                    "action": "reservation_start_topology_gone",
+                    "reservation_id": str(reservation_id),
+                    "topology_id": str(topology_id),
+                },
+            )
+        return False
+    except UpstreamUnavailable as exc:
+        await _defer_activation(reservation_id, device_ids, failure_label(exc))
+        return False
+    return True
+
+
 async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
     """Provision and activate one claimed (PENDING_PROVISION) reservation.
 
@@ -161,6 +239,11 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
         topology_id = res.topology_id
         user_id = res.user_id
 
+    if topology_id is not None and not await _its_topology_stays(
+        reservation_id, topology_id, device_ids
+    ):
+        return False
+
     # Flip exclusive devices to RESERVED, outside any open transaction. Exclusivity
     # is resolved via the internal-token fetch (same conservative assume-exclusive
     # on fetch failure as the completion path), since the task acts as the system.
@@ -175,30 +258,7 @@ async def _activate_pending_reservation(reservation_id: uuid.UUID) -> bool:
             async with AsyncSessionLocal() as db:
                 await reserve_devices(db, exclusive_ids)
         except Exception:
-            # Revert the claim so a later tick retries (retry-next-tick policy),
-            # as a compare-and-swap (issue #899): a cancel that won meanwhile keeps
-            # its CANCELLED and this is a no-op write.
-            async with AsyncSessionLocal() as db:
-                await _claim_provision_transition(db, reservation_id, ReservationStatus.PENDING)
-                await db.commit()
-            # PENDING holds nothing (issue #897), so the revert stored that the row's
-            # devices are owed, whatever the attempts answered: a same-tick predecessor's
-            # release left them alone BECAUSE this row held them as PENDING_PROVISION
-            # (issue #898). A claim of the row on a later tick re-flips them.
-            await _release_exclusive_devices_best_effort(
-                reservation_id,
-                exclusive_ids,
-                "reservation_activation_revert_failed",
-                context_label="failed activation",
-            )
-            logger.warning(
-                "Scheduled activation deferred for %s: inventory flip failed; retry next tick",
-                reservation_id,
-                extra={
-                    "action": "scheduled_activation_deferred",
-                    "reservation_id": str(reservation_id),
-                },
-            )
+            await _defer_activation(reservation_id, exclusive_ids, "inventory flip failed")
             return False
 
     # Mark ACTIVE and stage reservation.created in the same transaction (issue

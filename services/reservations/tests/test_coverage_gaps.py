@@ -177,8 +177,8 @@ async def test_validate_topology_connectivity_uses_20s_timeout():
 
 @pytest.mark.asyncio
 async def test_validate_topology_connectivity_404_is_noop():
-    """Topology deleted between selection and submit returns 404, treated as no
-    validation rather than a hard failure."""
+    """An edit of a reservation whose topology is gone has nothing to be judged by, which is
+    no failure."""
     resp = MagicMock()
     resp.status_code = 404
     client = _mock_httpx_client(post_resp=resp)
@@ -188,7 +188,7 @@ async def test_validate_topology_connectivity_404_is_noop():
     ):
         mock_settings.internal_api_token = "tok"
         mock_settings.cabling_service_url = "http://cab"
-        await _validate_topology_connectivity(uuid.uuid4(), [])
+        await _validate_topology_connectivity(uuid.uuid4(), [], gone_is_nothing_to_judge=True)
 
 
 @pytest.mark.asyncio
@@ -901,7 +901,11 @@ async def test_update_reservation_device_change_revalidates_topology():
                 token="t",
             )
         validate_mock.assert_awaited_once_with(
-            topo, [DEVICE_A, DEVICE_B], check_routes=False, version_id=None
+            topo,
+            [DEVICE_A, DEVICE_B],
+            check_routes=False,
+            version_id=None,
+            gone_is_nothing_to_judge=True,
         )
 
 

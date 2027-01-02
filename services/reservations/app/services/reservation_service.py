@@ -115,6 +115,11 @@ _TLS = httpx.create_ssl_context()
 # first and misreport a slow-but-answering cabling as a transport failure.
 _VALIDATE_TOPOLOGY_TIMEOUT_SECONDS = 20.0
 
+# How long a booking waits to hear whether its topology is still stored. Cabling answers
+# once no delete of it is under way, and one holds the topology for at most the 5 seconds of
+# its own question to this service (`reservation_guard.TOPOLOGY_DELETE_CHECK_SECONDS`).
+TOPOLOGY_STORED_TIMEOUT_SECONDS = 10.0
+
 # How long cabling may take to start the commit of a canvas forwarded to it (issue #2425,
 # RES-FORK-26). Cabling carries on when this service stops waiting, so each forward names
 # the moment its commit must start by (`apply_by`), and cabling refuses it after that.
@@ -153,6 +158,7 @@ CABLING_VALIDATION_ANSWER_UNUSABLE = "Cabling validation returned an answer that
 
 # The fixed 503 detail for a booking that names the revision of the topology its caller saw
 # while cabling's answer names none it judged, as one from before the field does (RES-TOPO-8).
+CABLING_TOPOLOGY_READ_UNUSABLE = "Cabling's answer about the topology could not be read"
 CABLING_JUDGED_NO_REVISION = (
     "Cabling validation did not say which revision of the topology it judged"
 )
@@ -631,7 +637,8 @@ def _refuse_unavailable_devices(devices: list[dict], exclusive_ids: set[str]) ->
 
 
 class TopologyNotAsSeen(Exception):
-    """The topology is not at the revision the booking names, or is gone (RES-TOPO-7).
+    """The topology is not at the revision the booking names, or is gone (RES-TOPO-7,
+    RES-TOPO-10).
 
     `detail` is the 409's whole detail: a stable `error`, a `message` a person can read,
     and the stored revision, null when nothing is stored any more."""
@@ -643,6 +650,17 @@ class TopologyNotAsSeen(Exception):
             "message": message,
             "current_revision": current_revision,
         }
+
+
+class TopologyGone(TopologyNotAsSeen):
+    """Cabling answered that the topology a booking names is not stored."""
+
+    def __init__(self):
+        super().__init__(
+            "topology_gone",
+            "The topology was deleted after it was read, so nothing was booked",
+            None,
+        )
 
 
 class TopologyDeviceNotMember(ValueError):
@@ -671,6 +689,7 @@ async def _validate_topology_connectivity(
     check_routes: bool = True,
     seen_revision: int | None = None,
     version_id: uuid.UUID | None = None,
+    gone_is_nothing_to_judge: bool = False,
 ) -> str | None:
     """Reject the reservation when the referenced topology has unreachable edges,
     or when its canvas names a device outside ``device_ids``.
@@ -696,10 +715,12 @@ async def _validate_topology_connectivity(
     this True.
 
     ``seen_revision`` is the revision of the topology the caller saw (RES-TOPO-7). When it
-    is named, a topology at another revision, or gone, raises TopologyNotAsSeen, before the
-    canvas is judged, and the id of the version that holds the canvas judged is returned,
-    for the fork to be made from. Without it nothing of the stored state is compared, and
-    None is returned.
+    is named, a topology at another revision raises TopologyNotAsSeen, before the canvas is
+    judged, and the id of the version that holds the canvas judged is returned, for the fork
+    to be made from. Without it nothing of the stored state is compared, and None is returned.
+
+    A topology that is gone raises TopologyGone. ``gone_is_nothing_to_judge`` is the
+    device-set edit's: a reservation that exists already is not refused an edit for it.
 
     ``version_id`` names the version cabling judges in place of what the topology holds now:
     the one a reservation with no fork yet will have its fork made from. When that version is
@@ -732,16 +753,10 @@ async def _validate_topology_connectivity(
         except httpx.HTTPError as exc:
             raise unreachable("cabling", exc) from exc
 
-    if resp.status_code == 404 and seen_revision is None:
-        # Topology was deleted between selection and submit; let downstream
-        # checks decide. Treat as no validation rather than a hard failure.
+    if resp.status_code == 404 and gone_is_nothing_to_judge:
         return None
     if _says_not_found(resp, CABLING_NO_TOPOLOGY_DETAIL):
-        raise TopologyNotAsSeen(
-            "topology_gone",
-            "The topology was deleted after it was read, so nothing was booked",
-            None,
-        )
+        raise TopologyGone()
     if resp.status_code >= 400:
         raise answered("Cabling validation", resp.status_code)
     body = _read_validation_answer(resp)
@@ -763,6 +778,38 @@ async def _judge_booked_topology(data: ReservationCreate) -> str | None:
     return await _validate_topology_connectivity(
         data.topology_id, data.device_ids, seen_revision=data.topology_revision
     )
+
+
+async def require_stored_topology(topology_id: uuid.UUID) -> None:
+    """Have cabling say that the topology of a reservation stored already is there to stay
+    (RES-TOPO-10). Asked with the row committed and no transaction open: a delete that asks
+    this service from then on finds the reservation and is refused, and cabling answers only
+    when one that asked before has ended.
+
+    Raises TopologyGone by cabling's own 404 alone, and UpstreamUnavailable for anything else
+    that is not a usable answer: not knowing is not "gone", and not "there" either.
+    """
+    try:
+        async with asyncio.timeout(TOPOLOGY_STORED_TIMEOUT_SECONDS):
+            resp = await call_service(
+                settings.cabling_service_url,
+                "GET",
+                f"/topologies/{topology_id}/stored/internal",
+                timeout=TOPOLOGY_STORED_TIMEOUT_SECONDS,
+                auth=InternalTokenAuth(token=settings.internal_api_token),
+            )
+    except (httpx.HTTPError, TimeoutError) as exc:
+        raise unreachable("cabling", exc) from exc
+    if _says_not_found(resp, CABLING_NO_TOPOLOGY_DETAIL):
+        raise TopologyGone()
+    if resp.status_code != 200:
+        raise answered("Cabling topology read", resp.status_code)
+    try:
+        if read_json_body(resp, expect=dict).get("topology_id") != str(topology_id):
+            raise UpstreamBodyUnusable(WRONG_FIELD)
+    except UpstreamBodyUnusable as exc:
+        _log_unusable_answer("cabling_topology_read_unusable", exc, topology_id=str(topology_id))
+        raise UpstreamAnswerUnusable(CABLING_TOPOLOGY_READ_UNUSABLE) from None
 
 
 def _version_to_book(judged_version: str | None, status: ReservationStatus) -> uuid.UUID | None:
@@ -3974,12 +4021,60 @@ async def _lost_activation_race(db: AsyncSession, reservation: Reservation) -> R
     (RES-HOLD-14).
     """
     logger.warning(
-        "Reservation %s left PENDING_PROVISION during the inventory flip; not activating",
+        "Reservation %s left PENDING_PROVISION before it was started; not activating",
         reservation.id,
         extra={"action": "reservation_create_lost_race", "reservation_id": str(reservation.id)},
     )
     await db.refresh(reservation)
     return reservation
+
+
+async def fail_before_its_start(
+    db: AsyncSession,
+    reservation: Reservation,
+    device_ids: list[uuid.UUID],
+    log_action: str,
+    *,
+    tell_owner: bool,
+    context_label: str = "provision failure",
+) -> bool:
+    """End a reservation that no other service was told of as booked: FAILED, from the status
+    it was read with, and `device_ids` released. False, with nothing done, when another writer
+    moved the row first.
+
+    `tell_owner` stages reservation.failed in the same transaction (issue #21), which
+    notifications and webhooks deliver. Left out only where the owner has the answer of the
+    request that booked it.
+    """
+    # Compare-and-swap (issue #899): the steps before this take seconds, and a cancel
+    # committed meanwhile owns the row.
+    if not await _claim_status_transition(
+        db,
+        reservation.id,
+        (reservation.status,),
+        ReservationStatus.FAILED,
+        ended_at=datetime.now(timezone.utc),
+    ):
+        return False
+    await db.refresh(reservation)
+    # A terminal-transition site (ADR 0013 point 8): mark the row eligible for background
+    # purpose classification in the same transaction as the FAILED write (issue #996).
+    stamp_purpose_classify_requested(reservation)
+    if tell_owner:
+        await enqueue_event(
+            db,
+            OutboxEvent,
+            "herd.reservations.failed",
+            _reservation_failed_event(reservation),
+        )
+    await db.commit()
+    await db.refresh(reservation)
+    # A FAILED row holds nothing (RES-HOLD-1), so devices left RESERVED would be orphaned
+    # and unbookable (issues #996, #1351).
+    await _release_exclusive_devices_best_effort(
+        reservation.id, device_ids, log_action, context_label=context_label, db=db
+    )
+    return True
 
 
 async def _fail_create_after_its_flip(
@@ -3990,39 +4085,13 @@ async def _fail_create_after_its_flip(
     exc: Exception,
 ) -> bool:
     """End a create whose exclusive devices, `device_ids`, inventory did not set RESERVED:
-    the row lands FAILED with its event, and they are released. False, with nothing done,
-    when a cancel took the row first.
+    the row lands FAILED with its event, the signal that provisioning gave up (issue #33),
+    and they are released. False, with nothing done, when a cancel took the row first.
     """
-    # Compare-and-swap out of PENDING_PROVISION (issue #899): the flip window is seconds
-    # long, and a cancel committed inside it owns the row.
-    if not await _claim_provision_transition(
-        db,
-        reservation.id,
-        ReservationStatus.FAILED,
-        ended_at=datetime.now(timezone.utc),
+    if not await fail_before_its_start(
+        db, reservation, device_ids, "reservation_provision_revert_failed", tell_owner=True
     ):
         return False
-    await db.refresh(reservation)
-    # A terminal-transition site (ADR 0013 point 8): mark the row eligible for background
-    # purpose classification in the same transaction as the FAILED write (issue #996).
-    stamp_purpose_classify_requested(reservation)
-    # Stage reservation.failed in the same transaction that lands the row in FAILED
-    # (issue #21), so the event exists iff the failure committed. This is the
-    # webhook/notification signal that provisioning gave up (issue #33 lists
-    # reservation.failed among the delivered events).
-    await enqueue_event(
-        db,
-        OutboxEvent,
-        "herd.reservations.failed",
-        _reservation_failed_event(reservation),
-    )
-    await db.commit()
-    await db.refresh(reservation)
-    # A FAILED row holds nothing (RES-HOLD-1), so devices left RESERVED would be orphaned
-    # and unbookable (issues #996, #1351).
-    await _release_exclusive_devices_best_effort(
-        reservation.id, device_ids, "reservation_provision_revert_failed", db=db
-    )
     logger.error(
         "Reservation provisioning failed: %s",
         reservation.id,
@@ -4033,6 +4102,52 @@ async def _fail_create_after_its_flip(
         },
         exc_info=traceback_for(exc),
     )
+    return True
+
+
+async def _keep_if_its_topology_stays(db: AsyncSession, reservation: Reservation) -> bool:
+    """Ask cabling whether the topology of a booking just stored is still there, and refuse the
+    booking when it is not or cabling does not say: the row is taken back and TopologyGone or
+    UpstreamUnavailable raised (RES-TOPO-10). A booking without a topology asks nothing.
+
+    False when cabling did not say and another writer has moved the row to a live status
+    meanwhile, which is the sweep: it asks for itself (`_activate_pending_reservation`), and
+    the booking is its to start or to end.
+    """
+    if reservation.topology_id is None:
+        return True
+    await _end_read_transaction(db)
+    try:
+        await require_stored_topology(reservation.topology_id)
+    except (TopologyGone, UpstreamUnavailable) as exc:
+        # It stages no event: the caller is told by the answer, and no other service was told
+        # that it was booked. The sweep sets a device RESERVED that it finds AVAILABLE under a
+        # row that holds it (RES-HOLD-15), so what the claim owes is released all the same.
+        taken_back = await fail_before_its_start(
+            db,
+            reservation,
+            list(reservation.device_ids),
+            "reservation_take_back_release_failed",
+            tell_owner=False,
+            context_label="refused booking",
+        )
+        logger.warning(
+            "Reservation %s refused after it was stored: %s",
+            reservation.id,
+            "its topology was deleted" if isinstance(exc, TopologyGone) else failure_label(exc),
+            extra={
+                "action": "reservation_refused_for_its_topology",
+                "reservation_id": str(reservation.id),
+                "topology_id": str(reservation.topology_id),
+                "taken_back": taken_back,
+            },
+        )
+        if taken_back or isinstance(exc, TopologyGone):
+            raise
+        await db.refresh(reservation)
+        if reservation.status in _TERMINAL_STATUSES:
+            raise
+        return False
     return True
 
 
@@ -4062,6 +4177,16 @@ def _starts_later(data: ReservationCreate) -> bool:
     wait for the next activation tick."""
     ahead = data.start_time - datetime.now(timezone.utc)
     return ahead.total_seconds() > settings.reservation_start_grace_seconds
+
+
+def _status_to_store(*, is_future: bool, waits: bool) -> ReservationStatus:
+    """The status a booking is stored with. A scheduled one is PENDING: it holds the window
+    (the row is visible to _check_conflicts), and the activation cycle does the rest at
+    start_time. One that starts now is ACTIVE at once only when it waits for nothing. Dynamic
+    requests are waited for too: the provision-result callback activates it (ADR 0004)."""
+    if is_future:
+        return ReservationStatus.PENDING
+    return ReservationStatus.PENDING_PROVISION if waits else ReservationStatus.ACTIVE
 
 
 async def create_reservation(
@@ -4135,17 +4260,10 @@ async def create_reservation(
     #    _check_conflicts (step 5 in concurrent creates) immediately, which closes the
     #    double-booking race while we talk to inventory below.
     exclusive_uuid_ids = [d for d in data.device_ids if str(d) in exclusive_ids]
-    if is_future:
-        # Scheduled: hold the window (the row is visible to _check_conflicts) but
-        # defer all provisioning to the activation cycle at start_time.
-        initial_status = ReservationStatus.PENDING
-    elif exclusive_uuid_ids or has_dynamic:
-        # A dynamic-carrying reservation always books through PENDING_PROVISION
-        # and activates only on the provision-result callback (ADR 0004), even
-        # when it has no exclusive devices to flip.
-        initial_status = ReservationStatus.PENDING_PROVISION
-    else:
-        initial_status = ReservationStatus.ACTIVE
+    # What a booking that starts now has to wait for before it may start: the flip of its
+    # exclusive devices, and cabling's answer that its topology stays (RES-TOPO-10).
+    waits = bool(exclusive_uuid_ids) or data.topology_id is not None
+    initial_status = _status_to_store(is_future=is_future, waits=waits or has_dynamic)
     booked_at = datetime.now(timezone.utc)
     reservation = Reservation(
         user_id=user_id,
@@ -4174,12 +4292,12 @@ async def create_reservation(
     # The cascaded reservation_devices rows flush in this same commit, so the
     # PENDING_PROVISION reservation and its device memberships become visible
     # together: exactly what _check_conflicts needs to reject a concurrent create.
-    if not is_future and not exclusive_uuid_ids:
-        # There is no inventory flip to wait for, so the start is staged atomically with
-        # the booking (issue #21). With exclusive devices it is staged only after the flip
-        # below succeeds, so execution never creates instances for a booking that is about
-        # to land in FAILED. flush() first to populate the python-side uuid default used in
-        # the payload and to materialize the device memberships.
+    if not is_future and not waits:
+        # Nothing to wait for, so the start is staged atomically with the booking (issue
+        # #21). With exclusive devices or a topology it is staged only once the flip and
+        # cabling's answer below are in, so execution never creates instances for a booking
+        # that is about to land in FAILED. flush() first to populate the python-side uuid
+        # default used in the payload and to materialize the device memberships.
         await db.flush()
         # A dynamic-only booking (empty device_ids) never populated the `devices`
         # collection in-memory, so refresh it before the payload builder reads the
@@ -4205,6 +4323,10 @@ async def create_reservation(
             "initial_status": initial_status.value,
         },
     )
+    # Nothing is done for a booking before its topology is known to stay.
+    if not await _keep_if_its_topology_stays(db, reservation):
+        return reservation
+
     # Scheduled-future booking: stop here. No inventory flip, no fork, no
     # reservation.created. The expiration task's activation cycle runs all of
     # that when start_time arrives (issue #132). The committed hold is reported on
@@ -4231,8 +4353,8 @@ async def create_reservation(
                 return await _lost_activation_race(db, reservation)
             raise UpstreamUnavailable(INVENTORY_RESERVE_FAILED) from exc
 
-        if not await _start_stored_booking(db, reservation):
-            return await _lost_activation_race(db, reservation)
+    if waits and not await _start_stored_booking(db, reservation):
+        return await _lost_activation_race(db, reservation)
 
     # 8. A started booking gets its fork in cabling.
     await _make_fork_of_started_booking(db, reservation)
@@ -5487,6 +5609,7 @@ async def _judge_device_set_by_its_canvas(
         device_ids,
         check_routes=False,
         version_id=reservation.booked_topology_version_id,
+        gone_is_nothing_to_judge=True,
     )
 
 
