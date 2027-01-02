@@ -343,8 +343,37 @@ async def test_a_refusal_books_every_request_that_was_answered(
     assert await _booked(INTERNAL_BODY["user_id"]) == tokens
 
 
+@pytest.mark.parametrize("wire_name", sorted(WIRES))
+@pytest.mark.parametrize("refuses_forced", [False, True])
+async def test_the_most_one_ask_can_spend(wire_name, refuses_forced, monkeypatch):
+    """RES-PURPOSE-7's bound. Every reply that leads to another request, one after the other:
+    two answered requests, and four where a forced choice is refused, since each of the
+    classifier's two tries then gets one reminder (AI-PROV-21)."""
+    monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 1_000_000)
+    each_try = [False, _unusable] if refuses_forced else [_unusable]
+    asked = Refusal(
+        "the-most",
+        each_try * 2 + [_unusable],
+        502,
+        NO_DISTRIBUTION,
+        "answer_unusable",
+        refuses_forced,
+    )
+    wire = _wire(wire_name, asked)
+    client = AIClient(provider=wire.provider(), max_tokens=64)
+    app.dependency_overrides[get_ai_client] = lambda: client
+    status, body = await _post(ROUTES["classify-internal"][2]())
+    assert (status, body["reason"]) == (502, "answer_unusable")
+    assert len(wire.requests) == len(each_try) * 2 + refuses_forced
+    assert await _booked(INTERNAL_BODY["user_id"]) == 10 * len(each_try) * 2
+
+
 async def test_the_owners_quota_is_the_owners(monkeypatch):
+    """The refusal comes before any model is asked, so it spends nothing."""
     monkeypatch.setattr(config_module.settings, "ai_daily_token_quota", 100)
+    wire = _wire("anthropic", REFUSALS[0])
+    client = AIClient(provider=wire.provider(), max_tokens=64)
+    app.dependency_overrides[get_ai_client] = lambda: client
     async with AsyncSessionLocal() as db:
         await usage_repo.record_usage(
             db, uuid.UUID(INTERNAL_BODY["user_id"]), Usage(input_tokens=150)
@@ -354,6 +383,8 @@ async def test_the_owners_quota_is_the_owners(monkeypatch):
     assert body.keys() == {"detail", "reason"}
     assert body["detail"].keys() == {"limit", "used", "remaining", "reset_at"}
     assert body["reason"] == "owner_quota"
+    assert wire.requests == []
+    assert await _booked(INTERNAL_BODY["user_id"]) == 150
 
 
 async def test_no_provider_is_configured(monkeypatch):

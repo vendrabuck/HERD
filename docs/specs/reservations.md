@@ -2247,8 +2247,9 @@ routes in section 5; background work `purpose_classify_loop` every
   model is asked, spends nothing, and ends with the day (issue #706), so the owner's rows
   wait with their attempts as they are, however long it lasts, and the tick continues with
   the rows of other owners. So the sweep asks for one row at most `PURPOSE_CLASSIFY_MAX_ATTEMPTS` times
-  in which the model answered, each of at most two answered model requests, until a backfill
-  gives it its attempts back. The count is
+  in which the model answered, each of at most two answered model requests (four where
+  the endpoint refuses a forced tool choice, AI-PROV-21), until a backfill gives it its
+  attempts back. The count is
   made in the database, so two that end at the same moment are two. A refusal is logged as
   one WARNING with its `reason`, and the action `purpose_classify_row_refused` when it
   counts, `purpose_classify_owner_waits` for the owner's quota,
