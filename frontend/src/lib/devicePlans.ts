@@ -22,13 +22,14 @@ import type {
   DevicePlanPage,
   DevicePlanRow,
   DevicePlanSummary,
+  DevicePlanWrites,
   DraftDevicePlanRequest,
 } from "@/types/devicePlan.types";
 import type { DeviceTemplate } from "@/types/template.types";
 
 /**
- * What the Create with AI page (AI-PLAN-18 to AI-PLAN-25) says and decides about a plan
- * of devices, apart from how it draws it.
+ * What the Create with AI page (AI-PLAN-18 to AI-PLAN-32) says and decides about a plan
+ * of devices or of a new template, apart from how it draws it.
  */
 
 export const CREATE_WITH_AI_PATH = "/admin/create-with-ai";
@@ -110,26 +111,59 @@ const isSourceTable: FieldCheck = (table) =>
       ),
   });
 
-const isRow: FieldCheck = (row) =>
-  hasFields(row, {
-    number: isNumber,
-    name: isString,
-    values: isRecordOf(isPlainValue),
-    waits_for: isStringList,
-    marks: (marks) =>
-      hasFields(marks, { name: isMarks, values: isRecordOf(isMarks), from_template: isStringList, missing: isStringList }),
-    refused: isStringOrNull,
-    result: (result) => result === null || isOutcome(result),
-    reason: isStringOrNull,
-  });
+/** An object of exactly these keys and at most `may` more: a part the page does not know is one it would not show. */
+const isExactly = (value: unknown, fields: Record<string, FieldCheck>, may: readonly string[] = []) =>
+  hasFields(value, fields) && Object.keys(value as object).every((key) => Object.keys(fields).includes(key) || may.includes(key));
 
+const ROW_FIELDS: Record<string, FieldCheck> = {
+  number: isNumber,
+  name: isString,
+  values: isRecordOf(isPlainValue),
+  waits_for: isStringList,
+  marks: (marks) =>
+    hasFields(marks, { name: isMarks, values: isRecordOf(isMarks), from_template: isStringList, missing: isStringList }),
+  refused: isStringOrNull,
+  result: (result) => result === null || isOutcome(result),
+  reason: isStringOrNull,
+};
+const isRow: FieldCheck = (row) => isExactly(row, ROW_FIELDS, ["source"]);
+
+const isDefault: FieldCheck = (value) => value === null || isPlainValue(value);
 const isField: FieldCheck = (field) =>
-  hasFields(field, {
+  isExactly(
+    field,
+    { key: isString, label: isString, type: isString, default: isDefault, has_default: isBoolean },
+    // Not shown of a stored template: inventory judges a value by them, and says so.
+    ["required", "options"],
+  );
+
+/** A password field of a new template has no default and no choices, and one that had would not be shown. */
+const isNewTemplateField: FieldCheck = (field) =>
+  isExactly(field, {
     key: isString,
     label: isString,
-    type: isString,
-    default: (value) => value === null || isPlainValue(value),
-    has_default: isBoolean,
+    type: oneOf(["string", "number", "boolean", "dropdown", "password"]),
+    required: isBoolean,
+    default: isDefault,
+    options: (options) => options === null || isStringList(options),
+    warning: isStringOrNull,
+  }) && (!isPasswordField(field as DevicePlanField) || ((field as DevicePlanField).default === null && (field as DevicePlanField).options === null));
+
+const isNewTemplate: FieldCheck = (template) =>
+  isExactly(template, {
+    name: isString,
+    driver_id: isString,
+    driver_name: isString,
+    exclusive: isBoolean,
+    description: isStringOrNull,
+    vendor: isString,
+    model: isString,
+    part_number: isStringOrNull,
+    sections: (sections) =>
+      isListOf(sections, (section) => isExactly(section, { name: isString, fields: (fields) => isListOf(fields, isNewTemplateField) })),
+    result: (result) => result === null || isOutcome(result),
+    reason: isStringOrNull,
+    template_id: isStringOrNull,
   });
 
 const SUMMARY_FIELDS: Record<string, FieldCheck> = {
@@ -149,17 +183,31 @@ const SUMMARY_FIELDS: Record<string, FieldCheck> = {
   confirmed_at: isInstantOrNull,
 };
 
+/** Every part of a plan the page has a place for. */
+const PLAN_PARTS = new Set([
+  ...[...Object.keys(SUMMARY_FIELDS), "finished_at", "fingerprint", "fields", "rows", "explanation", "masked_lines", "problem"],
+  ...["source_table", "creates_template", "new_template"],
+]);
+
 /**
- * Whether the page can show all of a plan: devices and nothing else, since it cannot show a
- * template the plan creates and so must not confirm one; as many rows as it counts, no value
- * under a password field, whose column the page leaves out, and for a plan from a table, and no
- * other, where each row stood in it.
+ * THE judge of whether the page can show all of a plan, and so whether it may confirm it
+ * (ADM-2). A part it does not know, a device group among them, refuses the whole plan. A
+ * template the plan creates is there when the plan says that it creates one, and by the same
+ * name; such a plan alone can be without devices and a topology type, and says once it is done
+ * what became of the template. Then as many rows as it counts, no value under a password field,
+ * whose column the page leaves out, and for a plan from a table, and no other, where each row
+ * stood in it.
  */
-function isWhole({ devices, rows, fields, source_table, topology_type, creates_template, new_template }: DevicePlan): boolean {
-  if (topology_type === null || creates_template !== undefined || new_template !== undefined) return false;
+function isWhole(plan: DevicePlan): boolean {
+  const { devices, rows, fields, source_table, topology_type, creates_template, new_template } = plan;
+  if (!Object.keys(plan).every((part) => PLAN_PARTS.has(part))) return false;
+  if (new_template === undefined ? creates_template !== undefined : creates_template !== true || !isNewTemplate(new_template)) return false;
+  if (new_template !== undefined && (new_template.name !== plan.template_name || (plan.state === "done" && new_template.result === null))) return false;
+  if (topology_type === null && (new_template === undefined || devices > 0)) return false;
   const isFromTable = source_table !== undefined;
   if ((isFromTable && !isSourceTable(source_table)) || !rows.every(({ source }) => (isFromTable ? isSource(source) : source === undefined))) return false;
-  const passwords = fields.filter(isPasswordField).map((field) => field.key);
+  const defined = [...fields, ...(new_template?.sections.flatMap((section) => section.fields) ?? [])];
+  const passwords = defined.filter(isPasswordField).map((field) => field.key);
   return rows.length === devices && !rows.some((row) => passwords.some((key) => ownValue(row.values, key) !== undefined));
 }
 
@@ -194,7 +242,21 @@ export function planInFlightSince(plan: DevicePlan | undefined, confirmLostAt: n
   if (plan === undefined) return confirmLostAt;
   if (!isDevicePlan(plan)) return null;
   if (plan.state === "confirmed") return Date.parse(plan.confirmed_at ?? "");
-  return plan.state === "open" ? confirmLostAt : null;
+  return plan.state === "open" ? confirmLostAt : templateReadSince(plan);
+}
+
+/** How long after the last result HERD may still read the new template once more (AI-NEW-22). */
+const TEMPLATE_READ_MS = 45_000;
+
+/**
+ * A plan is done a little before it can say that its new template was changed meanwhile, so the page reads on for that
+ * long. HERD looks whenever it sent devices, also when the change had every one of them refused.
+ */
+function templateReadSince({ new_template, outcomes, problem, finished_at }: DevicePlan): number | null {
+  const wasSent = Object.entries(outcomes).some(([outcome, count]) => outcome !== "not_tried" && count > 0);
+  if (new_template?.result !== "created" || !wasSent || problem !== null || finished_at === null) return null;
+  const since = Date.parse(finished_at);
+  return Math.abs(Date.now() - since) < TEMPLATE_READ_MS ? since : null;
 }
 
 // --- What a request that failed says -------------------------------------------------
@@ -202,22 +264,38 @@ export function planInFlightSince(plan: DevicePlan | undefined, confirmLostAt: n
 /** A draft, a refinement, or a plan of the rest: each makes a new plan or none. */
 export const NEW_PLAN_LOST_TEXT = answerLostText("the plan may have been made, or may still be made", "the list of plans");
 
-export const CONFIRM_LOST_TEXT =
-  "No usable answer came back, so the devices may have been created. This page keeps reading the plan and shows what was recorded. Confirming again is safe: a plan is written once.";
+/** What a confirm of `plan` may have created. */
+const whatIsCreated = (plan: DevicePlan) =>
+  plan.new_template === undefined ? "the devices" : plan.devices === 0 ? "the template" : "the template and its devices";
+
+/** For a person who left a plan whose confirm was answered while it is still being written. */
+export const beingCreatedText = (plan: DevicePlan) =>
+  `${whatIsCreated(plan)} ${plan.new_template !== undefined && plan.devices === 0 ? "is" : "are"} being created`;
+
+const confirmLost = (what: string) => `No usable answer came back, so ${what} may have been created.`;
+
+const KEEPS_READING_TEXT =
+  "This page keeps reading the plan and shows what was recorded. Confirming again is safe: a plan is written once.";
+
+export const CONFIRM_LOST_TEXT = `${confirmLost("the devices")} ${KEEPS_READING_TEXT}`;
+export const confirmLostText = (plan: DevicePlan) => `${confirmLost(whatIsCreated(plan))} ${KEEPS_READING_TEXT}`;
 
 /**
  * In place of a plan that was read and that the service has no more (AI-PLAN-16). It says
  * nothing of the devices: a confirm that was on its way when the day ended can still be marked.
  */
-export const PLAN_GONE_TEXT =
-  "This plan is gone: a plan nobody confirms is deleted 24 hours after it was made. If you sent a confirm of it just before, look for its devices in the inventory before you draft them again.";
+const planGone = (what: string, again: string) =>
+  `This plan is gone: a plan nobody confirms is deleted 24 hours after it was made. If you sent a confirm of it just before, look for ${what} in the inventory before you ${again}.`;
+export const PLAN_GONE_TEXT = planGone("its devices", "draft them again");
+export const planGoneText = (plan: DevicePlan) =>
+  plan.new_template === undefined ? PLAN_GONE_TEXT : planGone(whatIsCreated(plan), "plan again");
 
 /** Beside a failed read of something the page goes on reading by itself (`pollUntilKnown`). */
 export const READ_AGAIN_TEXT = "This page tries again by itself, after a longer wait each time.";
 
-/** `CONFIRM_LOST_TEXT` for a person who left the plan meanwhile. */
-export const CONFIRM_LOST_ELSEWHERE_TEXT =
-  "No usable answer came back, so the devices may have been created. Open the plan under Create with AI to see what was recorded.";
+/** `confirmLostText` for a person who left the plan meanwhile. */
+export const confirmLostElsewhereText = (plan: DevicePlan) =>
+  `${confirmLost(whatIsCreated(plan))} Open the plan under Create with AI to see what was recorded.`;
 
 function planRefusalText(err: unknown): string {
   if (responseStatus(err) === 429) return dailyAiLimitText(responseDetail(err));
@@ -273,6 +351,9 @@ export const PAGE_WORDS = {
   typedForAll: "typed for every device as",
   credential: "looks like a password or a key; it is stored as plain text, and every administrator can read it",
   unread: "No name and no value was taken from this line.",
+  yes: "Yes",
+  no: "No",
+  notAsked: "Not asked: a yes or no",
 } as const;
 
 export const OUTCOME_LABELS: Record<DevicePlanOutcome, string> = {
@@ -291,6 +372,16 @@ export const STATE_LABELS: Record<DevicePlanSummary["state"], string> = {
 
 export const countedDevices = (count: number) => `${count} ${count === 1 ? "device" : "devices"}`;
 
+/** What a plan holds, without a name. */
+export const planText = ({ creates_template, devices }: Pick<DevicePlanSummary, "creates_template" | "devices">) =>
+  [...(creates_template === true ? ["a new template"] : []), ...(devices > 0 || creates_template !== true ? [countedDevices(devices)] : [])].join(" and ");
+
+/** The words for what became of a new template: the one of a device but where that names a device. */
+export const TEMPLATE_OUTCOME_LABELS: Record<DevicePlanOutcome, string> = {
+  ...OUTCOME_LABELS,
+  changed_existing: "Existing template changed",
+};
+
 /** "2 created, 1 refused": how the plan's rows ended; empty before they did. */
 export function outcomeSummary(plan: Pick<DevicePlanSummary, "outcomes">): string {
   return OUTCOME_ORDER.filter((outcome) => plan.outcomes[outcome])
@@ -298,10 +389,35 @@ export function outcomeSummary(plan: Pick<DevicePlanSummary, "outcomes">): strin
     .join(", ");
 }
 
+/** How a plan that is done ended, each step in the order it was written. */
+export function endSummary(plan: Pick<DevicePlan, "outcomes" | "new_template">): string {
+  const devices = outcomeSummary(plan);
+  const end = plan.new_template?.result ?? null;
+  if (end === null) return devices;
+  return [`Template: ${TEMPLATE_OUTCOME_LABELS[end].toLowerCase()}`, ...(devices === "" ? [] : [`Devices: ${devices}`])].join(". ");
+}
+
+/** Whether HERD says of a part of the plan that it does not know what became of it, and looks again when asked. */
+export const isLookedForAgain = ({ outcomes, new_template }: DevicePlan) =>
+  (outcomes.not_known ?? 0) > 0 || new_template?.result === "not_known";
+
 export const isPasswordField = (field: Pick<DevicePlanField, "type">) => field.type === "password";
 
 /** The rows a confirm writes: those the rehearsal did not refuse. */
 export const acceptedRows = (plan: DevicePlan) => plan.rows.filter((row) => row.refused === null);
+
+/**
+ * How many of each thing the plan on screen creates. The button says these numbers and its
+ * press sends the same object, so the service compares with what the person read.
+ */
+export const writesOf = (plan: DevicePlan): DevicePlanWrites => ({
+  template: plan.new_template === undefined ? 0 : 1,
+  devices: acceptedRows(plan).length,
+  groups: 0,
+});
+
+export const writesText = ({ template, devices }: DevicePlanWrites) =>
+  [...(template > 0 ? ["1 template"] : []), ...(devices > 0 ? [countedDevices(devices)] : [])].join(" and ");
 
 export interface PlanColumn {
   key: string;
@@ -363,8 +479,10 @@ export interface PlanChanges {
 
 /** The plans before one, for what changed and which marks a remark took off (AI-PLAN-20). */
 export interface EarlierPlans {
-  /** The one it was made from first. */
+  /** The one it was made from first. Empty for a first draft on the template of `base`. */
   plans: DevicePlan[];
+  /** The plan of the new template alone that the first draft was made on, if it was made on one. */
+  base?: DevicePlan;
   /** Whether the last of them is the first draft; else the ones before it are not told. */
   isWhole: boolean;
 }
@@ -563,12 +681,16 @@ export function missingPasswords(plan: DevicePlan, typed: TypedPasswords): numbe
   return missing.size;
 }
 
-/** The confirm's body for the plan on screen. A box left empty is not sent. */
-export function confirmBody(plan: DevicePlan, typed: TypedPasswords): ConfirmDevicePlanRequest {
+/**
+ * The confirm's body for the plan on screen. A box left empty is not sent. `writes` are the
+ * counts the button showed; a plan of devices alone needs none.
+ */
+export function confirmBody(plan: DevicePlan, typed: TypedPasswords, writes?: DevicePlanWrites): ConfirmDevicePlanRequest {
   const filled = (values: ReadonlyMap<string, string>) =>
     Object.fromEntries([...values].filter(([, value]) => value !== ""));
   return {
     fingerprint: plan.fingerprint,
+    ...(writes !== undefined && writes.template > 0 ? { writes } : {}),
     passwords: filled(typed.all),
     row_passwords: Object.fromEntries([...typed.own].map(([number, values]) => [String(number), filled(values)])),
   };

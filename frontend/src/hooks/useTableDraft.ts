@@ -3,6 +3,7 @@ import { readTableColumns } from "@/api/devicePlans";
 import { planFailureText } from "@/lib/devicePlans";
 import {
   COLUMNS_LOST_TEXT,
+  draftedOn,
   FILE_NOT_READ_TEXT,
   NO_TABLE,
   openFile,
@@ -13,6 +14,7 @@ import {
   withMappingOf,
   withTable,
   withTemplate,
+  type DraftTemplate,
   type TableDraft,
 } from "@/lib/devicePlanTables";
 import { isFocusLoose } from "@/lib/looseFocus";
@@ -74,15 +76,15 @@ export function useTableDraft() {
     else setDraft((before) => withTable(before, { file: opened }));
   };
 
-  /** `headerLine` is the line the person named, 0 for none, or null for HERD's guess. */
-  const readColumns = async (templateId: string, headerLine: number | null) => {
+  /** `on` is the template, or the id of a stored one; `headerLine` is the line the person named, 0 for none, or null for HERD's guess. */
+  const readColumns = async (on: DraftTemplate | string, headerLine: number | null) => {
     if (out.current !== null) return;
     const mine = new AbortController();
     out.current = mine;
     const from = { control: document.activeElement };
     setIsReading(true);
     setRefusal(null);
-    const request = { template_id: templateId, file: tableBytes(draft), separator: draft.separator, header_line: headerLine };
+    const request = { ...draftedOn(typeof on === "string" ? { id: on } : on), file: tableBytes(draft), separator: draft.separator, header_line: headerLine };
     try {
       const columns = await readTableColumns(request, mine.signal);
       if (out.current !== mine) return;

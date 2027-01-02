@@ -1,6 +1,7 @@
 import { useState } from "react";
 import { Link } from "react-router-dom";
 import { PLANS_PAGE_SIZE, useDevicePlans } from "@/api/devicePlans";
+import { PlanName } from "@/components/admin/device-plans/PlanName";
 import { Card, CardHeader } from "@/components/ui/Card";
 import { EmptyState } from "@/components/ui/EmptyState";
 import { Pagination } from "@/components/ui/Pagination";
@@ -8,7 +9,7 @@ import { ReadFailure } from "@/components/ui/ReadFailure";
 import { StatusBadge } from "@/components/ui/StatusBadge";
 import { TopoBadge } from "@/components/ui/TopoBadge";
 import { useHeldFailure } from "@/hooks/useHeldFailure";
-import { CREATE_WITH_AI_PATH, countedDevices, outcomeSummary, STATE_LABELS } from "@/lib/devicePlans";
+import { CREATE_WITH_AI_PATH, outcomeSummary, STATE_LABELS } from "@/lib/devicePlans";
 import { loadState, noItems } from "@/lib/loadState";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { DevicePlanSummary } from "@/types/devicePlan.types";
@@ -66,7 +67,7 @@ function PlanListRow({ plan, isReplaced }: { plan: DevicePlanSummary; isReplaced
           to={`${CREATE_WITH_AI_PATH}?plan=${encodeURIComponent(plan.id)}`}
           className="text-blue-600 hover:underline"
         >
-          {countedDevices(plan.devices)} from <bdi>{containedText(plan.template_name)}</bdi>
+          <PlanName plan={plan} isFirst />
         </Link>
       </td>
       <td className="px-4 py-3">
@@ -80,6 +81,8 @@ function PlanListRow({ plan, isReplaced }: { plan: DevicePlanSummary; isReplaced
       </td>
       <td className="px-4 py-3 text-gray-600">
         {outcomeSummary(plan) || (plan.refused > 0 ? `${plan.refused} left out` : "")}
+        {/* The list does not carry what became of the template. */}
+        {plan.creates_template === true && plan.state === "done" && <span className="block">Template: open the plan to see</span>}
       </td>
       <td className={`px-4 py-3 text-gray-600 ${BREAK_ANYWHERE_CLASS}`}>
         <bdi>{containedText(plan.person)}</bdi>

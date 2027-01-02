@@ -301,6 +301,10 @@ UNBOUNDED_AT_THE_DEFAULT = {
         "a fingerprint, and the passwords of at most 500 rows for the few password fields of"
         " one template: about 65 KB with one of 100 characters for each row"
     ),
+    ("ai-orchestrator", "POST", "/admin/plans/{plan_id}/groups"): (
+        "at most five groups: a name, a description of at most 2000 characters, and row"
+        " numbers, 500 of them in a plan: about 30 KB"
+    ),
     ("ai-orchestrator", "POST", "/admin/plans/template"): (
         "a template's name, description, and field sections, as inventory's template"
         " create takes them (a form's fields), and an answer for each field"
@@ -481,6 +485,18 @@ FORWARDS: dict[tuple[str, str, str], tuple[str, object]] = {
             ("inventory", "POST", "/templates/import"),
             ("inventory", "POST", "/import/rehearsal"),
         ],
+    ),
+    (
+        "services/ai-orchestrator/app/services/device_plan_inventory.py",
+        "_send_json",
+        "post POST _url(path)",
+    ): (
+        "bounded",
+        # A character JSON escapes takes six bytes.
+        (
+            20000,
+            "GROUP_DEVICES_MAX (500) device ids, or a name and a description of 2100 characters",
+        ),
     ),
     (
         "services/ai-orchestrator/app/services/providers/anthropic_provider.py",

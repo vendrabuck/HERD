@@ -3,7 +3,7 @@ import { PlanNotice } from "@/components/admin/device-plans/PlanText";
 import { StoredText } from "@/components/admin/device-plans/StoredText";
 import { Button } from "@/components/ui/Button";
 import type { TableDrafting } from "@/hooks/useTableDraft";
-import { counted, HELD_BACK_LABELS, shapesText, tableFacts, withHeldBack, type Mapper } from "@/lib/devicePlanTables";
+import { counted, HELD_BACK_LABELS, shapesText, tableFacts, withHeldBack, type DraftTemplate, type Mapper } from "@/lib/devicePlanTables";
 import type { DevicePlanTableColumn, DevicePlanTableColumns } from "@/types/devicePlan.types";
 
 /**
@@ -14,13 +14,13 @@ import type { DevicePlanTableColumn, DevicePlanTableColumns } from "@/types/devi
 export function ColumnsStep({
   table,
   columns,
-  templateId,
+  template,
   mappedBy,
   disabled,
 }: {
   table: TableDrafting;
   columns: DevicePlanTableColumns;
-  templateId: string;
+  template: DraftTemplate;
   mappedBy: Mapper;
   disabled: boolean;
 }) {
@@ -47,7 +47,7 @@ export function ColumnsStep({
           </ul>
         </PlanNotice>
       )}
-      <HeaderLine table={table} columns={columns} templateId={templateId} disabled={disabled} />
+      <HeaderLine table={table} columns={columns} template={template} disabled={disabled} />
       <p className="text-sm text-gray-700">
         {mappedBy === "assistant"
           ? "The assistant gets the names of the template's fields, and of each column its number and what the last column here says. It gets nothing else of the table."
@@ -138,12 +138,12 @@ type Answer = "shown" | "other" | "none";
 function HeaderLine({
   table,
   columns,
-  templateId,
+  template,
   disabled,
 }: {
   table: TableDrafting;
   columns: DevicePlanTableColumns;
-  templateId: string;
+  template: DraftTemplate;
   disabled: boolean;
 }) {
   const [asked, setAsked] = useState<"other" | "none" | null>(null);
@@ -208,7 +208,7 @@ function HeaderLine({
             size="sm"
             disabled={isOff || !isLine}
             aria-busy={table.isReading}
-            onClick={() => void table.readColumns(templateId, named)}
+            onClick={() => void table.readColumns(template, named)}
           >
             {asked === "none" ? "Read the table without headers" : "Read the columns with this line"}
           </Button>

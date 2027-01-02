@@ -11,6 +11,7 @@ import {
   canvasText,
 } from "@/lib/canvasValues";
 import { nodeFootprint } from "@/lib/canvasPlacement";
+import { BREAK_ANYWHERE_CLASS, isolated } from "@/lib/operatorText";
 
 // Issue #989: the refusal shown when a connection touches a node with no device.
 export const DEVICE_LESS_NODE_MESSAGE =
@@ -21,16 +22,33 @@ export interface ConnectionRefusal {
   // The react-hot-toast id the refusal is shown under, so a repeated attempt
   // replaces the toast instead of stacking another.
   toastId: string;
+  // Set when the message holds a name, which can be long and unbroken.
+  className?: string;
+}
+
+/**
+ * The one sentence for a dynamic instance no line can reach (TOPO-INST-6). It speaks of
+ * this one and promises nothing, so it stays true of an instance without ports once
+ * another can have some.
+ */
+function noPortRefusal(instance: Node<CanvasNodeData>): ConnectionRefusal {
+  const name = nodeDisplayName(instance);
+  return {
+    message: `${isolated(name.trim() === "" ? UNNAMED_DEVICE_LABEL : name)} has no network port HERD can connect.`,
+    toastId: "dynamic-instance",
+    className: BREAK_ANYWHERE_CLASS,
+  };
 }
 
 /**
  * Why a line between these two canvas nodes is refused, or null when it is
- * allowed. The ONE rule for both ways of starting a line (issue #1323): a
- * handle drag (the page's isValidConnection, which toasts the refusal) and the
+ * allowed. The ONE rule for every way of drawing a line (issue #1323): from a
+ * handle (useLineRefusals, which toasts the refusal) and the
  * toolbar's "Connect selected" (which shows it as the button's disabled
  * reason), so the keyboard path can never allow a pair the pointer path
  * refuses, or the reverse. Checked in this order: a dynamic placeholder on
- * either end, a dynamic instance on either end, two network elements, a node with no device, and two devices of
+ * either end, a dynamic instance on either end (the source is named when both
+ * are), two network elements, a node with no device, and two devices of
  * different topology types. A device and a network element are allowed (the
  * attach dialog, ADR 0012), as are two devices of one topology type (the
  * wiring dialog).
@@ -45,12 +63,8 @@ export function connectionRefusal(
       toastId: "dynamic-placeholder",
     };
   }
-  if (isInstanceNode(source) || isInstanceNode(target)) {
-    return {
-      message: "Dynamic instances have no ports, so no line can be drawn to one",
-      toastId: "dynamic-instance",
-    };
-  }
+  const instance = [source, target].find(isInstanceNode);
+  if (instance) return noPortRefusal(instance);
   if (isNetworkElement(source) && isNetworkElement(target)) {
     return { message: "Network elements cannot be linked to each other", toastId: "element-to-element" };
   }

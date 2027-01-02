@@ -303,6 +303,10 @@ NOT_IN_THE_DATA = {
     "POST /api/ai/admin/plans/[id]/confirm [a template and 50 devices]": _DEVICE_PLANS_ONLY,
     "POST /api/ai/admin/plans/table [500 devices on a planned template]": _DEVICE_PLANS_ONLY,
     "POST /api/ai/admin/plans/[id]/confirm [a template and 500 devices]": _DEVICE_PLANS_ONLY,
+    "POST /api/ai/admin/plans/[id]/groups [5 groups of 500 devices]": _DEVICE_PLANS_ONLY,
+    "POST /api/ai/admin/plans/[id]/confirm [a template, 500 devices, and 5 groups]": (
+        _DEVICE_PLANS_ONLY
+    ),
     "GET /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
     "POST /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,
     "PUT /api [assistant turn setup]": _ASSISTANT_TURNS_ONLY,

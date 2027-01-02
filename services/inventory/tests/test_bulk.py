@@ -3047,49 +3047,28 @@ async def test_every_line_ending_imports_the_same_devices(client, ending, dry_ru
 
 
 @pytest.mark.asyncio
-async def test_a_bare_cr_in_an_unquoted_cell_ends_the_line(client):
-    """Read the way a spreadsheet reads it: the text after the CR is a new row, and
-    each part is judged on its own."""
-    await _create_template(client, name="Firewall")
-    resp = await _import_csv(
-        client,
-        "/devices/import",
-        "name,template_name,topology_type,field_data\r\n"
-        "d1,Fire\rwall,PHYSICAL\r\n"
-        f"d2,Firewall,PHYSICAL,{_MODEL_CELL}\r\n",
-    )
-    assert resp.status_code == 200, resp.text
-    assert [(r["action"], r["identity"], r["reason"]) for r in resp.json()["rows"]] == [
-        ("reject", "d1", "template not found by name: 'Fire'"),
-        ("reject", "wall", "template not found by name: 'PHYSICAL'"),
-        ("create", "d2", None),
-    ]
-
-
-@pytest.mark.asyncio
 @pytest.mark.parametrize("path", ["/devices/import", "/templates/import"])
 @pytest.mark.parametrize(
     ("text", "rows"),
     [
         ("name,template_name\na\x00b,Firewall\n", 1),
-        ('name,template_name\n"d1,Firewall\n', 1),
         ('name,template_name\nd"1,Firewall\n', 1),
-        ('name,template_name\n"d"1,Firewall\n', 1),
-        ("name,template_name\nd1,Firewall,extra,cells\n", 1),
+        ("name,template_name\nd1,Firewall,,\n", 1),
+        ("name,template_name\nd1\n", 1),
         ("", 0),
         ("name,template_name\n", 0),
     ],
     ids=[
         "nul",
-        "unterminated_quote",
         "quote_inside_unquoted_cell",
-        "text_after_a_closing_quote",
-        "extra_cells",
+        "empty_extra_cells",
+        "a_short_row",
         "empty_file",
         "header_only",
     ],
 )
 async def test_csv_the_module_reads_leniently_is_judged_not_a_500(client, path, text, rows):
+    """Odd, and read as it is written. What is refused: `test_bulk_malformed_csv.py`."""
     await _create_template(client, name="Firewall")
     resp = await _import_csv(client, path, text)
     assert resp.status_code == 200, resp.text

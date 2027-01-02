@@ -96,9 +96,10 @@ to `reservations.md`.
 | POST | `/admin/plans/template/proposal` | admin or superadmin, feature on | 200 | AI-NEW-1 to AI-NEW-6, AI-PLAN-1, AI-PLAN-2, AI-PLAN-5, AI-QUOTA-2 |
 | POST | `/admin/plans/template` | admin or superadmin, feature on | 201 | AI-NEW-10 to AI-NEW-14, AI-NEW-18, AI-PLAN-1, AI-PLAN-2, AI-PLAN-10 |
 | POST | `/admin/plans/{id}/devices` | the plan's person, feature on | 201 | AI-NEW-19 to AI-NEW-21, AI-PLAN-1 to AI-PLAN-7, AI-PLAN-9, AI-PLAN-10, AI-PLAN-16, AI-QUOTA-2 |
-| POST | `/admin/plans/{id}/refine` | the plan's person, feature on | 201 | AI-PLAN-1 to AI-PLAN-10, AI-PLAN-16, AI-PLAN-17, AI-NEW-18, AI-NEW-19, AI-QUOTA-2 |
-| POST | `/admin/plans/{id}/again` | the plan's person, feature on | 201 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-4, AI-PLAN-8, AI-PLAN-10, AI-PLAN-14 to AI-PLAN-17, AI-NEW-18, AI-NEW-24 |
-| POST | `/admin/plans/{id}/confirm` | the plan's person, feature on | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-9 to AI-PLAN-14, AI-PLAN-16, AI-PLAN-17, AI-NEW-7 to AI-NEW-9, AI-NEW-12, AI-NEW-14 to AI-NEW-17, AI-NEW-22, AI-NEW-23 |
+| POST | `/admin/plans/{id}/groups` | the plan's person, feature on | 201 | AI-NEW-25 to AI-NEW-28, AI-PLAN-1, AI-PLAN-2, AI-PLAN-8 to AI-PLAN-10, AI-PLAN-16 |
+| POST | `/admin/plans/{id}/refine` | the plan's person, feature on | 201 | AI-PLAN-1 to AI-PLAN-10, AI-PLAN-16, AI-PLAN-17, AI-NEW-18, AI-NEW-19, AI-NEW-32, AI-QUOTA-2 |
+| POST | `/admin/plans/{id}/again` | the plan's person, feature on | 201 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-4, AI-PLAN-8, AI-PLAN-10, AI-PLAN-14 to AI-PLAN-17, AI-NEW-18, AI-NEW-24, AI-NEW-32 |
+| POST | `/admin/plans/{id}/confirm` | the plan's person, feature on | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-9 to AI-PLAN-14, AI-PLAN-16, AI-PLAN-17, AI-NEW-7 to AI-NEW-9, AI-NEW-12, AI-NEW-14 to AI-NEW-17, AI-NEW-22, AI-NEW-23, AI-NEW-27, AI-NEW-29 to AI-NEW-31 |
 | GET | `/admin/plans` | admin or superadmin, feature on; own plans and confirmed ones | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-14, AI-PLAN-16 |
 | GET | `/admin/plans/{id}` | admin or superadmin, feature on; an own plan or a confirmed one | 200 | AI-PLAN-1, AI-PLAN-2, AI-PLAN-10, AI-PLAN-14, AI-PLAN-16 |
 | POST | `/classify-purpose/preview` | any signed-in user, feature on | 200 | AI-PURPOSE-1, AI-PURPOSE-3, AI-PURPOSE-4, AI-PURPOSE-5, AI-PURPOSE-7, AI-PURPOSE-10 to AI-PURPOSE-13 |
@@ -3420,7 +3421,7 @@ or deletes a device (ADR 0020, issue #2592).
 `GET /admin/plans/{id}` (`services/ai-orchestrator/app/routes/device_plans.py`). The order
 of the steps is in `services/ai-orchestrator/app/services/device_plan_flow.py`. The page is
 Create with AI, `/admin/create-with-ai` (`frontend/src/pages/admin/CreateWithAIPage.tsx`), and
-its rules are AI-PLAN-18 to AI-PLAN-25.
+its rules are AI-PLAN-18 to AI-PLAN-32.
 
 **Rules.**
 
@@ -3519,16 +3520,16 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   came from in `from_plan_id`, in the list too. The fingerprint covers everything the review
   shows and the write sends but the typed passwords and the explanation, which inventory is
   never sent; so it can be computed again from a confirmed plan too. Where a plan from a table
-  came from is covered (AI-TABLE-11), and so is the template a plan creates (AI-NEW-18); the fingerprint of a plan
-  that has no `source_table` or no `new_template` leaves that out, so the plans stored before
-  either existed keep theirs. A confirm computes it
+  came from is covered (AI-TABLE-11), and so are the template a plan creates (AI-NEW-18) and its groups (AI-NEW-29); the
+  fingerprint of a plan that has no `source_table`, `new_template`, or `new_groups` leaves that
+  out, so the plans stored before any of them existed keep theirs. A confirm computes it
   from the stored plan, and one that names another is 409 `another_plan`. A plan that was
   refined since can still be confirmed, and writes itself. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `content_of`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan.py` (`test_the_fingerprint_changes_with_every_part_of_the_content_and_every_part_of_a_row`, `test_a_plan_from_a_text_keeps_the_fingerprint_it_was_stored_with`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_a_refinement_is_a_new_plan_and_the_old_one_stays_as_it_was`, `test_a_plan_that_was_refined_writes_only_itself`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_plan_reads_back_exactly_as_it_was_shown`, `test_a_plan_altered_in_the_database_is_not_written`, `test_the_migration_keeps_every_stored_plan_and_counts_it`)
 - **AI-PLAN-10.** A route ends its database transaction before it waits for the model or for
   inventory, so no pooled connection is held meanwhile. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `rehearse_and_store`, `confirm`, `_write_devices`, `_write_template`, `_tell_of_a_changed_template`, `settle`); `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`plan_template`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`draft`, `refine`, `again`, `rehearse_and_store`, `confirm`, `_write_devices`, `_write_template`, `_tell_of_a_changed_template`, `settle`); `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`plan_template`); `services/ai-orchestrator/app/services/device_plan_group_flow.py` (`plan_groups`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`_read_ids`, `_create`, `_fill`, `_store_end`); `services/common/herd_common/read_transaction.py` (`end_read_transaction`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_no_connection_is_held_while_the_model_or_inventory_is_waited_for`, `test_many_drafts_at_once_leave_the_pool_to_others`)
 - **AI-PLAN-11.** A confirm goes in this order: the fingerprint; the counts of `writes`
   (AI-NEW-14); the template again, or the driver of a new one (AI-NEW-12), refused
@@ -3542,7 +3543,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   new one, so inventory refuses each row whose template is another one or was changed since, in the
   transaction that creates the device (INV-BULK-34): the devices before the change are `created`,
   the rest `refused` with that reason, and planned again (AI-PLAN-15) they stand on the template as
-  it is then. The rehearsal names none. Last, the results are stored with the step's end. Every refusal before the mark leaves the plan open and writes nothing. A confirm of a plan that
+  it is then. The rehearsal names none. Then the results are stored with the step's end, and the steps of its
+  groups follow, in a plan that creates any (AI-NEW-29). Every refusal before the mark leaves the plan open and writes nothing. A confirm of a plan that
   is confirmed already, also at the same moment, writes nothing and answers what became of
   the first. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`); `services/ai-orchestrator/app/services/device_plan_store.py` (`mark_confirmed`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_import`, `TemplateRead`) \
@@ -3653,7 +3655,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   same page of the list came from reads `replaced by a later plan`. \
   Enforced in: `frontend/src/components/admin/device-plans/PlanRows.tsx` (`PlanRows`); `frontend/src/components/admin/device-plans/StoredText.tsx` (`StoredText`, `Notes`); `frontend/src/components/admin/device-plans/PlanReview.tsx` (`PlanReview`); `frontend/src/components/admin/device-plans/EarlierPlans.tsx` (`EarlierPlans`); `frontend/src/hooks/useEarlierPlans.ts` (`useEarlierPlans`); `frontend/src/api/devicePlans.ts` (`useEarlierDevicePlans`, `EARLIER_PLANS_MAX`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`); `frontend/src/lib/devicePlans.ts` (`PAGE_WORDS`, `planColumns`, `cellOf`, `planChanges`, `valueBefore`, `remarkNotes`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`shows every row, every value, and every mark, the values all rows share once`, `shares a value only when every row has it with the same marks, and never in a plan of one row`, `says what the template fills, with its default, and of a password only that it does`, `renders nothing the model or inventory wrote as markup, and reads odd keys as keys`, `shows names and never an id, in the list, on a plan, and in a failed read`, `a confirmed plan of another person is read, with who made it, and offers nothing`, `marks each value and row the plan before had not, names the rows gone, and the plan by its time`, `says of an unchanged value that lost its mark that only the remark holds it`, `says that nothing is marked when the plan before is gone, and the plan can still be confirmed`, `a plan of the rest names no created device as gone`, `a whole number the browser rounds is said not to be shown exactly`, `two whole numbers the browser rounds alike are not the same for every device, and a rounded default says so`, `asks the browser to keep a value's spaces, wrap it, isolate its direction, and never clip it`, `names that differ only in case are pointed at`, `the list tells an open plan from the one that replaced it, and calls no confirmed one replaced`, `shows the assistant's words to the person who reviews the plan, and to nobody after`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`a stored text that is %j changes nothing the page says, and is read as a value`, `the page puts no word of its own among the values that is not in that list, and none reads as a value`, `an empty stored text is said, since its box would show nothing`, `no word of the page calls a row right: one that inventory took says that`, `a mark that an earlier refinement took off is still told on the plan after it`, `follows them back to the first draft, and reads each once`, `says how far back it knows when an earlier one is gone, and marks what it can`, `reads no more than its bound, and says so`); `frontend/src/test/lib/devicePlans.test.ts` (`every value of every row is in exactly one of the two parts`, `an unmarked value that was marked in any plan before is told, and so is every other one that was not in the first text all along`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_plan_is_seen_whole_at_every_width`, `test_a_draft_that_makes_no_plan_says_why_and_an_invented_value_is_marked`)
-- **AI-PLAN-21.** Only the button `Create <n> devices` sends a confirm, for the plan on
+- **AI-PLAN-21.** Only the button `Create <n> devices`, which for a plan with a new template
+  names that too (AI-PLAN-30), sends a confirm, for the plan on
   screen, by its id and fingerprint, once for a double click; Enter in a password box sends
   nothing. `<n>` leaves out the rows the rehearsal refused, and at 0 there is no button. While
   a refinement or a confirm is out the button is held, and until the plans before an open one
@@ -3693,7 +3696,8 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
 - **AI-PLAN-25.** Any other failure, a 2xx that is no whole plan or, for a confirm, another
   plan included, is never called failed: the page says that the plan may have been made or
   may still be, or that the devices may have been created, and sends nothing again by itself.
-  A plan is whole when it has as many rows as it counts and no value under a password field. \
+  A plan is whole when it has as many rows as it counts, no value under a password field, and no
+  part the page does not know (AI-PLAN-29). \
   The page then goes on reading until the end is known or the page is left, wherever in it the
   person goes: after a lost draft, refinement, or plan of the rest the list, while the list is
   on screen, until it is certain which plan was made; after a lost confirm the plan, while that
@@ -3724,10 +3728,107 @@ its rules are AI-PLAN-18 to AI-PLAN-25.
   moves nobody; a second draft waits for the first while the page is open. \
   Enforced in: `frontend/src/hooks/useLostAnswers.ts` (`useLostAnswers`); `frontend/src/hooks/usePlansRead.ts` (`usePlansRead`); `frontend/src/lib/lostPlans.ts` (`withFoundPlans`, `lostPlans`, `listReadBackTo`); `frontend/src/lib/statusPolling.ts` (`pollUntilKnown`); `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isDevicePlanPage`, `planInFlightSince`, `PLAN_GONE_TEXT`, `NEW_PLAN_LOST_TEXT`, `CONFIRM_LOST_TEXT`); `frontend/src/hooks/useNewPlan.ts` (`useNewPlan`); `frontend/src/api/devicePlans.ts` (`useNewestPlans`, `readPlansBeforeARequest`, `useDevicePlan`); `frontend/src/components/admin/device-plans/LostAnswers.tsx` (`LostPlans`, `LostConfirm`, `ReadAgainNote`); `frontend/src/components/admin/device-plans/PlanView.tsx` (`PlanView`); `frontend/src/components/admin/device-plans/PlanList.tsx` (`PlanList`) \
   Pinned by: `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`%s with %s is said to be not known, never to have failed, and is not sent again`, `a confirm answered with another plan is no answer`, `a confirm whose answer was lost shows what the service recorded`, `a draft whose answer was lost shows in the list when the service has made it, until the next draft`, `the list with %s is said not to be read, never to be empty, and Retry brings it`, `a plan with %s is said not to be read, offers nothing to confirm, and Retry brings it`, `%s %s after the person left the page is told in a toast and moves nobody`, `a draft that ends while another plan is on screen leaves that plan there, and holds a second draft until then`, `a plan with %s is said not to be read, and offers nothing to confirm`); `frontend/src/test/pages/CreateWithAIPageTruth.test.tsx` (`does not end the reading after a lost answer`, `when %s after it fail too`, `waits longer after each failed read, and at most 30 seconds`, `reads nothing behind a hidden tab, and goes on when it is shown again`, `when the sign-in ends and is %s`, `reads nothing once the page is left`, `a lost confirm is still followed after a look at the list`, `a confirm that is lost after the person went to the list is followed when the plan is opened again`, `a lost refinement is told on the plan it was asked from, and on no other`, `a failed read of a plan that nothing waits for is not said to be tried again`, `one read runs at a time when a refinement and then a confirm of one plan were lost`, `a draft that was answered is not taken for the lost one before it, which is still looked for`, `finds the plan while another page of the list is on screen`, `says after 15 minutes of reading that it was probably not made, and reads on`); `frontend/src/test/pages/CreateWithAIPageLost.test.tsx` (`a refinement from before the page was reloaded, and the lost one is still found`, `a refinement this page showed, left with the browser's Back more than five minutes before`, `an old draft of the list, which could not be read when the draft was sent`, `two lost drafts and one plan: neither is said to be probably not made, since the page cannot tell whose it is`, `is shown with its own time where the list could not be read before, opens as itself, and is still told of then`, `is told on the plan it was asked from too, where the page does not say that it reads`, `a request that was refused made no plan, so one after it is the lost one's`, `while it is, the button is held, a second click sends nothing, and nothing can be confirmed`, `a read that is not answered holds the request up for ten seconds, and then it is sent`, `is read no more, the page says that it is gone, and offers nothing to confirm`, `is read no more either when it is opened again and nothing of it is held`, `a 404 of the gateway is no word of the plan: it is still shown, and read on`, `by $way: the plan of the first $route is not said to be made for the second, whose answer was lost`, `a plan opened and left again is the same opening: the first one's plan is not taken for the second's`); `frontend/src/test/hooks/useLostAnswers.test.tsx` (`the page knows every plan it has read, in any page of the list or alone (AI-PLAN-25)`, `and keeps each when the cache has another read in its place, or none`, `$kind; read before: $before; list just before: $list; lost: $lost; then made: $holds`, `a plan that was there before the second request was sent is the first one's, and the next is the second's`, `while another request from the same plan is out, a new plan may be that one's, and its end decides`, `two plans that came at once, for one request, are both shown and neither is picked`, `a plan older than what the list showed then may have been on a later page of it`, `a browser whose clock is %s of the service's says the same`, `a request sent before the page was left and opened again may have made the plan, unless it had ended before the next was sent`, `after a $kind of $source that was out when the page was left, a lost $next is certain only when it was asked from another plan`, `nor is it certain when that request still waited for its own read of the list, or when the page was opened in between`, `one that was answered while the list was read for the next leaves no doubt`, `one that was lost leaves the doubt after its own plan was found too`, `a plan that the read before an earlier request held, and that is deleted since, is not a new one`, `a request lost now is looked for every few seconds, however long another has been`, `another person's plan, and one from another plan, is never it`); `frontend/src/test/lib/statusPolling.test.ts` (`a start that is not known counts as recent, and does not stop the reading`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan whose %s is %s is not`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_draft_whose_answer_is_cut_shows_in_the_list_once_it_is_made`, `test_an_earlier_refinement_is_not_taken_for_one_whose_answer_was_cut`, `test_a_confirm_whose_answer_is_cut_shows_what_was_recorded`, `test_a_confirm_and_the_reads_after_it_are_lost_and_its_end_is_shown_all_the_same`)
+- **AI-PLAN-26.** Beside the template of a draft the page links to the form of a new template
+  (`?new=template`), which says that one plan makes one template and that dynamic and port templates
+  are made in the template editor. The person can describe the device model there, and the
+  assistant's proposal (AI-NEW-1) replaces the texts, the sections, and the fields in the form, each
+  of which the person can change, add, or remove; without a provider the form is filled by hand. A
+  proposal sets no default, no driver, and not "exclusive": the form has no place to take one from,
+  and keeps the driver and "exclusive" as the person left them. Of the answers it sets the "yes" of
+  AI-PLAN-27 alone. Each text of one line that is proposed stands without its line breaks and the
+  spaces at its ends, and every one is sent without those spaces, but for a typed default of the
+  kind text, which is sent as it was typed. What the service marks as not in the person's text is
+  marked until the person changes it, key, label, and kind are called the assistant's words as long
+  as they are, and its explanation and the lines the mask cut stand apart. The driver is picked by
+  its name from those that are not of the type `Hypervisor`, and where stored templates of it have
+  field keys this one lacks the page names them. The form and the description live in the state of
+  the page alone. One proposal is asked for at a time and the form is held meanwhile; one that was
+  refused or whose answer was lost says so and leaves the form as it was, one that comes while
+  another screen is there is told in a toast, and one that comes after the page was left is gone,
+  since HERD keeps none. What a plan of the form was refused for stands under that form and under no
+  other: it goes with Start over, with a proposal, and with the form of another template. An answer
+  that comes while another template's form is there is told in a toast, as on another screen. \
+  Enforced in: `frontend/src/lib/templateDrafts.ts` (`formOfProposal`, `marksOf`, `isAssistants`, `keysOfDriver`, `isProposal`, `proposalFailureText`); `frontend/src/hooks/useTemplateDraft.ts` (`useTemplateDraft`); `frontend/src/pages/admin/CreateWithAIPage.tsx` (`DevicePlans`); `frontend/src/components/admin/device-plans/TemplateForm.tsx` (`DescribeModel`, `TemplateForm`, `DriverPicker`); `frontend/src/components/admin/device-plans/PlanBasis.tsx` (`StoredTemplate`); `frontend/src/api/devicePlans.ts` (`proposeTemplate`) \
+  Pinned by: `frontend/src/test/lib/templateDrafts.test.ts` (`of 300 generated ones, whatever they propose: never a no, no default, no driver, and exclusive as it was`, `keeps the marks of a text for as long as the box holds it, and of a choice for as long as it is one`, `shows each text on the one line it is sent as`, `takes no default from the choices, however many were proposed`, `names each key once that a template of the driver has and this one lacks`); `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`is found beside the template of a draft, and sends what the person corrected and answered`, `whatever is proposed (%i), a yes stands only where the kind or the name points to a secret, no default is filled, no driver picked, and nothing can be sent`, `is filled by hand without an AI provider, and keeps the focus where the person works`, `offers each driver of a device by its name, never a hypervisor's, and points at the fields its other templates have`, `a proposal that is %s is told where it was asked for, and the form stays as it was`, `one request is out at a time, the form is held meanwhile, and its answer is told where the person went`, `what a template was refused for is not told any more when the person %s`, `%s that comes while the form of another template is there is told in a toast, and leaves that form`, `says what one plan makes, and nothing of groups`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_template_is_proposed_corrected_and_created_with_its_devices`)
+- **AI-PLAN-27.** Of every field but a yes or no the form asks whether it holds a password or
+  another secret. "Yes" is set beforehand for a field of a proposal whose kind is a password or
+  whose name points to a secret, by the service's `secret` (AI-NEW-5), which it computes from the
+  kind, the key, and the label and takes from no model (AI-NEW-3). No answer is set for any other
+  field, one that was typed by hand or filled from a plan among them, whatever its name, and "no"
+  never. The page says beside such an answer that HERD set it, and why, and lists above the button
+  each that the person has not touched; one press makes it a "no". A "no" stands when the field is
+  renamed afterwards; where the new name points to a secret, the plan shows the service's `warning`
+  beside it (AI-PLAN-29). A plan does not say who gave an answer. A proposed yes or no that becomes
+  another kind is judged the same way then. The template cannot be sent while one field has no
+  answer, a password field is answered "no", or a part is missing, and the page lists what is open.
+  A field of the kind password, and one answered "yes", has no box for a default or for choices and
+  none is sent, so choices proposed for a field that the page set to "yes" stay out of the request
+  and are there again with a "no"; a default typed before the "yes" is forgotten. The page says that
+  such a field gets no default, and that one that is not required stays empty in a plan. A number
+  that the browser cannot keep as it is typed is no default. \
+  Enforced in: `frontend/src/lib/templateDrafts.ts` (`templateRequest`, `whatIsOpen`, `fieldFaults`, `withAnswer`, `withKind`, `hasValueBoxes`, `defaultOf`); `frontend/src/components/admin/device-plans/TemplateFields.tsx` (`SecretQuestion`, `ValueBoxes`) \
+  Pinned by: `frontend/src/test/lib/templateDrafts.test.ts` (`of 300 generated ones, no request is made while one field has no answer, and each answer is sent as it was given`, `a field of the kind %s answered %s`, `sets a yes by the kind and by the name, in both directions, whatever else the field holds`, `carries no choices and no default of a field it set to yes into the request, and a no brings the choices back`, `is the page's answer until the person gives one, and is listed as such`, `a yes or no that becomes another kind is asked about then, with a yes where its name points to one`, `a yes or no is sent without an answer, and is never asked for one`, `a default that was typed is forgotten when the field holds a secret, and does not come back with a no`, `a number's default typed as %j is %s`); `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`whatever is proposed (%i), a yes stands only where the kind or the name points to a secret, no default is filled, no driver picked, and nothing can be sent`, `a yes takes the boxes for a default and for choices away, and what was typed there with them`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_template_is_proposed_corrected_and_created_with_its_devices`, `test_a_template_and_a_device_are_planned_and_created_by_keyboard_alone`)
+- **AI-PLAN-28.** An open plan of a template alone can be confirmed, or its person adds devices: on
+  a form of its own (`?on=<plan id>`), from a text or from a table, which is read and drafted for
+  the plan and not for a stored template (AI-NEW-19). Each list makes another plan with the template
+  and the devices. Another list is drafted on the plan of the template alone again, never on a plan
+  that has devices, so the page reads no such draft as a refinement: the first list on a template is
+  compared with nothing, and a refinement of it with that list (AI-PLAN-20). A plan that is
+  confirmed, another person's, or creates no template gets no form. The columns of a table that was
+  read for one template are forgotten when the form of another is shown; while a draft of that table
+  is out, the other form shows them, held, and they are forgotten when it ends. Change the template
+  goes back to the form: with its own answers while the page still has a form that holds what the
+  plan was made of, also after another template or another proposal took its place, and else filled
+  from the plan with every question open again. A proposal that is still out is dropped then. \
+  Enforced in: `frontend/src/pages/admin/CreateWithAIPage.tsx` (`screenOf`, `DevicePlans`); `frontend/src/components/admin/device-plans/PlanForDevices.tsx` (`PlanForDevices`); `frontend/src/components/admin/device-plans/NewTemplate.tsx` (`TemplateSteps`); `frontend/src/api/devicePlans.ts` (`draftDevicesOnPlan`, `fetchEarlierPlans`); `frontend/src/lib/devicePlanTables.ts` (`draftedOn`, `templateOfPlan`); `frontend/src/lib/templateDrafts.ts` (`isFormOf`, `formOfPlan`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`are described on the plan of the template, and the new plan holds both`, `a refinement of them is compared with the first list, and other devices go on the template's own plan`, `are not drafted on a plan that %s`, `come from a table too, which is read for the plan, and whose columns can be changed there`, `goes back to the form with its own answers, while it still is that template`, `keeps the answers of two templates apart, and finds each form's own again`, `finds the answers of a template it planned after another proposal took the form`, `finds them after Start over too, and says nothing any more of what the assistant wrote of the form before`, `after a reload fills the form from the plan, and asks every question again`, `drops a proposal that was still out, which would replace the template gone back to`); `frontend/src/test/lib/templateDrafts.test.ts` (`the form is the plan's for as long as it says what the plan does, a secret of any kind included`, `of 300 generated plans the form holds every part, and every question is open again`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_template_is_proposed_corrected_and_created_with_its_devices`, `test_a_table_becomes_devices_on_a_new_template`)
+- **AI-PLAN-29.** A plan that creates a template shows all of it above its devices, since it is
+  written first: name, vendor, model, part number, description, the driver by its name, exclusive,
+  and of every section each field with its label, key, kind, choices, default, whether it is
+  required, and whether it holds a secret, with the service's `warning` beside it. Each stored text
+  stands as AI-PLAN-20 says, and nothing is cut from 1024 pixels up. The page says that HERD does
+  not check whether the driver finds its fields. `isWhole` is the one judge of whether a plan is
+  shown, for a plan that is opened, answered, or read as an earlier one: it refuses a plan, a row, a
+  field, a template, or a section with a part the page does not know, device groups among them; a
+  template without `creates_template`, or the other way round; one of another name than the plan's;
+  a password field of it with a default or with choices; no topology type beside devices or on a
+  stored template; and a plan that is done and does not say what became of its template. Such a plan
+  is in the list, and can be neither read nor confirmed on the page. Of a row's `marks` and `source`
+  and of the plan's `source_table` it asks for the keys it needs and ignores any other; they say
+  where a value came from and not what is created. The list names a plan by its template and its
+  devices, so it does not say of one with device groups that it has them. \
+  Enforced in: `frontend/src/components/admin/device-plans/NewTemplate.tsx` (`NewTemplate`); `frontend/src/components/admin/device-plans/PlanName.tsx` (`PlanName`); `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isWhole`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`every part of a generated template is on screen as it is stored (%i)`, `stands above its devices, and the button counts and sends both`, `is in the list by what it creates, with a link to it`, `as the answer to a new template`, `as the answer to devices on a new template, from a text and from a table`, `as the plan another one was made from`); `frontend/src/test/lib/planOfTemplate.test.ts` (`%s is shown, and listed`, `so is each of 300 generated templates, alone and with devices`, `%s keeps the whole plan from being shown`); `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`a plan with a device group, %s, is in the list, and opened it is neither shown nor confirmed`, `a plan that creates a device group is in the list, and opened it is neither shown nor confirmed`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_new_template_is_seen_whole_at_every_width`, `test_a_plan_with_a_device_group_is_listed_and_cannot_be_confirmed_here`)
+- **AI-PLAN-30.** The button of such a plan counts both, `Create 1 template and <n> devices`, or
+  `Create 1 template` where it has no device or every one is left out. What it says and the
+  `writes` its press sends (AI-NEW-14) are one object, counted from the rows on screen and not read
+  from the plan's own counts. A plan of devices alone sends no `writes`. Above the button the page
+  says in which order HERD writes, that nothing is rolled back, and that each new device joins
+  `No Pool` (INV-DEV-4), where administrators and people with access to that group see it until it
+  is put in another group. The confirm may take 330 seconds, the service's own limits for both
+  steps, and a sign-in that ends sooner is renewed first. \
+  Enforced in: `frontend/src/lib/devicePlans.ts` (`writesOf`, `writesText`, `confirmBody`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`ConfirmBar`); `frontend/src/components/admin/device-plans/NewTemplate.tsx` (`WriteOrder`); `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/api/devicePlans.ts` (`confirmDevicePlan`, `CONFIRM_WITH_TEMPLATE_MS`) \
+  Pinned by: `frontend/src/test/lib/planOfTemplate.test.ts` (`a confirm that was given no counts sends none, and the service refuses it`); `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`stands above its devices, and the button counts and sends both`, `without devices it can be confirmed alone, once for a double click`, `whose every device was left out still creates its template`, `a sign-in that %s is renewed first, once`, `a confirm refused for %s says so, and can be sent again`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_template_is_proposed_corrected_and_created_with_its_devices`)
+- **AI-PLAN-31.** After the confirm the template says its result with the service's `reason` in
+  full, then each device its own, and one line above sums up both. `Plan the rest again` is offered
+  for devices that were refused or not tried, never for the template, and `Look again` also while
+  the template is not known; where nothing is left the page offers nothing. While the plan is being
+  written the page says that it is, reads it again by itself, also after a reload, and calls nothing
+  failed; a toast tells a person who left what is being created. Once such a plan is done and its
+  devices were sent, whatever became of them, the page reads it for 45 seconds more, by the
+  service's `finished_at`, since the `problem` that says that the template changed meanwhile, or
+  could not be checked, can come after the results (AI-NEW-22). \
+  Enforced in: `frontend/src/components/admin/device-plans/NewTemplate.tsx` (`TemplateBadge`); `frontend/src/components/admin/device-plans/PlanActions.tsx` (`EndedPlan`); `frontend/src/lib/devicePlans.ts` (`endSummary`, `isLookedForAgain`, `planInFlightSince`, `templateReadSince`, `confirmLostText`, `beingCreatedText`); `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`a template alone: %s, %s`, `with a device: %s (%s), %s (%s)`, `the plan's problem is said in full, above the results`, `the rest is planned on what the service answers, a stored template or the new one again`, `the rest that cannot be planned says why (%s)`, `reads the plan until it is done when %s, and never calls it failed`, `one %s that is answered while it is still written is told in a toast to a person who left`, `a page opened in the middle goes on reading, and shows a problem that is known a little later`); `frontend/src/test/lib/planOfTemplate.test.ts` (`reads a little longer after the last device, since the service looks at the template once more`, `a lost confirm and a plan that is gone name what may have been created`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_template_name_taken_after_the_review_creates_nothing`, `test_a_page_reloaded_during_a_confirm_shows_how_it_ended`)
+- **AI-PLAN-32.** A password typed for a device on a new template is kept as AI-PLAN-22 says: of
+  all the page sends, the confirm's request alone holds it, and it is gone when that was answered,
+  and when the person leaves the review for another form. \
+  Enforced in: `frontend/src/hooks/useConfirmPlan.ts` (`useConfirmPlan`); `frontend/src/components/admin/device-plans/PlanPasswords.tsx` (`PlanPasswords`) \
+  Pinned by: `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`is in the confirm's request and nowhere else, whatever the template (%i)`, `is forgotten when the person leaves the review by %s`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_template_is_proposed_corrected_and_created_with_its_devices`)
 
 **Out of scope.** More than 50 devices from a text and a file of any kind (a table or a CSV
 file of up to 500 devices is section 8.17), devices on a template
-the same plan creates (section 8.21; a plan of a new template alone is section 8.20), device groups, access, ports, cables,
+the same plan creates (section 8.21; a plan of a new template alone is section 8.20, and device groups for the devices of a plan are section 8.22), access, ports, cables,
 a conversation, and changing or deleting a device (ADR 0020). The import itself is inventory's
 (`inventory.md`, INV-BULK-31).
 
@@ -4038,8 +4139,8 @@ corrects it. The model decides nothing about a template, and a proposal is no pl
 stored, and inventory is asked nothing (ADR 0020, issue #2622).
 
 **Surfaces.** Route `POST /admin/plans/template/proposal`
-(`services/ai-orchestrator/app/routes/device_plan_templates.py`). No page reaches it yet. A plan
-is made only from the whole template a person sends (8.20).
+(`services/ai-orchestrator/app/routes/device_plan_templates.py`). The page Create with AI puts the answer in a
+form (AI-PLAN-26). A plan is made only from the whole template a person sends (8.20).
 
 **Rules.**
 
@@ -4099,8 +4200,8 @@ dynamic and port templates, and changing a stored template (issue #2622).
 **What it does.** HERD can always say of each request of a confirmed plan whether it was sent
 and how it ended, also when the confirm stopped halfway (ADR 0020, ADM-5 and ADM-6, issue
 #2622). A plan has one step, its devices or the template it creates (8.20), or both, one after the
-other (8.21). The record and its two writes, the mark and the close, take any number of steps, for
-the plans that will create groups too.
+other (8.21), and after the devices two for each device group it creates (8.22). The record and its
+two writes, the mark and the close, take any number of steps.
 
 **Surfaces.** No route and no answer of its own. `device_plans.steps` holds the record
 (`services/ai-orchestrator/app/services/device_plan_steps.py`); `services/ai-orchestrator/app/services/device_plan_store.py` is the one place that writes it.
@@ -4132,8 +4233,8 @@ the plans that will create groups too.
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_steps.py` (`test_a_confirm_that_stopped_is_closed_by_the_first_read_after_its_time`, `test_a_plan_closed_between_two_steps_says_what_was_never_sent`, `test_a_cancelled_confirm_is_closed_like_one_that_stopped`, `test_an_answer_that_comes_after_the_plan_was_closed_is_added`, `test_a_first_read_that_learns_nothing_still_says_when_the_plan_was_done`, `test_a_plan_is_closed_at_the_end_of_its_last_steps_time_and_not_before`, `test_two_writers_of_one_steps_end`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_of_a_mark_and_a_close_the_one_that_holds_the_row_wins`, `test_a_mark_and_a_close_at_the_same_moment_exclude_each_other`, `test_a_reader_of_a_plan_that_is_being_written_waits_for_nobody`, `test_readers_of_a_stopped_plan_at_the_same_moment_say_the_same`)
 - **AI-NEW-9.** No reader closes a plan whose confirm can still send. The time of a step is its
   request's own limit and, where another step follows, what the confirm does before it marks
-  that one; for the devices, whose step is the last, the import's 120 seconds,
-  and for a template those and the 30 of reading it back (AI-NEW-17).
+  that one; for the devices, where their step is the last, the import's 120 seconds
+  (with groups AI-NEW-31), and for a template those and the 30 of reading it back (AI-NEW-17).
   Readers judge it by the database's clock, from the time of the mark. The confirm counts it on
   its own clock from before the mark, ends the import by then, and sends none after: a confirm
   that was held up that long between the mark and the import sends nothing and says so, and its
@@ -4159,8 +4260,8 @@ further plans (8.21); this section holds for those too, where it does not say ot
 (`services/ai-orchestrator/app/routes/device_plan_templates.py`), and the routes of 8.15 for the
 plan it makes. What is planned is in `services/ai-orchestrator/app/services/device_plan_template.py`, what became of it in
 `services/ai-orchestrator/app/services/device_plan_template_ends.py`, and the order of the steps in
-`services/ai-orchestrator/app/services/device_plan_template_flow.py` and `services/ai-orchestrator/app/services/device_plan_flow.py`. No page makes or shows such
-a plan yet.
+`services/ai-orchestrator/app/services/device_plan_template_flow.py` and `services/ai-orchestrator/app/services/device_plan_flow.py`. The page Create with AI
+makes, shows, and confirms such a plan (AI-PLAN-26 to AI-PLAN-32).
 
 **Rules.**
 
@@ -4197,7 +4298,7 @@ a plan yet.
   driver that is gone, has another name, or is of the type `Hypervisor` by then is 409
   `driver_changed`: the import finds the driver by its name, and inventory would refuse the last,
   which would use the plan up. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`_driver`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`_refuse_if_changed`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`read_driver`) \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_template_flow.py` (`_driver`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`refuse_if_changed`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`read_driver`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_driver_that_cannot_be_used_or_read_makes_no_plan`, `test_the_driver_is_read_again_before_the_write`); `tests/unit/test_planned_template_parity.py` (`test_both_services_name_the_parts_the_kinds_and_the_refusals_alike`)
 - **AI-NEW-13.** The template is rehearsed before the plan is stored, by inventory's rehearsal of
   templates and devices together (INV-BULK-32), with no devices, in the row the confirm will send.
@@ -4213,11 +4314,10 @@ a plan yet.
   `writes`, or one with other counts, is 409 `not_all_shown`, in every state of the plan, and
   nothing is written. A plan of devices alone needs none, and a wrong one refuses it too. The
   answer of such a plan carries `creates_template: true`, in the list as well, and `new_template`;
-  every other plan's answer has neither key. Create with AI refuses an answer with either of them,
-  or without a topology type, as one it cannot read, since it cannot show the template; its list
-  shows the plan. \
-  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`writes_of`, `_refuse_unless_all_was_shown`); `services/ai-orchestrator/app/schemas/device_plan.py` (`PlanWrites`, `PlanSummary`); `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isWhole`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_confirm_that_does_not_name_the_template_writes_nothing`, `test_counts_that_are_no_counts_are_refused`, `test_a_plan_of_devices_alone_needs_no_counts`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan that creates a template is none the page can show, %s, and the list still reads it`); `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`a plan that creates a template, %s, is in the list, and opened it is neither shown nor confirmed`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_plan_that_creates_a_template_is_listed_and_cannot_be_confirmed_here`)
+  every other plan's answer has neither key. Create with AI shows the template and sends the counts
+  it showed (AI-PLAN-29, AI-PLAN-30). \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`writes_of`, `_refuse_unless_all_was_shown`); `services/ai-orchestrator/app/schemas/device_plan.py` (`PlanWrites`, `PlanSummary`); `frontend/src/lib/devicePlans.ts` (`isDevicePlan`, `isWhole`, `writesOf`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_confirm_that_does_not_name_the_template_writes_nothing`, `test_counts_that_are_no_counts_are_refused`, `test_a_plan_of_devices_alone_needs_no_counts`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan that says only in part that it creates a template is none the page can show, %s, and the list still reads it`); `frontend/src/test/pages/CreateWithAIPageTemplate.test.tsx` (`stands above its devices, and the button counts and sends both`); `tests/e2e/test_create_with_ai_playwright.py` (`test_a_plan_with_a_device_group_is_listed_and_cannot_be_confirmed_here`)
 - **AI-NEW-15.** The confirm marks the step `template` (AI-NEW-7), sends one import of one row
   with `create_only=true`, whose body is the stored plan's template with the driver by its name,
   stores how it ended, and reads the template back: the one of exactly that name in
@@ -4263,8 +4363,8 @@ a plan yet.
   Enforced in: `services/ai-orchestrator/app/models/device_plan.py` (`DevicePlan`); `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`refine`, `again`, `content_of`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_a_template_altered_in_the_store_is_another_plan`, `test_the_other_routes_answer_a_plan_without_devices_on_purpose`, `test_an_open_plan_of_a_template_is_its_persons_alone`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_plans_stored_before_a_plan_could_create_a_template_stay_as_they_were`, `test_a_plan_is_on_a_stored_template_or_creates_its_own`, `test_a_template_of_every_kind_of_value_reads_back_as_it_was_shown`); `services/ai-orchestrator/tests/test_device_plan.py` (`test_a_plan_from_a_text_keeps_the_fingerprint_it_was_stored_with`)
 
-**Out of scope.** Devices on the planned template (8.21), device groups in the same plan, a page
-for it, dynamic and port templates, an icon or a poll interval, a password default, and changing a
+**Out of scope.** Devices on the planned template (8.21), device groups for them (8.22),
+dynamic and port templates, an icon or a poll interval, a password default, and changing a
 stored template (issue #2622).
 
 ### 8.21 Devices on the template a plan creates
@@ -4279,8 +4379,8 @@ creates the devices on it (ADR 0020, issue #2622).
 `plan_id` (`services/ai-orchestrator/app/routes/device_plan_tables.py`), and the routes of 8.15
 for the plan they make. The rehearsal is in
 `services/ai-orchestrator/app/services/device_plan_rehearsal.py`, the order of the steps in
-`services/ai-orchestrator/app/services/device_plan_flow.py`. No page makes or shows such a
-plan yet.
+`services/ai-orchestrator/app/services/device_plan_flow.py`. The page Create with AI makes,
+shows, and confirms such a plan (AI-PLAN-28 to AI-PLAN-32).
 
 **Rules.**
 
@@ -4331,13 +4431,15 @@ plan yet.
   template once more by its id, and where it is gone, differs, or was changed by anybody, the plan's
   `problem` says that it was, and that the plan created no device on it after that, unless it
   already names devices inventory changed (AI-PLAN-17). That tells what no row can: a change after
-  the last device. The plan is
-  done before that read, so a reader can see it without the `problem` until the read has ended.
-  Where the template cannot be read then, or HERD stopped before it, the plan says nothing of it.
+  the last device. Where the template cannot be read then, `problem` says that it could not be
+  checked and that the template and the devices need a look, and a log line names the class of the
+  failure. A plan without groups is done before that read, so a reader can see it without the
+  `problem` until the read has ended; one with groups is done after its last group (AI-NEW-29).
+  Where HERD stopped before the read, the plan says nothing of it.
   Each request is sent once. A plan whose every device was refused creates its template alone, and
   marks no step for the devices. \
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `_write_template`, `_write_devices`, `_tell_of_a_changed_template`); `services/ai-orchestrator/app/services/device_plan_template_ends.py` (`is_untouched`); `services/ai-orchestrator/app/services/device_plan_bodies.py` (`confirmed_items`) \
-  Pinned by: `services/ai-orchestrator/tests/test_device_plan_on_planned_routes.py` (`test_a_confirm_creates_the_template_and_then_the_devices_on_it`, `test_a_template_changed_before_the_devices_are_written_gets_none`, `test_a_template_changed_after_its_last_device_is_told`, `test_the_devices_name_the_template_as_it_was_read_back`, `test_a_template_read_back_without_a_version_gets_no_device`, `test_a_template_that_cannot_be_read_after_the_devices_says_nothing`, `test_a_confirm_that_does_not_name_both_writes_nothing`, `test_the_passwords_are_judged_before_the_template_is_written`, `test_a_plan_whose_every_device_was_refused_creates_its_template_alone`, `test_a_name_taken_after_the_review_is_refused_and_keeps_its_owner`, `test_a_plan_altered_in_the_store_is_not_written`, `test_each_step_is_on_record_when_its_request_arrives`, `test_the_fingerprint_of_a_plan_of_both_is_a_fixed_value`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_two_confirms_of_both_at_the_same_moment_send_each_request_once`, `test_the_record_names_each_step_of_both_when_its_request_arrives`); `tests/integration/test_admin_assistant_templates.py` (`test_a_template_and_its_devices_are_stored_after_one_confirm`, `test_a_device_name_taken_after_the_review_keeps_its_device`, `test_a_template_name_taken_after_the_review_gets_no_device`)
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_on_planned_routes.py` (`test_a_confirm_creates_the_template_and_then_the_devices_on_it`, `test_a_template_changed_before_the_devices_are_written_gets_none`, `test_a_template_changed_after_its_last_device_is_told`, `test_the_devices_name_the_template_as_it_was_read_back`, `test_a_template_read_back_without_a_version_gets_no_device`, `test_a_confirm_that_does_not_name_both_writes_nothing`, `test_the_passwords_are_judged_before_the_template_is_written`, `test_a_plan_whose_every_device_was_refused_creates_its_template_alone`, `test_a_name_taken_after_the_review_is_refused_and_keeps_its_owner`, `test_a_plan_altered_in_the_store_is_not_written`, `test_each_step_is_on_record_when_its_request_arrives`, `test_the_fingerprint_of_a_plan_of_both_is_a_fixed_value`); `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_a_template_that_changed_is_told_and_stops_the_groups`, `test_a_template_that_cannot_be_read_is_told`); `services/ai-orchestrator/tests/test_device_plan_template_routes.py` (`test_each_end_of_a_template_is_said_truly_and_every_row_has_a_result`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_two_confirms_of_both_at_the_same_moment_send_each_request_once`, `test_the_record_names_each_step_of_both_when_its_request_arrives`); `tests/integration/test_admin_assistant_templates.py` (`test_a_template_and_its_devices_are_stored_after_one_confirm`, `test_a_device_name_taken_after_the_review_keeps_its_device`, `test_a_template_name_taken_after_the_review_gets_no_device`)
 - **AI-NEW-23.** The template's end is told as AI-NEW-16 says and each device's as AI-PLAN-13 and
   AI-PLAN-14; a lost answer of the devices is looked for on the template this plan created, and a
   device of the name that is older than the mark of their step is not this plan's. A device that was
@@ -4361,8 +4463,133 @@ plan yet.
   Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`again`, `_basis_to_plan_again`, `_template_named`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`not_read`) \
   Pinned by: `services/ai-orchestrator/tests/test_device_plan_on_planned_routes.py` (`test_the_rest_is_planned_on_the_template_that_exists_now`, `test_only_what_was_refused_or_not_tried_is_planned_again`, `test_a_name_that_cannot_be_read_plans_nothing_again`, `test_a_plan_of_both_is_not_planned_again_while_it_is_written`); `tests/integration/test_admin_assistant_templates.py` (`test_a_device_name_taken_after_the_review_keeps_its_device`, `test_a_template_name_taken_after_the_review_gets_no_device`)
 
-**Out of scope.** Device groups for these devices and a page (issue #2622), more than one new
+**Out of scope.** Device groups for these devices (8.22), more than one new
 template in a plan, and going on with a confirm that stopped.
+
+### 8.22 Device groups for the devices of a plan
+
+**What it does.** An administrator names up to five new device groups and says which devices of an
+open plan go in each. After one confirm HERD creates the devices, then each group, and puts in it
+the devices that were created (ADR 0020, issue #2622). A plan puts only devices it creates into
+only groups it creates, so no confirm changes who sees anything that was there before. Nobody is
+given access here.
+
+**Surfaces.** Route `POST /admin/plans/{id}/groups`
+(`services/ai-orchestrator/app/routes/device_plan_groups.py`), and the routes of 8.15 for the plan it
+makes. What is planned and what became of it is in
+`services/ai-orchestrator/app/services/device_plan_groups.py`, the order of planning in
+`services/ai-orchestrator/app/services/device_plan_group_flow.py`, and the steps of the confirm in
+`services/ai-orchestrator/app/services/device_plan_group_steps.py`. No page makes or shows such a
+plan yet.
+
+**Rules.**
+
+- **AI-NEW-25.** `POST /admin/plans/{id}/groups` is gated as AI-PLAN-1 and AI-PLAN-2 say; it needs no
+  provider, asks no model, and books no tokens. It takes `groups`, one to five, each with `name`, an
+  optional `description`, and `devices`: row numbers of the plan, or `all` of the rows a confirm
+  creates. A key it does not have, the id of a device, of a group, or of a user group among them, is
+  422. It makes a new plan that holds the template and the devices as they were shown, and these
+  groups in the place of any the plan had, and that names the plan it came from in `from_plan_id`;
+  that one stays. The devices are rehearsed again (AI-PLAN-8, AI-NEW-21). A plan that is not the
+  caller's or is gone is 404 `plan_not_found`, one that is confirmed 409 `plan_not_open`, one that
+  creates no device 409 `plan_has_no_devices`, and one whose template or driver changed since it was
+  made is refused as its confirm would be (AI-PLAN-11, AI-NEW-12). \
+  Enforced in: `services/ai-orchestrator/app/routes/device_plan_groups.py` (`plan_new_groups`); `services/ai-orchestrator/app/services/device_plan_group_flow.py` (`plan_groups`, `_as_shown`); `services/ai-orchestrator/app/services/device_plan_groups.py` (`GroupsRequest`, `GivenGroup`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_groups_make_a_new_plan_of_the_same_devices_and_create_nothing`, `test_all_means_each_device_a_confirm_creates`, `test_a_request_of_another_shape_is_refused_and_has_no_place_for_an_id`, `test_the_bounds_of_a_request_are_taken`, `test_only_an_open_plan_of_the_persons_with_a_device_gets_groups`, `test_the_devices_are_rehearsed_again_and_the_template_has_to_be_the_reviewed_one`, `test_groups_need_no_provider_and_no_quota`, `test_the_groups_of_a_plan_are_replaced_whole`); `services/ai-orchestrator/tests/test_device_plan_routes.py` (`test_every_route_is_refused_while_the_setting_is_off`, `test_a_user_is_refused_on_every_route_and_a_superadmin_is_not`); `tests/integration/test_admin_assistant_groups.py` (`test_a_user_names_no_group`)
+- **AI-NEW-26.** Inventory has no rehearsal of a group. What HERD checks when the groups are named:
+  a name is 1 to 100 characters after the white space at its ends is taken off, and is shown as it
+  will be stored; a description is at most 2000, and a blank one is none; no two groups of the plan
+  have one name (`group_named_twice`); each group has a device (`group_without_devices`), each row
+  is one the rehearsal accepted (`group_row_not_created`), and no row is named twice
+  (`device_in_two_groups`), each 422; and inventory has no group of the name, 409
+  `group_name_taken`. Names are compared letter by letter, as inventory does (INV-GRP-2): another
+  case, another inner space, or another Unicode form is another name. The names are read from the
+  whole list, 500 a page; where it cannot be read there is no plan. HERD does not know before the
+  write whether a name is still free at the confirm, nor whether each device will exist. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_groups.py` (`planned_groups`, `refuse_taken`, `GROUP_NAME_MAX_LENGTH`, `GROUP_DESCRIPTION_MAX_LENGTH`, `GROUP_DEVICES_MAX`); `services/ai-orchestrator/app/services/device_plan_group_flow.py` (`_stored_names`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`stored_groups`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_groups_that_cannot_be_made_make_no_plan`, `test_a_name_that_is_not_letter_by_letter_a_stored_one_is_free`, `test_a_blank_description_is_none`, `test_half_a_character_is_refused`, `test_a_name_on_a_later_page_of_the_list_is_found`, `test_names_that_cannot_be_read_make_no_plan`); `tests/unit/test_planned_group_parity.py` (`test_both_services_hold_the_same_bounds_and_the_same_sentence`, `test_a_name_the_check_calls_free_is_created_as_planned_and_a_taken_one_refused`); `tests/integration/test_admin_assistant_groups.py` (`test_the_check_of_a_name_is_what_inventory_does_with_it`)
+- **AI-NEW-27.** A request that puts devices in a group holds only ids of devices its own confirm
+  created, each once, and goes only to a group the same confirm created; the one exception, which
+  touches nothing that was there before the confirm, is something the same person makes under a
+  planned name while the confirm runs (section 10). The request of a plan, the plan, and its answer
+  have no place to name either by an id. A device's id is taken from inventory's list of the devices
+  on the plan's template, created by the person since the devices' step was marked, for a row that
+  is `created`; it is on record before the first group is marked. A group's id is taken from the
+  answer of its create, when that names this person's group of this name, or after a lost answer by
+  AI-NEW-30; on a 409 there is none, and no device is sent. Devices are put only in a group that
+  had, where HERD read it, no device, no user group, the planned description, and no change by
+  anybody. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_groups.py` (`created_ids`, `member_ids`, `end_of_create`, `settled_group`, `fillable_id`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`_store_ids`, `_read_ids`, `_fill`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_members`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_an_answer_that_names_a_group_this_confirm_did_not_create`, `test_a_name_taken_between_the_review_and_the_create_gets_no_member`, `test_a_group_found_after_a_lost_answer_is_filled_only_as_it_was_created`, `test_a_group_renamed_or_deleted_after_its_create_is_not_looked_for_by_name`, `test_a_device_this_confirm_did_not_create_is_in_no_request`, `test_no_other_group_and_no_stored_device_is_touched_by_any_end`, `test_the_parts_are_written_in_order_each_once_and_exactly_as_shown`, `test_five_hundred_devices_in_one_group_and_in_five`); `tests/unit/test_planned_group_parity.py` (`test_inventorys_real_answers_read_as_what_they_are`); `tests/integration/test_admin_assistant_groups.py` (`test_a_group_name_taken_after_the_review_gains_no_device`)
+- **AI-NEW-28.** Who sees the devices. A new group has no user group, so only administrators see its
+  devices until somebody gives a user group access on the Device Groups page. A device that is put
+  in no group stays in `No Pool` (INV-DEV-4), and so does one whose group was not created. Every
+  device joins `No Pool` when it is created and leaves it when it joins another group (INV-GRP-5), so
+  from the devices' step to the step of its group's members people who have access to `No Pool` can
+  see it; the order is inventory's, and HERD does not hide it. Each group in the plan's answer says
+  all of this in `who_sees`. \
+  Enforced in: `services/ai-orchestrator/app/schemas/device_plan_groups.py` (`NewGroup`, `WHO_SEES_TEXT`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_groups_make_a_new_plan_of_the_same_devices_and_create_nothing`); `tests/integration/test_admin_assistant_groups.py` (`test_a_template_its_devices_and_two_groups_are_stored_after_one_confirm`)
+- **AI-NEW-29.** The confirm has to name all three counts in `writes` (AI-NEW-14), also for groups on a
+  stored template. It goes on after the devices: those without an answer are looked for at once; in a
+  plan that creates its template that is read once more (AI-NEW-22), and where it changed or could
+  not be read no group is created (a stored template is not read again: its import refuses the rows
+  after a change, and the groups get the devices created before it); the ids are read; and then one
+  group after the other, its create and its members, each marked before it is sent (AI-NEW-7) and sent once. Not side by side: each
+  request writes the memberships of `No Pool` too. The plan is done after the last step and not
+  before. The groups are in the plan as they will be sent and under its fingerprint, which leaves
+  them out of a plan that has none, so that one keeps the fingerprint it was stored with. The
+  answer of such a plan carries `groups`, their number, in the list as well, and `new_groups`; every
+  other plan's answer has neither key, and Create with AI refuses an answer with `new_groups` as one
+  it cannot show. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`confirm`, `writes_of`, `_write_devices`, `_tell_of_a_changed_template`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`write_groups`, `_create`, `_fill`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`send_group`, `send_members`); `services/ai-orchestrator/app/services/device_plan.py` (`PlanContent`, `fingerprint`); `services/ai-orchestrator/app/schemas/device_plan.py` (`PlanSummary`, `PlanResponse`); `frontend/src/lib/devicePlans.ts` (`isWhole`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_a_confirm_that_does_not_name_every_count_writes_nothing`, `test_the_fingerprint_covers_the_groups_and_leaves_them_out_of_a_plan_without_any`, `test_groups_altered_in_the_store_are_another_plan`, `test_a_template_that_changed_is_told_and_stops_the_groups`, `test_a_template_changed_before_the_devices_leaves_the_groups_untried`, `test_a_template_changed_between_two_devices_refuses_the_rest`, `test_a_stored_template_changed_after_its_devices_stops_no_group`, `test_the_plan_is_done_only_after_the_last_member_step`, `test_only_the_last_write_of_a_confirm_makes_the_plan_done`, `test_every_request_for_a_group_carries_the_callers_token_and_no_other`, `test_no_typed_password_is_in_a_request_for_a_group_or_in_the_record`); `services/ai-orchestrator/tests/test_device_plan_groups_live_pg.py` (`test_two_confirms_at_the_same_moment_send_each_request_once`, `test_no_connection_is_held_in_any_wait_for_the_groups`, `test_a_plan_with_groups_reads_back_exactly_as_it_was_shown`); `frontend/src/test/lib/devicePlans.test.ts` (`a plan that creates device groups, %s, is none the page can show, and the list still reads it`); `frontend/src/test/pages/CreateWithAIPage.test.tsx` (`a plan that creates a device group is in the list, and opened it is neither shown nor confirmed`)
+- **AI-NEW-30.** Each group, and each of its rows as a member, says one of: `created`, for a member
+  that it is in the group; `refused`, a 4xx, with inventory's reason, in which a device is named and
+  not its id; `not_known`, a lost answer, a 5xx, or an answer that is not the one to this request; and
+  `not_tried`. A group that is not known is looked for by its exact name at once and at each later
+  opening: it is this plan's when the person created it, not before its step was marked; any other
+  group of the name, one without a creator too, refuses it; with none it stays not known. A member
+  that is not known is looked for in the group: one that is there is `created`, one that is not stays
+  not known. Each look takes at most 30 seconds. `not_tried` says why: none of the group's devices
+  was created, was found, or is known to be created, the ids could not be read, the template changed
+  or could not be read, the group was not created, not known, or changed, or HERD stopped before. A
+  device that was not created is not tried as a member, and the others of its group are. Nor is one
+  without an id when the ids are read: `created` by then, HERD did not find it on its template; not
+  known by then, since its name could not be read or no device had it, HERD did not know whether
+  it was created. What was known then is on record, so a later opening that learns of the device
+  gives no other reason. Where a device of the group that is `created` or `not_known` is not
+  `created` as a member, the reason of the group ends with one sentence on what to do by hand: a
+  created device is in `No Pool` until it is put in a group, and the group can be finished on the
+  Device Groups page. For a group that was refused it says only that a device can be put in a group
+  there, since the name may be another group's. The sentence is gone once no such device is left. A
+  group that was refused or is not known keeps no other group from
+  being created, and nothing is rolled back. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_groups.py` (`end_of_create`, `settled_group`, `end_of_add`, `settled_members`, `without_id`, `why_not_tried`, `groups_now`, `FINISH_BY_HAND_TEXT`, `GROUP_BY_HAND_TEXT`); `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`_store_ids`, `look_again`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`settle`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_each_end_of_a_group`, `test_each_end_of_the_members`, `test_a_refusal_names_a_device_and_not_its_id`, `test_a_member_not_known_is_looked_for_at_each_opening`, `test_a_group_not_known_is_looked_for_at_each_opening_and_never_filled_later`, `test_another_admin_who_opens_the_plan_learns_the_same`, `test_a_group_gets_the_devices_that_were_created`, `test_after_a_template_that_bears_no_device_nothing_is_tried`, `test_after_devices_that_were_not_created_no_group_is_tried`, `test_devices_that_are_not_known_are_in_no_group`, `test_a_device_left_out_says_whether_it_was_not_found_or_not_known`, `test_a_record_without_what_was_known_of_a_device_left_out_reads`, `test_a_group_with_a_device_left_out_says_what_to_do_by_hand`, `test_ids_that_cannot_be_read_stop_the_groups`)
+- **AI-NEW-31.** The step of a group and the step of its members have 90 seconds each, 60 for the
+  request and 30 to look for what had no answer; in a plan with groups the devices' step has 210, the
+  import's 120 and 90 to read what the groups need. A request ends by its step's time and is not sent
+  after it (AI-NEW-9). A confirm that stopped is closed after the time of every step it marked
+  (AI-NEW-8): what was not marked was not tried and never will be, and a later opening only reads. So
+  a group that is found later stays empty, and its devices stay in `No Pool`. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_group_steps.py` (`STEP_SECONDS`, `write_groups`); `services/ai-orchestrator/app/services/device_plan_flow.py` (`_devices_seconds`); `services/ai-orchestrator/app/services/device_plan_inventory.py` (`_send_json`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_the_words_are_true_against_what_inventory_holds`, `test_a_reader_that_closed_the_plan_ends_the_confirm`, `test_a_step_held_up_past_its_time_sends_nothing`, `test_a_request_ends_by_the_steps_time_or_its_own`, `test_the_time_of_each_step_covers_its_request_and_what_follows_it`); `services/ai-orchestrator/tests/test_device_plan_groups_live_pg.py` (`test_a_reader_beside_the_mark_of_a_step_excludes_it_or_waits`, `test_readers_during_a_confirm_see_it_written_and_change_nothing`)
+- **AI-NEW-32.** No other route carries a group over. `refine` and devices drafted on the plan's
+  template make a plan without groups, since a group names rows by number and a remark changes the
+  rows; `again` (AI-PLAN-15) plans devices alone, in every state of the groups, and is 409
+  `nothing_left` where only a group was refused. Devices that exist are put in a group on the Device
+  Groups page. The groups are stored in `device_plans.new_groups` and counted in `group_count`; a
+  plan stored before has none and reads as it did. Going back from that table deletes the open plans
+  with groups and refuses while a confirmed one is stored. It locks the table before it counts them,
+  so a confirm that is under way then is waited for and counted; the migration before it, 0011, does
+  the same for plans that create a template. \
+  Enforced in: `services/ai-orchestrator/app/services/device_plan_flow.py` (`Basis`, `rehearse_and_store`); `services/ai-orchestrator/app/models/device_plan.py` (`DevicePlan`); `services/ai-orchestrator/migrations/versions/0012_device_plans_create_groups.py` (`downgrade`); `services/ai-orchestrator/migrations/versions/0011_device_plans_create_a_template.py` (`downgrade`) \
+  Pinned by: `services/ai-orchestrator/tests/test_device_plan_groups_routes.py` (`test_refine_leaves_the_groups_out`, `test_devices_drafted_on_its_template_leave_the_groups_out`, `test_again_plans_devices_and_no_group`, `test_again_has_nothing_to_plan_when_only_a_group_was_refused`); `services/ai-orchestrator/tests/test_device_plan_groups_live_pg.py` (`test_plans_stored_before_a_plan_could_create_groups_stay_as_they_were`, `test_a_plan_a_release_before_this_one_stores_beside_it_creates_no_group`, `test_a_plan_confirmed_while_the_migration_goes_back_is_not_deleted`); `services/ai-orchestrator/tests/test_device_plans_live_pg.py` (`test_a_template_confirmed_while_its_migration_goes_back_is_not_deleted`)
+
+**Out of scope.** A stored device in a new group and a new device in a stored group, since either
+changes who sees what; user groups and access (slice 5 of #2589); a page (issue #2622); and filling
+a group later that a confirm left empty.
 
 ## 9. Errors
 
@@ -4465,6 +4692,8 @@ stream opens are `error` frames, listed at the end.
 | 404 | `{code, message}`: `driver_not_found` | the driver of a new template | AI-NEW-12 |
 | 409 | `{code, message}`: `not_all_shown`, `driver_changed`, `plan_has_no_devices` | a confirm that does not name all the plan creates, one whose driver was renamed, deleted, or made one of a hypervisor, or the refinement of a plan without devices | AI-NEW-12, AI-NEW-14, AI-NEW-18 |
 | 409 | `{code, message}`: `plan_creates_no_template`, `plan_not_open`, `template_name_taken` | devices drafted on a plan that creates no template or is confirmed, or a plan of the rest whose template's name another one has | AI-NEW-19, AI-NEW-24 |
+| 409 | `{code, message}`: `group_name_taken`, `plan_not_open`, `plan_has_no_devices` | groups named for a plan that is confirmed or creates no device, or one whose name inventory has | AI-NEW-25, AI-NEW-26 |
+| 422 | `{code, message}`: `group_named_twice`, `group_without_devices`, `group_row_not_created`, `device_in_two_groups` | groups that do not fit each other or the plan | AI-NEW-26 |
 | 502 | `{code, message}`: `assistant_failed`, `answer_cut`, `answer_unreadable`, `answer_held_a_password`, `list_not_checked`, `create_only_not_honored` | a draft or a template's proposal (the first two) with no usable answer, or a list or a new template inventory did not check | AI-PLAN-6, AI-PLAN-8, AI-PLAN-17, AI-NEW-3, AI-NEW-13 |
 | 401, 403, 503 | `{code, message}`: `inventory_refused`, `inventory_unreachable` | inventory refused the read of the template or of a new one's driver, or did not answer it | AI-PLAN-11, AI-NEW-12 |
 | SSE `error` | `Assistant did not respond within <N>s`, `AI provider is unreachable`, `Assistant call failed`, `Assistant produced no answer` | a streamed turn failed with no side effect and no write of unknown outcome, or could not be saved (`Assistant call failed`, then its writes) | AI-STREAM-4, AI-TURN-11, AI-TURN-13 |
@@ -4510,8 +4739,11 @@ Calls into this area are in section 7. All user-path calls forward the caller's 
 | Out | inventory | `POST /import/rehearsal` (JWT, 120 s) | the rehearsal of a new template, with the devices on it | No plan (AI-NEW-13, AI-NEW-21) |
 | Out | inventory | `POST /templates/import?create_only=true` (JWT, 120 s, one per confirm) | the one write of a new template | Judged by `outcome_of`, never sent again (AI-NEW-15, AI-NEW-16) |
 | Out | inventory | `GET /templates?skip&limit=500` (JWT, 30 s for one search) | the new template read back, and looked for while it is not known | Nothing is made on it, and it is read again when the plan is opened (AI-NEW-15, AI-NEW-16) |
-| Out | inventory | `GET /templates/{id}` (JWT, 15 s, one per confirm) | whether a new template was changed after HERD read it back | Fail open: the plan says nothing of it (AI-NEW-22) |
-| Out | inventory | `GET /devices?template_id&skip&limit=500` (JWT, within the same 30 s) | the devices a plan with rows that are not known created | Each name is read by itself (AI-PLAN-14) |
+| Out | inventory | `GET /templates/{id}` (JWT, 15 s, one per confirm) | whether a new template was changed after HERD read it back | The plan says that it could not be checked, and its groups are not created (AI-NEW-22, AI-NEW-29) |
+| Out | inventory | `GET /device-groups?skip&limit=500` (JWT, 30 s for one search) | whether a new group's name is free, when it is planned, and the group itself while it is not known | No plan (AI-NEW-26); it stays not known until the plan is opened again (AI-NEW-30) |
+| Out | inventory | `POST /device-groups` and `POST /device-groups/{id}/devices/bulk` (JWT, 60 s, one each for a group) | the two writes of a new group | Judged by `outcome_of`, never sent again (AI-NEW-29, AI-NEW-30) |
+| Out | inventory | `GET /device-groups/{id}` (JWT, within the same 30 s) | the members of a new group that are not known | They stay not known until the plan is opened again (AI-NEW-30) |
+| Out | inventory | `GET /devices?template_id&skip&limit=500` (JWT, within the same 30 s) | the devices a plan with rows that are not known created; before its groups, the ids of all it created | Each name is read by itself (AI-PLAN-14); no group is created (AI-NEW-30) |
 | Out | inventory | `GET /devices?search&skip&limit=500` (JWT, 30 s for all of one plan's names) | the device of a row that is not known | The row stays not known until the plan is opened again (AI-PLAN-14) |
 | Out | allowlisted web host | `GET` (no credentials) | `read_doc` web source | `is_error` tool result (AI-DOCS-10 to AI-DOCS-13) |
 | Out | execution | `POST /internal/validate-package` (internal token) | recipe validation | Fail closed: 503, no draft stored (AI-RECIPE-8) |
@@ -4799,6 +5031,23 @@ written.
   the devices before the change are created, the rest are refused and have to be planned again
   (AI-PLAN-11, ADR 0020). A change after the last device is an ordinary change of a template that
   has devices; only a plan that created the template says so (AI-NEW-22).
+- A device group that the confirming person makes by hand under a planned name, after the mark of its
+  step, counts as the plan's when the answer of the create was lost, and gets the plan's devices
+  when it is as a create leaves it, with the planned description (AI-NEW-27). Between the create of
+  a group and the request that puts the devices in it, somebody can give a user group access to it;
+  its people then see the devices. Neither touches anything that was there before the confirm.
+- The same holds for a device. One that the confirming person makes on the plan's template under the
+  name of a row, by hand or with another plan, after the mark of the devices' step counts as the
+  plan's when the answer of the import was lost, or when the one the import created is deleted or
+  renamed before HERD reads the ids. It is then put in the row's group and leaves `No Pool`, and the
+  people who saw it by their access to `No Pool` do not see it that way any more (AI-NEW-27,
+  AI-PLAN-14).
+- A group whose create had no answer, and that HERD found only when the plan was opened again, stays
+  empty: a later opening sends nothing (AI-NEW-31). A device that somebody deletes before its group
+  is filled makes inventory refuse the whole request for that group (INV-GRP-7), and the others are
+  put in it by hand.
+- Where no group is named `No Pool`, since it was renamed or deleted, a plan can create one of that
+  name, as an admin can by hand; every device created later joins it (INV-DEV-4).
 - In a proposed template the protection of a secret is the person's answer, not HERD's or the
   model's (AI-NEW-5): a field the model calls "Site code" for what the text calls a password has
   an open question and no mark that says so. A password pasted without a keyword before it can

@@ -15,10 +15,10 @@ import {
   TABLE_FILE_TYPES,
   TABLE_ROWS_MAX,
   type DraftFromTableRequest,
+  type DraftTemplate,
 } from "@/lib/devicePlanTables";
 import { BREAK_ANYWHERE_CLASS, containedText } from "@/lib/operatorText";
 import type { DevicePlanSeparator, DevicePlanTopologyType } from "@/types/devicePlan.types";
-import type { DeviceTemplate } from "@/types/template.types";
 
 /** What a table is for, and what becomes of it, said before one is given (AI-TABLE-14). */
 const TABLE_USE_TEXT =
@@ -39,7 +39,7 @@ export function TableForm({
   aiOffReason,
 }: {
   table: TableDrafting;
-  template: DeviceTemplate | null;
+  template: DraftTemplate | null;
   topologyType: DevicePlanTopologyType;
   onDraft: (request: DraftFromTableRequest) => void;
   isPending: boolean;
@@ -63,7 +63,7 @@ export function TableForm({
       <GivenTable table={table} template={template} disabled={isPending} />
       {isRead && (
         <>
-          <ColumnsStep table={table} columns={columns} templateId={template.id} mappedBy={mappedBy} disabled={isPending} />
+          <ColumnsStep table={table} columns={columns} template={template} mappedBy={mappedBy} disabled={isPending} />
           <FieldSources
             draft={draft}
             onChange={table.change}
@@ -101,7 +101,7 @@ const pendingText = (isModelAsked: boolean) =>
   `${isModelAsked ? "The AI model and the check against the inventory" : "The check against the inventory"} can take several minutes. You can look at another plan meanwhile; a plan that is made will be in the list below.`;
 
 /** The table itself: pasted, or a file, which then stands in place of the box. */
-function GivenTable({ table, template, disabled }: { table: TableDrafting; template: DeviceTemplate | null; disabled: boolean }) {
+function GivenTable({ table, template, disabled }: { table: TableDrafting; template: DraftTemplate | null; disabled: boolean }) {
   const { draft } = table;
   const input = useRef<HTMLInputElement>(null);
   const box = useRef<HTMLTextAreaElement>(null);
@@ -190,7 +190,7 @@ function GivenTable({ table, template, disabled }: { table: TableDrafting; templ
           variant={draft.columns === null ? "primary" : "outline"}
           disabled={disabled || table.isReading || table.isOpening || template === null || !hasTable(draft)}
           aria-busy={table.isReading}
-          onClick={() => template !== null && void table.readColumns(template.id, null)}
+          onClick={() => template !== null && void table.readColumns(template, null)}
         >
           {table.isReading ? "Reading..." : draft.columns === null ? "Read the columns" : "Read the columns again"}
         </Button>

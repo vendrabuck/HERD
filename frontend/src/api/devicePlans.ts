@@ -1,5 +1,6 @@
 import { keepPreviousData, useQuery } from "@tanstack/react-query";
 import { isDevicePlan, isDevicePlanPage, planInFlightSince, type EarlierPlans } from "@/lib/devicePlans";
+import { isProposal } from "@/lib/templateDrafts";
 import { isColumnsAnswerTo, type DraftFromTableRequest, type ReadColumnsRequest } from "@/lib/devicePlanTables";
 import { hasFields, responseDetail, responseStatus } from "@/lib/errors";
 import { usableAnswer } from "@/lib/removalOutcome";
@@ -10,13 +11,17 @@ import type {
   DevicePlanPage,
   DevicePlanTableColumns,
   DraftDevicePlanRequest,
+  DraftDevicesOnPlanRequest,
+  PlanTemplateRequest,
+  ProposedTemplate,
   RefineDevicePlanRequest,
 } from "@/types/devicePlan.types";
 import { LONG_WRITE_LIMIT_MS, MODEL_LIMIT_MS } from "./boundWrites";
 import apiClient, { keepSignedInFor, withClientTimeout } from "./client";
 import { useOneTimeSecretRequest } from "./oneTimeSecret";
 
-// ai-orchestrator's plans of devices (AI-PLAN-1 to AI-PLAN-17 in docs/specs/ai-features.md).
+// ai-orchestrator's plans of devices and of a new template for them (AI-PLAN-1 to AI-PLAN-17
+// and AI-NEW-1 to AI-NEW-24 in docs/specs/ai-features.md).
 // Every write goes through `useOneTimeSecretRequest`, which keeps neither its body nor its
 // answer: a confirm's body holds the passwords the person typed, and the text of a draft or
 // a refinement may hold a credential by mistake. Each reads the plans again, however it ends.
@@ -121,14 +126,18 @@ async function fetchEarlierPlans(from: string, signal: AbortSignal): Promise<Ear
   const plans: DevicePlan[] = [];
   let next: string | null = from;
   while (next !== null && plans.length < EARLIER_PLANS_MAX) {
+    let plan: DevicePlan;
     try {
-      plans.push(await fetchDevicePlan(next, signal));
+      plan = await fetchDevicePlan(next, signal);
     } catch (err: unknown) {
       // Any other failure can be tried again.
       if (plans.length > 0 && isPlanGone(err)) break;
       throw err;
     }
-    next = plans[plans.length - 1].from_plan_id;
+    // It holds no list, so the plan after it was the first draft and no remark was sent for it.
+    if (plan.new_template !== undefined && plan.devices === 0) return { plans, base: plan, isWhole: true };
+    plans.push(plan);
+    next = plan.from_plan_id;
   }
   return { plans, isWhole: next === null };
 }
@@ -167,13 +176,41 @@ async function refineDevicePlan({ id, body }: { id: string; body: RefineDevicePl
   return resp.data;
 }
 
+/** Devices on the template that the plan `id` creates (AI-NEW-19). */
+async function draftDevicesOnPlan({ id, body }: { id: string; body: DraftDevicesOnPlanRequest }): Promise<DevicePlan> {
+  await keepSignedInFor(DRAFT_NEEDS_TOKEN_MS);
+  const resp = await apiClient.post<DevicePlan>(`${planPath(id)}/devices`, body, { limitMs: MODEL_LIMIT_MS });
+  return resp.data;
+}
+
+// --- A new template (AI-NEW-1, AI-NEW-10) ------------------------------------------------
+
+/**
+ * A structure for a template, to be corrected. HERD stores nothing of it, so it is handed to its
+ * caller and kept in no cache. The service needs the sign-in when the request arrives and not
+ * after that, so none is renewed for it.
+ */
+export async function proposeTemplate(text: string, signal: AbortSignal): Promise<ProposedTemplate> {
+  const resp = await apiClient.post<ProposedTemplate>("/ai/admin/plans/template/proposal", { text }, { limitMs: MODEL_LIMIT_MS, signal });
+  return usableAnswer(resp.data, isProposal);
+}
+
+async function planTemplate(body: PlanTemplateRequest): Promise<DevicePlan> {
+  await keepSignedInFor(DRAFT_BY_HAND_NEEDS_TOKEN_MS);
+  return (await apiClient.post<DevicePlan>("/ai/admin/plans/template", body, { limitMs: LONG_WRITE_LIMIT_MS })).data;
+}
+
+/** A plan that creates a template says so; an answer without `new_template` is not the one asked for. */
+const isPlanOfTemplate = (answer: unknown) => isDevicePlan(answer) && (answer as DevicePlan).new_template !== undefined;
+
 // --- From a table (AI-TABLE-1) --------------------------------------------------------
 
 /** The table and how it is to be read. The file goes under one name: its own is the person's. */
-function tableForm({ template_id, file, separator, header_line }: ReadColumnsRequest): FormData {
+function tableForm({ template_id, plan_id, file, separator, header_line }: ReadColumnsRequest): FormData {
   const form = new FormData();
   form.append("file", file, "table.csv");
-  form.append("template_id", template_id);
+  if (template_id !== undefined) form.append("template_id", template_id);
+  if (plan_id !== undefined) form.append("plan_id", plan_id);
   if (separator !== null) form.append("separator", separator);
   if (header_line !== null) form.append("header_line", String(header_line));
   return form;
@@ -193,7 +230,7 @@ export async function readTableColumns(request: ReadColumnsRequest, signal: Abor
   return usableAnswer(resp.data, isColumnsAnswerTo(request));
 }
 
-/** What a draft of a table needs its sender's token for when no model is asked: the template and the rehearsal. */
+/** What a plan needs its sender's token for when no model is asked: the template, or its driver, and the rehearsal. */
 const DRAFT_BY_HAND_NEEDS_TOKEN_MS = DRAFT_NEEDS_TOKEN_MS - 600_000;
 
 async function draftDevicePlanFromTable(request: DraftFromTableRequest): Promise<DevicePlan> {
@@ -219,15 +256,28 @@ async function planDevicesAgain(id: string): Promise<DevicePlan> {
   return resp.data;
 }
 
+/**
+ * How long the confirm of a plan that creates a template may take, by the service's own limits:
+ * the driver (15 s), the template's step (150 s), the devices' import (120 s), and looking for
+ * what is not known and for the template once more (30 s and 15 s). A sign-in that ended between
+ * the two steps would leave the devices not tried, so it has to last as long.
+ */
+export const CONFIRM_WITH_TEMPLATE_MS = 330_000;
+
 // The import alone may take 120 s; an answer about another plan is no answer to this one.
 async function confirmDevicePlan({ id, body }: { id: string; body: ConfirmDevicePlanRequest }): Promise<DevicePlan> {
-  const resp = await apiClient.post<DevicePlan>(`${planPath(id)}/confirm`, body, { limitMs: LONG_WRITE_LIMIT_MS });
+  const hasTemplate = body.writes !== undefined && body.writes.template > 0;
+  if (hasTemplate) await keepSignedInFor(CONFIRM_WITH_TEMPLATE_MS);
+  const limitMs = hasTemplate ? CONFIRM_WITH_TEMPLATE_MS : LONG_WRITE_LIMIT_MS;
+  const resp = await apiClient.post<DevicePlan>(`${planPath(id)}/confirm`, body, { limitMs });
   return usableAnswer(resp.data, (answer) => isDevicePlan(answer) && (answer as DevicePlan).id === id);
 }
 
 export const useDraftDevicePlan = () => useOneTimeSecretRequest(draftDevicePlan, DEVICE_PLANS_KEY, isDevicePlan);
 export const useDraftDevicePlanFromTable = () =>
   useOneTimeSecretRequest(draftDevicePlanFromTable, DEVICE_PLANS_KEY, isPlanFromTable);
+export const useDraftDevicesOnPlan = () => useOneTimeSecretRequest(draftDevicesOnPlan, DEVICE_PLANS_KEY, isPlanOfTemplate);
+export const usePlanTemplate = () => useOneTimeSecretRequest(planTemplate, DEVICE_PLANS_KEY, isPlanOfTemplate);
 export const useRefineDevicePlan = () => useOneTimeSecretRequest(refineDevicePlan, DEVICE_PLANS_KEY, isDevicePlan);
 export const usePlanDevicesAgain = () => useOneTimeSecretRequest(planDevicesAgain, DEVICE_PLANS_KEY, isDevicePlan);
 export const useConfirmDevicePlan = () => useOneTimeSecretRequest(confirmDevicePlan, DEVICE_PLANS_KEY, isDevicePlan);

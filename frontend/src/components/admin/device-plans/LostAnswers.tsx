@@ -1,7 +1,8 @@
 import { useEffect, useRef } from "react";
 import { Link } from "react-router-dom";
+import { PlanName } from "@/components/admin/device-plans/PlanName";
 import { EndNotice } from "@/components/admin/device-plans/PlanText";
-import { CONFIRM_LOST_TEXT, countedDevices, CREATE_WITH_AI_PATH, NEW_PLAN_LOST_TEXT, READ_AGAIN_TEXT } from "@/lib/devicePlans";
+import { confirmLostText, CREATE_WITH_AI_PATH, NEW_PLAN_LOST_TEXT, READ_AGAIN_TEXT } from "@/lib/devicePlans";
 import {
   LOST_PLAN_FOUND_TEXT,
   LOST_PLAN_KINDS,
@@ -11,9 +12,8 @@ import {
   lostPlanUnsureText,
   type LostPlan,
 } from "@/lib/lostPlans";
-import { containedText } from "@/lib/operatorText";
 import { lastReadFailed, STATUS_POLL_STALE_THRESHOLD_MS, type ReadTimes } from "@/lib/statusPolling";
-import type { DevicePlanSummary } from "@/types/devicePlan.types";
+import type { DevicePlan, DevicePlanSummary } from "@/types/devicePlan.types";
 
 /**
  * What is known of each request for a new plan whose answer was lost: that it may still be
@@ -63,7 +63,7 @@ function PlanLink({ plan }: { plan: DevicePlanSummary }) {
   return (
     <>
       <Link to={`${CREATE_WITH_AI_PATH}?plan=${encodeURIComponent(plan.id)}`} className="font-medium underline hover:no-underline">
-        Open the plan of {countedDevices(plan.devices)} from <bdi>{containedText(plan.template_name)}</bdi>
+        Open the plan of <PlanName plan={plan} />
       </Link>
       , made on {new Date(plan.created_at).toLocaleString()}.
     </>
@@ -75,7 +75,7 @@ function PlanLink({ plan }: { plan: DevicePlanSummary }) {
  * open. When that has changed the notice is gone, and `onEnd` runs if the focus was in it, to
  * take it to where the end is told.
  */
-export function LostConfirm({ at, onEnd }: { at: number | undefined; onEnd: () => void }) {
+export function LostConfirm({ plan, at, onEnd }: { plan: DevicePlan; at: number | undefined; onEnd: () => void }) {
   const isFocused = useRef(false);
   const isTold = at !== undefined;
   useEffect(() => {
@@ -86,7 +86,7 @@ export function LostConfirm({ at, onEnd }: { at: number | undefined; onEnd: () =
   // A browser sends no blur for an element that is taken away.
   return (
     <div onFocus={() => (isFocused.current = true)} onBlur={() => (isFocused.current = false)} className="empty:hidden">
-      {isTold && <EndNotice key={at}>{CONFIRM_LOST_TEXT}</EndNotice>}
+      {isTold && <EndNotice key={at}>{confirmLostText(plan)}</EndNotice>}
     </div>
   );
 }

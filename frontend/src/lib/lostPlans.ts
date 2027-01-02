@@ -6,14 +6,17 @@ import type { DevicePlanPage, DevicePlanSummary } from "@/types/devicePlan.types
  * read itself, and says so where that leaves a doubt.
  */
 
-/** What the person asked for: a draft, a refinement of a plan, or a plan of the rest of one. */
-export type NewPlanKind = "draft" | "refinement" | "rest";
+/**
+ * What the person asked for: a draft of devices, a refinement of a plan, a plan of the rest of
+ * one, or a plan of a new template alone.
+ */
+export type NewPlanKind = "draft" | "refinement" | "rest" | "template";
 
 /** A request of this page for a new plan, from just before it is sent until its end is known. */
 export interface PlanRequest {
   id: number;
   kind: NewPlanKind;
-  /** The plan it was asked from; null for a draft. */
+  /** The plan it was asked from, or on whose new template; null for any other draft and for a template. */
   from: string | null;
   /** Every plan the page had read or was answered by then, or that another request made. */
   known: ReadonlySet<string>;
@@ -60,11 +63,15 @@ export function withRead(ledger: PlanLedger, items: readonly DevicePlanSummary[]
   return { ...ledger, read: new Map([...ledger.read, ...unread.map((item) => [item.id, item] as const)]) };
 }
 
+/** Of the plans made from none, those of a new template are made by another request than those of devices. */
+const isKindOf = ({ kind, from }: PlanRequest, plan: DevicePlanSummary) =>
+  from !== null || (kind === "template") === (plan.creates_template === true);
+
 /** The plans that may be the one `request` made: the person's own, from the same plan, not known before, and not found to be another's. */
 function candidatesOf(request: PlanRequest, { requests, read }: PlanLedger): DevicePlanSummary[] {
   const taken = new Set(requests.map((each) => each.found?.id));
   return [...read.values()]
-    .filter((plan) => plan.mine && plan.from_plan_id === request.from && !request.known.has(plan.id) && !taken.has(plan.id))
+    .filter((plan) => plan.mine && plan.from_plan_id === request.from && isKindOf(request, plan) && !request.known.has(plan.id) && !taken.has(plan.id))
     .sort((a, b) => madeAt(b) - madeAt(a));
 }
 
@@ -105,6 +112,7 @@ export const LOST_PLAN_KINDS: Record<NewPlanKind, string> = {
   draft: "Draft",
   refinement: "Refinement",
   rest: "Plan of the rest",
+  template: "Plan of a new template",
 };
 
 /** After `NEW_PLAN_LOST_TEXT` where the list is on screen. */

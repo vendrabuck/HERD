@@ -606,9 +606,9 @@ def parse_csv_topologies(raw: bytes) -> list[dict[str, Any]]:
     as the cell writes them (issue #2382): HERD keeps the spaces at a name's ends, so
     a trimmed name can be another device's or another port's.
     """
-    # read_csv_rows (issue #1574) reads every line ending, lifts the field limit for
-    # the read, and answers 422 for anything the csv module still refuses, before any
-    # row is grouped, so a file it cannot read imports nothing.
+    # read_csv_rows (issues #1574 and #2611) reads every line ending, lifts the field
+    # limit for the read, and answers 422 for a file that is not well formed, before any
+    # row is grouped, so no topology is ever stored without the lines after a broken one.
     by_topology: dict[tuple[str | None, str], dict[str, Any]] = {}
     for row in read_csv_rows(_decode_import(raw)):
         # Every cell here may carry a csv_safe_cell neutralization quote
