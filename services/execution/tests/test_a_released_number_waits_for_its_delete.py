@@ -23,7 +23,7 @@ from app.services.wiring_claim import claim_budget, claim_is_live, claim_until, 
 from app.services.wiring_step import (
     CREATE_WAITS_FOR_A_DELETE,
     DELETE_WITHOUT_A_HOLD,
-    StartedStep,
+    create_refusal,
     start_vlan_create,
 )
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -169,11 +169,13 @@ async def test_a_create_waits_for_the_delete_of_its_number(stage):
         scope = {"switch_device_ids": [switch], "defined_switch_ids": [], "created_switch_ids": []}
         va = await stage.new_allocation(number, frozen=False, fabric_id=uuid.uuid4(), **scope)
         async with Sessions() as s:
-            answer = await start_vlan_create(s, va, switch)
+            step = await start_vlan_create(s, va, switch)
+            why = await create_refusal(s, va, switch)
             assert not s.in_transaction()
             await s.delete(await s.get(VlanAssignment, va))
             await s.commit()
-        return "started" if isinstance(answer, StartedStep) else answer
+        assert (step is None) is (why is not None)
+        return why or "started"
 
     async def _at(step):
         answers.append(

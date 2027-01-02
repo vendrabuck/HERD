@@ -156,6 +156,7 @@ from app.services.wiring_step import (
     start_l3_step,
     start_vlan_create,
     start_vlan_delete,
+    why_not_started,
 )
 
 if TYPE_CHECKING:  # pragma: no cover - typing only
@@ -3137,8 +3138,9 @@ async def _run_vlan_definition_op(
 ) -> tuple[bool, int, str | None, bool]:
     """Drive one create_vlan/delete_vlan definition op of `allocation` on a switch (issue
     #442). Its start (`start_vlan_create`, `start_vlan_delete`) comes before the run and the
-    login: when it says why nothing may be driven, an allocation released since the caller read
-    it (JOIN_LOST_ALLOCATION_RELEASED) for one, the answer is (False, 0, that reason, False).
+    login: when nothing may be driven, the answer is (False, 0, the reason, False), which is
+    `why_not_started`'s: an allocation released since the caller read it, for one
+    (JOIN_LOST_ALLOCATION_RELEASED).
     `hold`, for a delete, is the pass's hold on the number (WIRE-VLAN-14).
 
     `ctx` is the event's UpstreamReader for a create, and the release pass's
@@ -3203,8 +3205,8 @@ async def _run_vlan_definition_op(
             step = await start_vlan_create(db, allocation.id, switch_id)
         else:
             step = await start_vlan_delete(db, allocation.id, switch_id, hold)
-        if isinstance(step, str):
-            return False, 0, step, False
+        if step is None:
+            return False, 0, await why_not_started(db, action, allocation.id, switch_id), False
         run = await create_execution_run(
             db,
             switch_uuid,

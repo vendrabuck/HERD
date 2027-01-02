@@ -552,7 +552,7 @@ class NumberHold:
     deletes (WIRE-VLAN-14). While the allocation's `number_held_until` is ahead, the number
     counts as in use wherever the allocation reaches, for its own reservation too
     (`_reachable_active`), and no create_vlan of it starts on the switch
-    (`wiring_step.start_vlan_create`).
+    (`wiring_step.create_refusal`).
 
     `until` is the stamp this pass wrote last. `shared`: the pass met the live hold of another
     one on the allocation. Neither of the two ends the hold then, since the other may still be

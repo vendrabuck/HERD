@@ -38,9 +38,9 @@ from app.services.wiring_due import (
     ROUTE_REPLACEMENT_STARTED,
 )
 from app.services.wiring_step import (
-    DELETE_WITHOUT_A_HOLD,
     StartedStep,
     commit_start,
+    create_refusal,
     owe_a_started_step,
     start_l1_step,
     start_l3_step,
@@ -479,9 +479,10 @@ async def test_a_vlan_is_created_only_where_its_allocation_says(status, scope, s
     async with Sessions() as s:
         step = await start_vlan_create(s, va, str(SWITCH))
         assert not s.in_transaction()
-    if not started:
-        assert step == JOIN_LOST_ALLOCATION_RELEASED
-    else:
+        refusal = await create_refusal(s, va, str(SWITCH))
+    assert (step is not None) is started
+    assert refusal == (None if started else JOIN_LOST_ALLOCATION_RELEASED)
+    if step:
         assert step.admits("create_vlan", SWITCH, {"vlan_id": 5})
         assert not step.admits("delete_vlan", SWITCH, {"vlan_id": 5})
 
@@ -505,8 +506,7 @@ async def test_a_vlan_is_deleted_only_where_its_released_allocation_lists_it(
         assert not s.in_transaction()
     now = (await _get(VlanAssignment, va)).created_switch_ids
     assert now == (sorted({*(listed or []), str(SWITCH)}) if started else listed)
-    if not started:
-        assert step == DELETE_WITHOUT_A_HOLD
-    else:
+    assert (step is not None) is started
+    if step:
         assert step.admits("delete_vlan", SWITCH, {"vlan_id": 5})
         assert not step.admits("create_vlan", SWITCH, {"vlan_id": 5})
