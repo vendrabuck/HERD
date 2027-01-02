@@ -2981,10 +2981,10 @@ the child entry point `services/execution/app/services/_runner.py`;
   Pinned by: `services/execution/tests/test_driver_process_limit.py` (`test_a_candidate_is_told_by_class_and_errno_never_by_the_message`, `test_a_candidate_is_found_through_the_chain`, `test_a_chain_that_loops_ends_and_one_past_the_bound_is_not_read`, `test_the_probe_answers_false_when_a_thread_starts`, `test_the_probe_answers_true_only_when_the_start_raises_runtime_error`, `test_the_probe_runs_only_for_a_candidate`, `test_the_failure_answer_is_marked_only_for_a_refusal`, `test_a_marked_failure_answer_records_the_fixed_text`, `test_only_a_true_mark_counts`, `test_a_class_name_not_recorded_wins_over_the_mark`, `test_the_fixed_text_names_every_setting_that_sets_such_a_limit`, `test_a_start_the_process_limit_refuses_records_the_fixed_text`, `test_a_refusal_the_driver_wraps_still_records_the_fixed_text`, `test_another_raise_under_the_limit_keeps_its_class_name`, `test_a_raise_of_the_same_kind_with_room_to_start_is_not_a_refusal`, `test_limit_a_driver_that_swallows_the_refusal_is_recorded_by_its_own_answer`, `test_the_run_stores_the_fixed_text_and_no_driver_text`, `test_a_start_the_service_is_refused_records_the_service_text_and_runs_nothing`, `test_the_same_refusal_with_the_starts_allowed_runs_the_driver`, `test_another_spawn_failure_still_raises_and_leaves_nothing`, `test_run_child_raises_child_start_refused_from_the_cause`, `test_a_run_the_service_could_not_start_stores_the_service_text`, `test_the_service_text_names_the_container_limit_and_differs_from_the_driver_text`); `tests/integration/test_driver_process_limit.py` (`test_a_driver_that_forks_without_bound_stops_at_the_container_limit`)
 - **CFG-SBX-13.** No log record of the service, at any level, holds the text of a
   driver's answer, of its process's stdout or stderr, of an exception it raised, or of its
-  package's files: a record of a failure holds the class and the length
+  package's files: a record that tells of such a text holds the class and the length
   (`driver_text.length_told`, `failure_told`, `returned_failure_told`), with the errno of an
   `OSError` by name and the line number of a `SyntaxError`, beside the ids of the run, the
-  device, and the method it is about. The one exception is the class name a run records
+  device, and the method it is about where there is a run. The one exception is the class name a run records
   (CFG-SBX-7). What the service writes itself (a fixed error, an exit status, `driver load
   failed: <ClassName>`) is logged as it is. So is the text and the traceback of an exception
   the service raised, and none of those holds a driver's text, because it is raised without
@@ -2996,9 +2996,9 @@ the child entry point `services/execution/app/services/_runner.py`;
   (DYN-CREATE-31). A sandbox line (an answer that cannot be read) names the driver method
   and the ids the context's builder wrote, and no run, which the sandbox does not know: the
   run's own line follows it. Where the text is: a returned failure's `error` is on the run
-  and, for wiring, on the row; a command and its response are in the run's transcript; an
-  admin sees a raised message and a child's output in a package validation report
-  (CFG-VAL-8). Inventory's upload, which reads `driver_metadata.json`, logs a failure the
+  and, for wiring, on the row; a command and its response are in the run's transcript; a
+  package validation report, which only recipe drafting asks for (AI-RECIPE-8), shows a raised
+  message and a child's output (CFG-VAL-8). Inventory's upload, which reads `driver_metadata.json`, logs a failure the
   same way. A warning of Python's parser about a package file, which Python writes to the
   service's stderr and not to its log, is dropped. \
   Enforced in: `services/execution/app/services/driver_text.py` (`length_told`, `failure_told`, `returned_failure_told`); `services/execution/app/services/driver_sandbox.py` (`_decode`, `_read_answer`, `_call_ids`); `services/execution/app/services/execution_service.py` (`_log_failed_call`); `services/execution/app/services/driver_loader.py` (`DriverPackageError`, `load_failure_class`, `extraction_failure_told`, `validate_driver`, `load_driver`); `services/execution/app/services/package_validator.py` (`_parse_python_files`, `_policy_errors`, `validate_package`); `services/execution/app/services/nats_consumer.py` (`_log_definition_failed`, `_run_vlan_definition_op`, `_create_dynamic_device`, `_destroy_orphaned_instance`); `services/execution/app/services/recipe_result.py` (`FieldDataProblem`); `services/execution/app/services/driver_structure.py` (`_parse_source`); `services/inventory/app/services/driver_service.py` (`_parse_driver_metadata`) \
@@ -3094,10 +3094,9 @@ drafting loop (`ai-features.md`, AI-RECIPE-8).
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_invalid_base64_raises_decode_error`, `test_size_cap_raises_decode_error`, `test_route_rejects_invalid_base64`)
 - **CFG-VAL-3.** The package is extracted into a temporary directory that is always
   removed and never cached; an extraction failure answers a failing report with
-  `Failed to extract package: <ClassName>`, the class name only, because a tar filter
-  error's text carries a path on the execution host (issue #1180); the log line adds the
-  text's length, or the text of a `PackageLimitError`, which the service writes
-  (CFG-SBX-13). \
+  `Failed to extract package: <ClassName>`, the class name only (issue #1180); the log
+  line adds the text's length, or the text of a `PackageLimitError`, which the service
+  writes (CFG-SBX-13). \
   Enforced in: `services/execution/app/services/package_validator.py` (`validate_package`) \
   Pinned by: `services/execution/tests/test_package_validator.py` (`test_corrupt_archive_reports_extraction_failure`, `test_extraction_failure_reports_the_class_name_only`, `test_no_temp_dirs_left_behind`)
 - **CFG-VAL-4.** The structural section is checked by parsing, never importing, through

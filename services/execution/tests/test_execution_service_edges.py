@@ -427,7 +427,7 @@ async def test_a_raise_is_logged_by_class_and_length_with_the_run_id(db, monkeyp
                 "output": None,
                 "error": "driver raised RuntimeError",
                 "exception_class": "RuntimeError",
-                "exception_message": "connection refused to 10.9.9.9",
+                "exception_message": "MARKER-VALUE",
                 "duration_ms": 4,
             }
         ),
@@ -448,8 +448,8 @@ async def test_a_raise_is_logged_by_class_and_length_with_the_run_id(db, monkeyp
     from herd_common.logging import JSONFormatter
 
     line = JSONFormatter("execution").format(matching[0])
-    assert "10.9.9.9" not in line + repr(vars(matching[0]))
-    assert f"Driver call raised RuntimeError on run {run.id}; its message has 30 characters" in line
+    assert "MARKER-VALUE" not in line + repr(vars(matching[0]))
+    assert f"Driver call raised RuntimeError on run {run.id}; its message has 12 characters" in line
 
 
 @pytest.mark.asyncio

@@ -31,8 +31,7 @@ ENVELOPE_KEYS: frozenset[str] = frozenset(
 # pattern (case-insensitive substring) has its value replaced rather than
 # serialized. This is a heuristic, key-name-only backstop, not a guarantee:
 # a secret value logged under a neutral key such as "error" is not caught,
-# and the pattern does not read a log MESSAGE at all. What execution logs of a
-# driver's text is decided there, not here (CFG-SBX-13: its class and length).
+# and the pattern does not read a log MESSAGE at all.
 #
 # The "token" branch carries its own exclusions because a plain substring
 # match on "token" also catches non-secret keys already in use for token
