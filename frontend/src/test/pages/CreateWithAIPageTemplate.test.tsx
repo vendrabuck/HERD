@@ -393,14 +393,15 @@ describe("Create with AI: a proposal or a plan of a template that does not come 
     expect(screen.queryByText(/already exists/)).toBeNull();
   });
 
-  it.each([
+  const ANSWERS: [string, Answer, RegExp][] = [
     ["a refusal", coded(422, "template_refused", "The inventory refused this template. No plan was made."), /No plan was made\./],
     ["a plan", () => HttpResponse.json(planOfTemplate({ id: PLAN_B }), { status: 201 }), /^The plan of a new template is ready\./],
-  ] as [string, Answer, RegExp][])("%s that comes while the form of another template is there is told in a toast, and leaves that form", async (_what, end, said) => {
+  ];
+  it.each(ANSWERS)("%s that comes while the form of another template is there is told in a toast, and leaves that form", async (_what, end, said) => {
     const named = plannedTemplate({ name: "Other" });
     const service = fakeService(planOfTemplate({ template_name: "Other", new_template: named }));
     let open = () => {};
-    service.answers.template = () => new Promise<Response>((resolve) => (open = () => resolve((end as () => Response)())));
+    service.answers.template = () => new Promise<Response>((resolve) => (open = () => resolve(end() as Response)));
     const { user } = renderCreateWithAI(undefined, NEW);
     await wholeForm(user);
     await user.click(planIt());
